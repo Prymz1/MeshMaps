@@ -1260,34 +1260,105 @@ def safe_close_iface(iface):
     t.start()
     t.join(3.5)
 
-def _ble_discover_map(timeout=3.0):
-    global _LAST_BLE_SCAN_TS
-    if WIFI_SAFE_BLE and (time.time() - _LAST_BLE_SCAN_TS) < 20.0:
+import re as _mm_scan_re
+
+_MESH_SERVICE_UUID = "6ba1b218-15a8-461f-9fa8-5dcae273eafd"
+_MESH_BLE_NAME_RE = _mm_scan_re.compile(
+    r"(?:meshtastic|thinknode|t-?beam|t-?echo|t-?deck|heltec|rak4631|wisblock|"
+    r"sensecap|t1000|lilygo|xiao|station[-_ ]?g2|nano[-_ ]?g2|canary|muzi|nomad|_[0-9a-fA-F]{4}$)",
+    _mm_scan_re.I,
+)
+_BOOT_SCAN_DONE = False
+_AUTOCONNECT_ALL_ONCE = False
+
+def _ble_discover_map(timeout=4.5, force=False):
+    global _LAST_BLE_SCAN_TS, _ALLOW_BLE_SCAN_UNTIL
+    if not _HAS_BLE_ADAPTER:
         return {}
-    _LAST_BLE_SCAN_TS = time.time()
+    now = time.time()
+    if not force and WIFI_SAFE_BLE and _LAST_BLE_SCAN_TS > 0.0 and (now - _LAST_BLE_SCAN_TS) < 22.0:
+        return None
+    _LAST_BLE_SCAN_TS = now
     res = {}
+    prev_until = _ALLOW_BLE_SCAN_UNTIL
+    _open_ble_window(float(timeout) + 6.0)
+    orig_scanner = globals().get("_OrigBleakScanner")
+    loop = asyncio.new_event_loop() if orig_scanner is not None else None
     try:
-        for d in mb.BLEInterface.scan():
-            ad = norm_addr(getattr(d, "address", ""), "ble")
-            if ad:
-                res[ad] = (getattr(d, "name", None), True)
-        time.sleep(1.5)
+        if orig_scanner is not None and loop is not None:
+            raw_adv = loop.run_until_complete(orig_scanner.discover(timeout=float(timeout), return_adv=True))
+            items = list(raw_adv.values()) if isinstance(raw_adv, dict) else [(d, None) for d in (raw_adv or [])]
+        else:
+            items = [(d, None) for d in mb.BLEInterface.scan()]
+        mesh_cnt = 0
+        for dev, adv in items:
+            ad = norm_addr(getattr(dev, "address", ""), "ble")
+            if not ad:
+                continue
+            adv_nm = getattr(adv, "local_name", None) if adv is not None else None
+            dev_nm = getattr(dev, "name", None)
+            nm = (adv_nm or dev_nm or "").strip()
+            if nm and nm.upper().replace("-", ":") == ad:
+                nm = ""
+            uuids = [str(u).lower() for u in (getattr(adv, "service_uuids", None) or [])] if adv is not None else []
+            is_mesh = (_MESH_SERVICE_UUID in uuids) or bool(nm and _MESH_BLE_NAME_RE.search(nm)) or (adv is None)
+            if is_mesh:
+                mesh_cnt += 1
+            prev_e = res.get(ad)
+            if prev_e is None or (nm and not prev_e[0]) or (is_mesh and not prev_e[1]):
+                res[ad] = (nm or None, bool(is_mesh or (prev_e and prev_e[1])))
+        if force or mesh_cnt > 0:
+            print(f"[{ts()}] [SCAN] BLE scan complete: {mesh_cnt} Meshtastic radio(s) seen ({len(items)} BLE advertisements)", flush=True)
     except Exception as e:
         print(f"[{ts()}] [SCAN] BLE scan warning: {e}", flush=True)
+    finally:
+        if loop is not None:
+            try:
+                loop.close()
+            except Exception:
+                pass
+        _ALLOW_BLE_SCAN_UNTIL = prev_until if (prev_until - _mm_time.time()) > 0 else 0.0
     return res
 
-def scan_all(timeout=6.0):
-    out = [{"type": "usb", "name": f"USB ({p})", "address": p} for p in findPorts(True)]
-    known_map = {x["address"]: x["name"] for x in load_known() if x.get("type") == "ble"}
-    with ble_hw_lock:
-        adv_map = _ble_discover_map(timeout=timeout)
+def scan_all(timeout=4.5, force=False):
+    global last_scan
+    try:
+        usb_out = [{"type": "usb", "name": f"USB ({p})", "address": p} for p in findPorts(True)]
+    except Exception:
+        usb_out = []
+    known_items = load_known()
+    known_map = {x["address"]: x["name"] for x in known_items if x.get("type") == "ble"}
+    cached_ble = {a for a in CACHE.all_addresses() if ":" in str(a)}
+
+    adv_map = None
+    acquired = ble_hw_lock.acquire(timeout=10.0 if force else 2.0)
+    if acquired:
+        try:
+            adv_map = _ble_discover_map(timeout=timeout, force=force)
+        finally:
+            ble_hw_lock.release()
+
+    if adv_map is None:
+        with lock:
+            prev_ble = [dict(x) for x in last_scan if x.get("type") == "ble"]
+            out = usb_out + prev_ble
+            last_scan = out
+        return out
+
+    out = list(usb_out)
+    name_updates = []
     for ad, (nm, is_mesh) in adv_map.items():
-        if is_mesh or ad in known_map:
-            out.append({"type": "ble", "name": nm or known_map.get(ad) or "Meshtastic BLE", "address": ad})
-    save_known(out)
+        if is_mesh or ad in known_map or ad in cached_ble:
+            best_nm = nm or known_map.get(ad) or f"Meshtastic ({ad[-5:]})"
+            out.append({"type": "ble", "name": best_nm, "address": ad})
+            if ad in known_map and nm and known_map[ad] in (ad, "Meshtastic BLE"):
+                name_updates.append({"type": "ble", "name": nm, "address": ad})
+    if name_updates:
+        save_known(name_updates, overwrite_names=True)
     with lock:
-        global last_scan
         last_scan = out
+    if force and usb_out:
+        print(f"[{ts()}] [SCAN] USB scan found {len(usb_out)} serial radio(s): {', '.join(x['address'] for x in usb_out)}", flush=True)
     return out
 
 def _best_lh(now_i, *vals):
@@ -2294,11 +2365,35 @@ def manager_loop():
         with lock:
             have_any = len(sessions) > 0
         if not have_any:
-            pass
-            found = scan_all(timeout=6.0)
+            global _BOOT_SCAN_DONE, _AUTOCONNECT_ALL_ONCE
+            force_scan_now = (not _BOOT_SCAN_DONE) or _AUTOCONNECT_ALL_ONCE
+            _BOOT_SCAN_DONE = True
+            try_all_ble = _AUTOCONNECT_ALL_ONCE
+            _AUTOCONNECT_ALL_ONCE = False
+
+            found = scan_all(timeout=4.5, force=force_scan_now)
             found_addrs = {norm_addr(x["address"], x["type"]) for x in found}
-            cands = [x for x in found if norm_addr(x["address"], x["type"]) not in manually_dropped]
-            for k in load_known():
+            known_list = load_known()
+            trusted_addrs = {norm_addr(k["address"], k.get("type", "ble")) for k in known_list} | set(CACHE.all_addresses())
+            if pref:
+                trusted_addrs.add(pref)
+
+            cands = []
+            for x in found:
+                ad_c = norm_addr(x["address"], x["type"])
+                if ad_c in manually_dropped:
+                    continue
+                if x["type"] == "usb" or try_all_ble or ad_c in trusted_addrs:
+                    if x["type"] == "ble":
+                        try:
+                            import ble_pin_pair as _bpp
+                            if _bpp.needs_pin_before_connect(ad_c):
+                                continue
+                        except Exception:
+                            pass
+                    cands.append(x)
+
+            for k in known_list:
                 if k["address"] in found_addrs and k["address"] not in manually_dropped and not any(norm_addr(c["address"], c["type"]) == k["address"] for c in cands):
                     cands.append(k)
             if pref:
@@ -2308,8 +2403,10 @@ def manager_loop():
                 if cancel_epoch != ep or mode == "disconnected":
                     break
                 try:
-                    time.sleep(1.0)
-                    iface, info = _open_candidate(cand, ep, allow_scan=False)
+                    time.sleep(0.5)
+                    if cand.get("type") == "ble":
+                        _open_ble_window(12.0)
+                    iface, info = _open_candidate(cand, ep, allow_scan=True)
                     with lock:
                         if cancel_epoch != ep or mode == "disconnected":
                             safe_close_iface(iface)
@@ -2555,12 +2652,13 @@ async function poll(){
   try{
     const r=await fetch('api/status').then(x=>x.json());
     const dc=r.connected?'ok':(r.status&&r.status.includes('Sync')?'sy':'');
-    $('st').innerHTML=`<span class="dot ${dc}"></span><b>${r.status}</b> <span class="m">[${r.mode}]</span>`;
+    const rtTag=r.ble_available?'<span class="b b-act" style="margin-left:8px">Windows Host BLE + USB</span>':'<span class="b b-syn" style="margin-left:8px">Docker Fallback (No Host BLE)</span>';$('st').innerHTML=`<span class="dot ${dc}"></span><b>${r.status}</b> <span class="m">[${r.mode}]</span>${rtTag}`;
     const s=r.stats||{};
     $('stat').textContent=s.mapTotal!==undefined?`Merged NOMAD Map Total: ${s.mapTotal} nodes`:'';
     drawConn(r.connected_radios||[]);
     drawAvail(r.available_radios||[]);
     drawSaved(r.saved_radios||[]);
+    if(r.ble_available&&!window._mmAutoScannedFresh&&!(r.connected_radios||[]).length&&!(r.available_radios||[]).length&&!(r.saved_radios||[]).length){window._mmAutoScannedFresh=true;scan();}
   }catch(e){}
 }
 function drawConn(cs){
@@ -2615,7 +2713,7 @@ async function discAll(){await fetch('api/disconnect',{method:'POST',headers:{'C
 async function syncHist(addr){await fetch('api/history/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});setTimeout(poll,1000);}
 async function discOne(addr){await fetch('api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});poll();}
 poll();pollLogs();setInterval(poll,1500);setInterval(pollLogs,1000);
-</script><script src="api/pin-ui.js?v=20261128_201040"></script>
+</script><script src="api/pin-ui.js?v=20261129_115103"></script>
 </body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -2631,7 +2729,7 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self, "_quiet_log", False):
             return
         code = str(a[1]) if len(a) > 1 else ""
-        if self.path.startswith(("/api/status", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261128_201040", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
+        if self.path.startswith(("/api/status", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_115103", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
             return
         if self.path.startswith("/api/v1/toradio") and code == "503":
             now = time.time()
@@ -2715,7 +2813,7 @@ class Handler(BaseHTTPRequestHandler):
                 cur_seq = _LOG_SEQ
             return self._send(json.dumps({"seq": cur_seq, "lines": items}).encode("utf-8"), "application/json")
         if self.path.startswith("/api/scan"):
-            scan_all(timeout=6.0)
+            scan_all(timeout=4.5, force=True)
             return self._send(json.dumps(build_ui_payload()).encode("utf-8"), "application/json")
         if self.path.startswith("/api/v1/fromradio"):
             with lock:
@@ -2842,6 +2940,8 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 mode = "auto"
                 if rtype == "auto" or not addr:
+                    global _AUTOCONNECT_ALL_ONCE
+                    _AUTOCONNECT_ALL_ONCE = True
                     manually_dropped.clear()
                     preferred_addr = None
                     manual_request_addr = None
@@ -3020,7 +3120,7 @@ class MeshMapsHandler(Handler):
 
     def do_GET(self):
         if self.path.startswith("/api/scan"):
-            _open_ble_window(6.0)
+            _open_ble_window(12.0)
             return super().do_GET()
         if self.path.startswith("/json/report"):
             self._quiet_log = True

@@ -11,12 +11,13 @@ if ls /pmtiles_check/*.pmtiles >/dev/null 2>&1; then PMTILES_FLAG=1; else PMTILE
 HOST_GW_IPV4=$(awk '$2 == "host.docker.internal" && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $1; exit }' /etc/hosts)
 [ -n "$HOST_GW_IPV4" ] || HOST_GW_IPV4="host.docker.internal"
 
-if [ -f /data/ui/.windows_host_ble ]; then
+if [ -f /data/ui/.windows_host_ble ] || grep -qi microsoft /proc/version 2>/dev/null; then
 cat > /etc/nginx/conf.d/00-meshmaps-env.conf << EOF
 open_file_cache off;
 map \$uri \$has_offline_pmtiles { default ${PMTILES_FLAG}; }
 upstream bridge_backend {
-    server ${HOST_GW_IPV4}:8651 max_fails=0;
+    server ${HOST_GW_IPV4}:8651 max_fails=2 fail_timeout=2s;
+    server meshmaps-bridge:8451 backup;
     keepalive 16;
     keepalive_requests 5000;
     keepalive_timeout 20s;

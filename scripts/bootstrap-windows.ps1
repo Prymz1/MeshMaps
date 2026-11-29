@@ -25,15 +25,27 @@ if (-not (Test-Path $venvPy)) {
     & $venvPy -m pip install -q -r "$root\bridge\requirements.txt"
 }
 
-# Register hidden Startup VBS so Host BLE + Auto-Browser always run automatically without clicking any .bat
+# Pre-create data/ui/.windows_host_ble BEFORE starting Docker so meshmaps-ui routes straight to Windows Host BLE (:8651)
+$dataUi = Join-Path $root "data\ui"
+New-Item -ItemType Directory -Path $dataUi -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $dataUi ".windows_host_ble"), "1")
+
+# Register hidden Startup VBS so Host BLE + Auto-Browser always run automatically
 $startupVbs = Join-Path ([Environment]::GetFolderPath("Startup")) "MeshMaps-Daemon.vbs"
 $daemonPath = Join-Path $root "scripts\meshmaps-daemon.ps1"
 $vbsBody = "CreateObject(""WScript.Shell"").Run ""powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File """"$daemonPath"""""", 0, False"
 [IO.File]::WriteAllText($startupVbs, $vbsBody, [Text.Encoding]::ASCII)
 
-# Launch hidden daemon now
+# Launch hidden Windows Host BLE daemon now
 wscript.exe "$startupVbs"
 
-# Reset boot marker so starting/recreating meshmaps-ui pops open browser automatically
-Remove-Item "$root\data\ui\.last_opened_boot" -Force -ErrorAction SilentlyContinue
+# Reset boot marker so starting/recreating meshmaps-ui opens browser automatically
+Remove-Item "$dataUi\.last_opened_boot" -Force -ErrorAction SilentlyContinue
 docker compose up -d --build
+
+# Wait briefly for Windows Host BLE bridge (:8651) to confirm online
+for ($i = 0; $i -lt 12; $i++) {
+    $code = curl.exe -s -o NUL -w "%{http_code}" -m 2 "http://127.0.0.1:8651/api/status"
+    if ($code -eq "200") { break }
+    Start-Sleep -Milliseconds 750
+}

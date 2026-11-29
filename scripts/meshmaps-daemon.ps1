@@ -12,6 +12,9 @@ $root = Split-Path -Parent $PSScriptRoot
 $venvPy = Join-Path $root ".venv\Scripts\python.exe"
 $bridgePy = Join-Path $root "bridge\mesh_talker.py"
 $dataUi = Join-Path $root "data\ui"
+New-Item -ItemType Directory -Path $dataUi -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $dataUi ".windows_host_ble"), "1")
+
 $bootMarker = Join-Path $dataUi ".last_opened_boot"
 $daemonLog = Join-Path $dataUi "host_ble_daemon.log"
 $envFile = Join-Path $root ".env"
@@ -65,15 +68,14 @@ while ($true) {
     $brRunning = ($brInsp -match '^true\|(.+)$')
     $brStartedAt = if ($brRunning) { $Matches[1].Trim() } else { "" }
 
-    if ($uiRunning -and $brRunning -and (Test-Path $venvPy)) {
-        # If user restarted meshmaps-bridge in Docker Desktop, restart the Windows :8651 bridge too!
-        if ($lastBridgeContainerStart -and ($brStartedAt -ne $lastBridgeContainerStart)) {
+    if (($uiRunning -or $brRunning) -and (Test-Path $venvPy)) {
+        [IO.File]::WriteAllText((Join-Path $dataUi '.windows_host_ble'), '1')
+        if ($lastBridgeContainerStart -and $brStartedAt -and ($brStartedAt -ne $lastBridgeContainerStart)) {
             Start-HostBridgeProcess
             $unresponsiveCount = 0
         }
-        $lastBridgeContainerStart = $brStartedAt
+        if ($brStartedAt) { $lastBridgeContainerStart = $brStartedAt }
 
-        # Real HTTP /api/status health check (catches both crashed and deadlocked processes)
         if (Test-BridgeHttpHealth) {
             $unresponsiveCount = 0
         } else {
@@ -90,9 +92,8 @@ while ($true) {
             }
         }
 
-        # Auto-open browser once per meshmaps-ui container boot
         $lastBoot = if (Test-Path $bootMarker) { (Get-Content $bootMarker -Raw).Trim() } else { "" }
-        if ($uiStartedAt -and ($uiStartedAt -ne $lastBoot)) {
+        if ($uiRunning -and $uiStartedAt -and ($uiStartedAt -ne $lastBoot) -and (Test-BridgeHttpHealth)) {
             $uiPort = Get-MeshMapsPort
             $url = "http://127.0.0.1:$uiPort/"
             $code = curl.exe -s -o NUL -w "%{http_code}" -m 2 $url
@@ -102,7 +103,6 @@ while ($true) {
             }
         }
     } else {
-        # Stopping meshmaps-ui or meshmaps-bridge in Docker Desktop stops the Windows host bridge cleanly
         Stop-HostBridgeProcesses
         $unresponsiveCount = 0
         if (-not $brRunning) { $lastBridgeContainerStart = "" }
