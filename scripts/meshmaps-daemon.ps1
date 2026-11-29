@@ -18,8 +18,6 @@ New-Item -ItemType Directory -Path $dataUi -Force | Out-Null
 $bootMarker = Join-Path $dataUi ".last_opened_boot"
 $daemonLog = Join-Path $dataUi "host_ble_daemon.log"
 $envFile = Join-Path $root ".env"
-
-$lastBridgeContainerStart = ""
 $unresponsiveCount = 0
 
 function Get-MeshMapsPort {
@@ -31,16 +29,22 @@ function Get-MeshMapsPort {
 }
 
 function Stop-HostBridgeProcesses {
+    $portPids = @(Get-NetTCPConnection -LocalPort 8651 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -gt 4 } | Select-Object -ExpandProperty OwningProcess -Unique)
+    foreach ($p in $portPids) {
+        taskkill.exe /F /T /PID $p 2>$null | Out-Null
+        Stop-Process -Id $p -Force -ErrorAction SilentlyContinue
+    }
     Get-CimInstance Win32_Process | Where-Object {
-        $_.CommandLine -match 'MeshMaps\\bridge\\mesh_talker\.py'
+        $_.CommandLine -match 'mesh_talker\.py'
     } | ForEach-Object {
+        taskkill.exe /F /T /PID $_.ProcessId 2>$null | Out-Null
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     }
 }
 
 function Start-HostBridgeProcess {
     Stop-HostBridgeProcesses
-    Start-Sleep -Milliseconds 600
+    Start-Sleep -Milliseconds 800
     $env:PYTHONIOENCODING = "utf-8"
     $env:MESHMAPS_DATA_DIR = $dataUi
     $env:MESHMAPS_BRIDGE_PORT = "8651"
@@ -52,61 +56,45 @@ function Start-HostBridgeProcess {
 }
 
 function Test-BridgeHttpHealth {
-    $code = curl.exe -s -o NUL -w "%{http_code}" -m 4 "http://127.0.0.1:8651/api/status"
+    $code = curl.exe -s -o NUL -w "%{http_code}" -m 12 "http://127.0.0.1:8651/api/status"
     return ($code -eq "200")
 }
 
 while ($true) {
     [GC]::KeepAlive($mutex)
-
     $uiInsp = docker inspect -f "{{.State.Running}}|{{.State.StartedAt}}" meshmaps-ui 2>$null
-    $brInsp = docker inspect -f "{{.State.Running}}|{{.State.StartedAt}}" meshmaps-bridge 2>$null
-
     $uiRunning = ($uiInsp -match '^true\|(.+)$')
     $uiStartedAt = if ($uiRunning) { $Matches[1].Trim() } else { "" }
 
-    $brRunning = ($brInsp -match '^true\|(.+)$')
-    $brStartedAt = if ($brRunning) { $Matches[1].Trim() } else { "" }
-
-    if (($uiRunning -or $brRunning) -and (Test-Path $venvPy)) {
+    if ($uiRunning -and (Test-Path $venvPy)) {
         [IO.File]::WriteAllText((Join-Path $dataUi '.windows_host_ble'), '1')
-        if ($lastBridgeContainerStart -and $brStartedAt -and ($brStartedAt -ne $lastBridgeContainerStart)) {
+        $portOwners = @(Get-NetTCPConnection -LocalPort 8651 -State Listen -ErrorAction SilentlyContinue)
+        if ($portOwners.Count -eq 0) {
             Start-HostBridgeProcess
             $unresponsiveCount = 0
-        }
-        if ($brStartedAt) { $lastBridgeContainerStart = $brStartedAt }
-
-        if (Test-BridgeHttpHealth) {
+        } elseif (Test-BridgeHttpHealth) {
             $unresponsiveCount = 0
         } else {
-            $anyProc = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'MeshMaps\\bridge\\mesh_talker\.py' }
-            if (-not $anyProc) {
+            $unresponsiveCount++
+            if ($unresponsiveCount -ge 6) {
                 Start-HostBridgeProcess
                 $unresponsiveCount = 0
-            } else {
-                $unresponsiveCount++
-                if ($unresponsiveCount -ge 4) {
-                    Start-HostBridgeProcess
-                    $unresponsiveCount = 0
-                }
             }
         }
 
         $lastBoot = if (Test-Path $bootMarker) { (Get-Content $bootMarker -Raw).Trim() } else { "" }
-        if ($uiRunning -and $uiStartedAt -and ($uiStartedAt -ne $lastBoot) -and (Test-BridgeHttpHealth)) {
+        if ($uiStartedAt -and ($uiStartedAt -ne $lastBoot) -and (Test-BridgeHttpHealth)) {
             $uiPort = Get-MeshMapsPort
             $url = "http://127.0.0.1:$uiPort/"
-            $code = curl.exe -s -o NUL -w "%{http_code}" -m 2 $url
+            $code = curl.exe -s -o NUL -w "%{http_code}" -m 3 $url
             if ($code -eq "200") {
                 [IO.File]::WriteAllText($bootMarker, $uiStartedAt)
                 Start-Process $url
             }
         }
-    } else {
+    } elseif (-not $uiRunning) {
         Stop-HostBridgeProcesses
         $unresponsiveCount = 0
-        if (-not $brRunning) { $lastBridgeContainerStart = "" }
     }
-
-    Start-Sleep -Seconds 3
+    Start-Sleep -Seconds 4
 }

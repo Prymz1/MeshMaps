@@ -22,8 +22,54 @@ def _open_ble_window(sec=5.0):
     _ALLOW_BLE_SCAN_UNTIL = max(_ALLOW_BLE_SCAN_UNTIL, _mm_time.time() + float(sec))
 
 try:
+    import inspect as _mm_inspect
     import bleak as _mm_bleak
+    from bleak.backends.device import BLEDevice as _mm_BLEDevice
     _OrigBleakScanner = _mm_bleak.BleakScanner
+
+    class _MockWinRTAdvArgs:
+        def __init__(self, addr_u64, addr_type):
+            self.bluetooth_address = addr_u64
+            self.bluetooth_address_type = addr_type
+            self.raw_signal_strength_in_dbm = -60
+            self.advertisement = None
+
+    def _make_winrt_ble_device(mac_str, name_str, addr_u64, addr_type):
+        mock_args = _MockWinRTAdvArgs(addr_u64, addr_type)
+        details_obj = mock_args
+        try:
+            from bleak.backends.winrt import scanner as _wsc
+            raw_cls = getattr(_wsc, "_RawAdvData", None)
+            if raw_cls is not None:
+                details_obj = raw_cls(mock_args, None)
+        except Exception:
+            pass
+        sig_params = _mm_inspect.signature(_mm_BLEDevice.__init__).parameters
+        if "rssi" in sig_params:
+            return _mm_BLEDevice(mac_str, name_str or mac_str, details_obj, rssi=-60)
+        return _mm_BLEDevice(mac_str, name_str or mac_str, details_obj)
+
+    async def _winrt_fallback_find_device(addr: str):
+        s = str(addr or "").strip().upper()
+        if len(s) != 17 or s.count(":") != 5:
+            return None
+        for pkg in ("winrt.windows", "winsdk.windows", "bleak_winrt.windows"):
+            try:
+                wbt = __import__(f"{pkg}.devices.bluetooth", fromlist=["BluetoothLEDevice"])
+                mac_int = int(s.replace(":", ""), 16)
+                dev = await wbt.BluetoothLEDevice.from_bluetooth_address_async(mac_int)
+                if dev is not None:
+                    nm = getattr(dev, "name", None) or s
+                    atype = getattr(dev, "bluetooth_address_type", None)
+                    try:
+                        dev.close()
+                    except Exception:
+                        pass
+                    return _make_winrt_ble_device(s, nm, mac_int, atype)
+            except Exception:
+                continue
+        return None
+
     class _WifiSafeBleScanner(_OrigBleakScanner):
         def __init__(self, *a, **kw):
             if _HAS_BLE_ADAPTER and _mm_time.time() <= _ALLOW_BLE_SCAN_UNTIL:
@@ -37,7 +83,10 @@ try:
         async def find_device_by_address(cls, addr, *a, **kw):
             if not _HAS_BLE_ADAPTER or _mm_time.time() > _ALLOW_BLE_SCAN_UNTIL:
                 return None
-            return await _OrigBleakScanner.find_device_by_address(addr, *a, **kw)
+            found = await _OrigBleakScanner.find_device_by_address(addr, *a, **kw)
+            if found is not None:
+                return found
+            return await _winrt_fallback_find_device(addr)
     _mm_bleak.BleakScanner = _WifiSafeBleScanner
 except Exception:
     pass
@@ -48,7 +97,8 @@ import asyncio, atexit, base64, collections, json, os, signal, sys, tempfile, th
 
 _DATA_DIR = os.path.abspath(os.environ.get("MESHMAPS_DATA_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "ui"))
 os.makedirs(_DATA_DIR, exist_ok=True)
-_LOG_PATH = os.environ.get("MESHMAPS_BRIDGE_LOG") or os.path.join(_DATA_DIR, "meshmaps_bridge.log")
+_IS_DOCKER_STANDBY = (os.name != "nt" and os.path.exists(os.path.join(_DATA_DIR, ".windows_host_ble")))
+_LOG_PATH = os.environ.get("MESHMAPS_BRIDGE_LOG") or os.path.join(_DATA_DIR, "meshmaps_bridge_container.log" if _IS_DOCKER_STANDBY else "meshmaps_bridge.log")
 
 _LOG_LOCK = threading.Lock()
 _LOG_RING = collections.deque(maxlen=800)
@@ -117,6 +167,18 @@ sys.stderr = _Tee(sys.stderr, _LOG_PATH, capture=True)
 import meshweb_hub
 meshweb_hub.install()
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+if os.name == "nt":
+    import socket as _mm_excl_sock
+    ThreadingHTTPServer.allow_reuse_address = False
+    _mm_orig_server_bind = ThreadingHTTPServer.server_bind
+    def _mm_exclusive_server_bind(self):
+        if hasattr(_mm_excl_sock, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(_mm_excl_sock.SOL_SOCKET, _mm_excl_sock.SO_EXCLUSIVEADDRUSE, 1)
+            except Exception:
+                pass
+        return _mm_orig_server_bind(self)
+    ThreadingHTTPServer.server_bind = _mm_exclusive_server_bind
 import meshtastic.ble_interface as mb
 import meshtastic.serial_interface as ms
 from meshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2, storeforward_pb2, config_pb2
@@ -141,6 +203,7 @@ if "SerialInterface" in globals():
 
 NODES_OUT = os.path.join(_DATA_DIR, "mesh-nodes.json")
 GPS_OUT = os.path.join(_DATA_DIR, "local-gps.json")
+CLIENT_GPS_FILE = os.path.join(_DATA_DIR, "client-gps.json")
 HTTP_PORT = int(os.environ.get("MESHMAPS_BRIDGE_PORT", "8451"))
 BIND_HOST = os.environ.get("MESHMAPS_BIND_HOST", "0.0.0.0")
 DUMP_SECONDS = int(os.environ.get("MESHMAPS_DUMP_SECONDS", "20"))
@@ -642,8 +705,7 @@ class RadioCacheStore:
             return
         if mp.decoded.portnum != portnums_pb2.PortNum.TEXT_MESSAGE_APP:
             return
-        if int(getattr(mp, 'to', 0) or 0) != 0xFFFFFFFF:
-            return
+        # Cache both broadcast and direct outgoing text messages
         ad = norm_addr(addr)
         with self._lock:
             e = self._ensure(ad)
@@ -761,27 +823,31 @@ class RadioCacheStore:
                     if pnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
                         dest_num = int(getattr(mp, "to", 0) or 0)
                         txt_preview = mp.decoded.payload.decode("utf-8", errors="replace")[:60]
-                        if dest_num != 0xFFFFFFFF:
-                            print(f"[{ts()}] [DM] Live DM on {ad} (!{getattr(mp, 'from', 0):08x} -> !{dest_num:08x}): {txt_preview}", flush=True)
-                            return fr, True
                         rx_t = int(mp.rx_time) if mp.rx_time else now_pkt
-                        if abs(rx_t - now_pkt) > 7200:
+                        if abs(rx_t - now_pkt) > 86400 * 7:
                             rx_t = now_pkt
                         fr_copy = mesh_pb2.FromRadio()
                         fr_copy.CopyFrom(fr)
                         fr_copy.packet.rx_time = rx_t
                         raw_bytes = fr_copy.SerializeToString()
                         added = self._append_msg_locked(e, mp.id, raw_bytes, rx_ts=rx_t)
-                        if added:
+                        if dest_num != 0xFFFFFFFF:
+                            if added:
+                                print(f"[{ts()}] [DM] Saved DM on {ad} (!{getattr(mp, 'from', 0):08x} -> !{dest_num:08x}): {txt_preview}", flush=True)
+                        elif added:
                             print(f"[{ts()}] [CHAT-LOG] Saved ch={mp.channel} broadcast on {ad} (from !{getattr(mp, 'from', 0):08x}): {txt_preview}", flush=True)
                         return fr, added
                     elif pnum == portnums_pb2.PortNum.STORE_FORWARD_APP:
                         try:
                             sf = storeforward_pb2.StoreAndForward()
                             sf.ParseFromString(mp.decoded.payload)
-                            if sf.HasField("text") and sf.text and int(getattr(mp, "to", 0) or 0) == 0xFFFFFFFF:
+                            if sf.HasField("text") and sf.text:
                                 syn_fr = mesh_pb2.FromRadio()
                                 syn_fr.packet.CopyFrom(mp)
+                                rr_val = int(getattr(sf, "rr", 0) or 0)
+                                bcast_enum = int(getattr(storeforward_pb2.StoreAndForward.RequestResponse, "ROUTER_TEXT_BROADCAST", 8))
+                                if rr_val == bcast_enum or int(getattr(mp, "to", 0) or 0) == 0xFFFFFFFF:
+                                    syn_fr.packet.to = 0xFFFFFFFF
                                 syn_fr.packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
                                 syn_fr.packet.decoded.payload = bytes(sf.text)
                                 rx_t = int(mp.rx_time) if mp.rx_time else now_pkt
@@ -1175,6 +1241,9 @@ def build_ui_payload():
                     "state": "syncing" if syncing["addr"] == ad else "offline",
                     "packets": syncing["packets"] if syncing["addr"] == ad else 0,
                     "cached": CACHE.has_warm_nodes(ad),
+                    "rssi": item.get("rssi"),
+                    "seen_ts": item.get("seen_ts"),
+                    "os_connected": bool(item.get("os_connected")),
                 }
         if syncing["addr"] and syncing["addr"] not in sessions and syncing["addr"] not in avail_map:
             sad = syncing["addr"]
@@ -1261,100 +1330,378 @@ def safe_close_iface(iface):
     t.join(3.5)
 
 import re as _mm_scan_re
+import uuid as _mm_uuid
 
 _MESH_SERVICE_UUID = "6ba1b218-15a8-461f-9fa8-5dcae273eafd"
+_NORDIC_DFU_UUIDS = {
+    "0000fe59-0000-1000-8000-00805f9b34fb",
+    "00001530-1212-efde-1523-785feabcd123",
+}
 _MESH_BLE_NAME_RE = _mm_scan_re.compile(
     r"(?:meshtastic|thinknode|t-?beam|t-?echo|t-?deck|heltec|rak4631|wisblock|"
-    r"sensecap|t1000|lilygo|xiao|station[-_ ]?g2|nano[-_ ]?g2|canary|muzi|nomad|_[0-9a-fA-F]{4}$)",
+    r"sensecap|t1000|lilygo|xiao|station[-_ ]?g2|nano[-_ ]?g2|canary|muzi|nomad|"
+    r"base\s*station|rocmesh|_[0-9a-fA-F]{4}$)",
     _mm_scan_re.I,
 )
+_IGNORE_BLE_NAME_RE = _mm_scan_re.compile(
+    r"(?:buds|airpods|galaxy|z\s*fold|iphone|ipad|watch|\[tv\]|samsung\s*tv|roku|lg\s*webos|"
+    r"bluetti|^el\d+v|mouse|keyboard|xbox|playstation|controller|headphone|speaker|jbl|bose|sonos)",
+    _mm_scan_re.I,
+)
+_NON_MESH_MFG_IDS = {0x004C, 0x0075, 0x0006, 0x00E0, 0x06A8, 0x4C42}  # Apple, Samsung, Microsoft, Google, Midea, Bluetti
+
 _BOOT_SCAN_DONE = False
 _AUTOCONNECT_ALL_ONCE = False
+_BLE_SCAN_ACTIVE = threading.Event()
+_SCAN_CACHE_FILE = os.path.join(_DATA_DIR, "ble-scan-cache.json")
+_ROLLING_BLE_TTL = 600.0  # Keep discovered BLE radios visible for 10 minutes
+_DISCOVERED_BLE_CACHE = {}  # mac -> {"name": str, "rssi": int|None, "seen_ts": float, "os_connected": bool}
 
-def _ble_discover_map(timeout=4.5, force=False):
-    global _LAST_BLE_SCAN_TS, _ALLOW_BLE_SCAN_UNTIL
+
+def _load_rolling_ble_cache():
+    if _DISCOVERED_BLE_CACHE or not os.path.exists(_SCAN_CACHE_FILE):
+        return
+    try:
+        raw = json.load(open(_SCAN_CACHE_FILE, "r", encoding="utf-8"))
+        now = time.time()
+        if isinstance(raw, dict):
+            for mac, info in raw.items():
+                if isinstance(info, dict) and (now - float(info.get("seen_ts") or 0)) <= _ROLLING_BLE_TTL:
+                    _DISCOVERED_BLE_CACHE[norm_addr(mac, "ble")] = info
+    except Exception:
+        pass
+
+
+def _save_rolling_ble_cache():
+    try:
+        now = time.time()
+        clean = {
+            k: v for k, v in _DISCOVERED_BLE_CACHE.items()
+            if (now - float(v.get("seen_ts") or 0)) <= _ROLLING_BLE_TTL
+        }
+        write_json(_SCAN_CACHE_FILE, clean)
+    except Exception:
+        pass
+
+
+async def _winrt_enrich_and_connected(seen_records: dict, trusted_macs: set):
+    """
+    1. Resolves cached WinRT device name & cached Meshtastic GATT service (6ba1b218-...)
+       for weak/roof advertisements whose SCAN_RSP packet dropped.
+    2. Detects Meshtastic BLE radios currently held CONNECTED at the Windows OS level
+       (which stops nRF52 radios from sending BLE advertisements).
+    """
+    wbt = None
+    wde = None
+    for pkg in ("winrt.windows", "winsdk.windows", "bleak_winrt.windows"):
+        try:
+            wbt = __import__(f"{pkg}.devices.bluetooth", fromlist=["BluetoothLEDevice", "BluetoothCacheMode", "BluetoothConnectionStatus"])
+            wde = __import__(f"{pkg}.devices.enumeration", fromlist=["DeviceInformation"])
+            break
+        except Exception:
+            continue
+    if wbt is None or wde is None:
+        return
+
+    BluetoothLEDevice = wbt.BluetoothLEDevice
+    BluetoothCacheMode = getattr(wbt, "BluetoothCacheMode", None)
+    BluetoothConnectionStatus = getattr(wbt, "BluetoothConnectionStatus", None)
+    DeviceInformation = wde.DeviceInformation
+    cached_mode = getattr(BluetoothCacheMode, "CACHED", getattr(BluetoothCacheMode, "Cached", 0)) if BluetoothCacheMode else 0
+    mesh_guid = _mm_uuid.UUID(_MESH_SERVICE_UUID)
+
+    async def _inspect_winrt_mac(mac_str: str):
+        dev = None
+        try:
+            mac_int = int(mac_str.replace(":", ""), 16)
+            dev = await BluetoothLEDevice.from_bluetooth_address_async(mac_int)
+            if dev is None:
+                return None, False, False
+            w_name = (getattr(dev, "name", None) or "").strip()
+            if w_name.upper().replace("-", ":") == mac_str or "?" in w_name:
+                w_name = ""
+            c_stat = getattr(dev, "connection_status", 0)
+            is_conn = (int(c_stat) == 1)
+            has_mesh_gatt = False
+            if hasattr(dev, "get_gatt_services_for_uuid_async"):
+                try:
+                    srvs = await dev.get_gatt_services_for_uuid_async(mesh_guid, cached_mode)
+                    if srvs and getattr(srvs, "services", None) and len(srvs.services) > 0:
+                        has_mesh_gatt = True
+                except Exception:
+                    pass
+            return w_name, has_mesh_gatt, is_conn
+        except Exception:
+            return None, False, False
+        finally:
+            if dev is not None:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+
+    # A. Enrich any unidentified on-air BLE devices using zero-airtime WinRT cache
+    for mac, rec in list(seen_records.items()):
+        if rec["ignored"]:
+            continue
+        if not rec["is_mesh"] or not rec["name"]:
+            w_nm, has_gatt, is_conn = await _inspect_winrt_mac(mac)
+            if w_nm and not rec["name"] and not _IGNORE_BLE_NAME_RE.search(w_nm):
+                rec["name"] = w_nm
+            if w_nm and _IGNORE_BLE_NAME_RE.search(w_nm):
+                rec["ignored"] = True
+                rec["is_mesh"] = False
+                continue
+            if has_gatt or (w_nm and _MESH_BLE_NAME_RE.search(w_nm)) or (mac in trusted_macs):
+                rec["is_mesh"] = True
+            if is_conn:
+                rec["os_connected"] = True
+
+    # B. Discover Meshtastic radios currently held CONNECTED by Windows OS (invisible to BleakScanner!)
+    if BluetoothConnectionStatus is not None and hasattr(BluetoothLEDevice, "get_device_selector_from_connection_status"):
+        try:
+            conn_enum = getattr(BluetoothConnectionStatus, "CONNECTED", getattr(BluetoothConnectionStatus, "Connected", 1))
+            sel = BluetoothLEDevice.get_device_selector_from_connection_status(conn_enum)
+            devs = await DeviceInformation.find_all_async(sel)
+            for dinfo in (devs or []):
+                did = str(getattr(dinfo, "id", "") or "")
+                m_mac = _mm_scan_re.search(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}|[0-9a-fA-F]{12})$", did)
+                mac_c = ""
+                if m_mac:
+                    raw_h = m_mac.group(1).replace(":", "").upper()
+                    if len(raw_h) == 12:
+                        mac_c = ":".join(raw_h[i:i+2] for i in range(0, 12, 2))
+                if not mac_c:
+                    continue
+                d_nm = (getattr(dinfo, "name", None) or "").strip()
+                if d_nm and _IGNORE_BLE_NAME_RE.search(d_nm):
+                    continue
+                w_nm, has_gatt, is_conn = await _inspect_winrt_mac(mac_c)
+                best_nm = w_nm or (d_nm if "?" not in d_nm else "")
+                if best_nm and _IGNORE_BLE_NAME_RE.search(best_nm):
+                    continue
+                if has_gatt or (best_nm and _MESH_BLE_NAME_RE.search(best_nm)) or (mac_c in trusted_macs):
+                    prev = seen_records.get(mac_c)
+                    if prev is None:
+                        seen_records[mac_c] = {
+                            "name": best_nm or None,
+                            "rssi": -55,
+                            "is_mesh": True,
+                            "ignored": False,
+                            "os_connected": True,
+                        }
+                    else:
+                        prev["is_mesh"] = True
+                        prev["os_connected"] = True
+                        if best_nm and not prev["name"]:
+                            prev["name"] = best_nm
+        except Exception:
+            pass
+
+
+def _ble_discover_map(timeout=6.0, force=False, usb_seed=None, known_map=None, trusted_macs=None):
+    global _LAST_BLE_SCAN_TS, _ALLOW_BLE_SCAN_UNTIL, last_scan
     if not _HAS_BLE_ADAPTER:
         return {}
+    try:
+        import ble_pin_pair as _bpp_scan
+        if _bpp_scan.is_pairing_active():
+            return None
+    except Exception:
+        pass
+
     now = time.time()
     if not force and WIFI_SAFE_BLE and _LAST_BLE_SCAN_TS > 0.0 and (now - _LAST_BLE_SCAN_TS) < 22.0:
         return None
+
     _LAST_BLE_SCAN_TS = now
-    res = {}
-    prev_until = _ALLOW_BLE_SCAN_UNTIL
-    _open_ble_window(float(timeout) + 6.0)
+    eff_timeout = float(timeout)
+    _open_ble_window(eff_timeout + 12.0)
+    if force:
+        _BLE_SCAN_ACTIVE.set()
+        time.sleep(0.2)
+
+    known_map = known_map or {}
+    trusted_macs = trusted_macs or set()
+    seen_records = {}  # mac -> {"name": str|None, "rssi": int|None, "is_mesh": bool, "ignored": bool, "os_connected": bool}
     orig_scanner = globals().get("_OrigBleakScanner")
-    loop = asyncio.new_event_loop() if orig_scanner is not None else None
-    try:
-        if orig_scanner is not None and loop is not None:
-            raw_adv = loop.run_until_complete(orig_scanner.discover(timeout=float(timeout), return_adv=True))
-            items = list(raw_adv.values()) if isinstance(raw_adv, dict) else [(d, None) for d in (raw_adv or [])]
-        else:
-            items = [(d, None) for d in mb.BLEInterface.scan()]
-        mesh_cnt = 0
-        for dev, adv in items:
+    loop = asyncio.new_event_loop()
+
+    async def _stream_scan():
+        def _on_adv(dev, adv):
             ad = norm_addr(getattr(dev, "address", ""), "ble")
             if not ad:
-                continue
-            adv_nm = getattr(adv, "local_name", None) if adv is not None else None
-            dev_nm = getattr(dev, "name", None)
-            nm = (adv_nm or dev_nm or "").strip()
-            if nm and nm.upper().replace("-", ":") == ad:
-                nm = ""
-            uuids = [str(u).lower() for u in (getattr(adv, "service_uuids", None) or [])] if adv is not None else []
-            is_mesh = (_MESH_SERVICE_UUID in uuids) or bool(nm and _MESH_BLE_NAME_RE.search(nm)) or (adv is None)
-            if is_mesh:
-                mesh_cnt += 1
-            prev_e = res.get(ad)
-            if prev_e is None or (nm and not prev_e[0]) or (is_mesh and not prev_e[1]):
-                res[ad] = (nm or None, bool(is_mesh or (prev_e and prev_e[1])))
-        if force or mesh_cnt > 0:
-            print(f"[{ts()}] [SCAN] BLE scan complete: {mesh_cnt} Meshtastic radio(s) seen ({len(items)} BLE advertisements)", flush=True)
+                return
+            rec = seen_records.get(ad)
+            if rec is None:
+                rec = {"name": None, "rssi": None, "is_mesh": ad in trusted_macs, "ignored": False, "os_connected": False}
+                seen_records[ad] = rec
+
+            adv_nm = (getattr(adv, "local_name", None) or "").strip() if adv is not None else ""
+            dev_nm = (getattr(dev, "name", None) or "").strip()
+            for cand_nm in (adv_nm, dev_nm):
+                if cand_nm and cand_nm.upper().replace("-", ":") != ad and "?" not in cand_nm:
+                    if not rec["name"] or len(cand_nm) > len(rec["name"]):
+                        rec["name"] = cand_nm
+
+            rssi_v = getattr(adv, "rssi", None) if adv is not None else None
+            if isinstance(rssi_v, (int, float)) and -125 < rssi_v < 0:
+                rec["rssi"] = int(rssi_v) if rec["rssi"] is None else max(rec["rssi"], int(rssi_v))
+
+            mfg_keys = set((getattr(adv, "manufacturer_data", None) or {}).keys()) if adv is not None else set()
+            if (rec["name"] and _IGNORE_BLE_NAME_RE.search(rec["name"])) or (mfg_keys & _NON_MESH_MFG_IDS):
+                if ad not in trusted_macs:
+                    rec["ignored"] = True
+                    rec["is_mesh"] = False
+                    return
+
+            uuids = {str(u).lower() for u in (getattr(adv, "service_uuids", None) or [])} if adv is not None else set()
+            srv_keys = {str(k).lower() for k in (getattr(adv, "service_data", None) or {}).keys()} if adv is not None else set()
+            has_dfu = bool((uuids | srv_keys) & _NORDIC_DFU_UUIDS)
+            if (
+                (_MESH_SERVICE_UUID in uuids)
+                or (_MESH_SERVICE_UUID in srv_keys)
+                or has_dfu
+                or bool(rec["name"] and _MESH_BLE_NAME_RE.search(rec["name"]))
+                or (ad in trusted_macs)
+            ):
+                rec["is_mesh"] = True
+                ts_now = time.time()
+                best_lbl = rec["name"] or known_map.get(ad) or f"Meshtastic ({ad[-5:]})"
+                _DISCOVERED_BLE_CACHE[ad] = {
+                    "name": best_lbl,
+                    "rssi": rec["rssi"],
+                    "seen_ts": ts_now,
+                    "os_connected": False,
+                }
+                if usb_seed is not None:
+                    with lock:
+                        cur_list = list(usb_seed)
+                        for m_ad, m_info in _DISCOVERED_BLE_CACHE.items():
+                            if (ts_now - float(m_info.get("seen_ts") or 0)) <= _ROLLING_BLE_TTL:
+                                cur_list.append({
+                                    "type": "ble",
+                                    "name": m_info.get("name") or known_map.get(m_ad) or f"Meshtastic ({m_ad[-5:]})",
+                                    "address": m_ad,
+                                    "rssi": m_info.get("rssi"),
+                                    "seen_ts": int(m_info.get("seen_ts") or ts_now),
+                                    "os_connected": bool(m_info.get("os_connected")),
+                                    "live_now": (ts_now - float(m_info.get("seen_ts") or 0)) <= 30.0,
+                                })
+                        last_scan = cur_list
+
+        if orig_scanner is not None:
+            try:
+                scanner = orig_scanner(detection_callback=_on_adv, scanning_mode="active")
+            except TypeError:
+                scanner = orig_scanner(detection_callback=_on_adv)
+            await scanner.start()
+            try:
+                await asyncio.sleep(eff_timeout)
+            finally:
+                await scanner.stop()
+        else:
+            for d in mb.BLEInterface.scan():
+                _on_adv(d, None)
+
+        await _winrt_enrich_and_connected(seen_records, trusted_macs)
+
+    try:
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(_stream_scan())
+        mesh_hits = [ad for ad, r in seen_records.items() if r["is_mesh"] and not r["ignored"]]
+        if force or mesh_hits:
+            hit_desc = ", ".join(
+                f"{seen_records[a]['name'] or known_map.get(a) or a} ({a}{', OS-link' if seen_records[a]['os_connected'] else ''})"
+                for a in mesh_hits
+            ) or "none in this window"
+            print(f"[{ts()}] [SCAN] BLE scan ({eff_timeout:.1f}s): {len(mesh_hits)} Meshtastic node(s) [{hit_desc}] ({len(seen_records)} BLE total)", flush=True)
     except Exception as e:
         print(f"[{ts()}] [SCAN] BLE scan warning: {e}", flush=True)
     finally:
-        if loop is not None:
-            try:
-                loop.close()
-            except Exception:
-                pass
-        _ALLOW_BLE_SCAN_UNTIL = prev_until if (prev_until - _mm_time.time()) > 0 else 0.0
-    return res
+        _BLE_SCAN_ACTIVE.clear()
+        try:
+            loop.close()
+        except Exception:
+            pass
+        _ALLOW_BLE_SCAN_UNTIL = max(_ALLOW_BLE_SCAN_UNTIL, _mm_time.time() + 15.0)
 
-def scan_all(timeout=4.5, force=False):
+    out_map = {}
+    for ad, r in seen_records.items():
+        if not r["ignored"]:
+            out_map[ad] = (r["name"], r["is_mesh"], r["rssi"], r["os_connected"])
+    return out_map
+
+
+def scan_all(timeout=6.0, force=False):
     global last_scan
+    _load_rolling_ble_cache()
     try:
-        usb_out = [{"type": "usb", "name": f"USB ({p})", "address": p} for p in findPorts(True)]
+        usb_out = [{"type": "usb", "name": f"USB ({p})", "address": p, "live_now": True} for p in findPorts(True)]
     except Exception:
         usb_out = []
+
     known_items = load_known()
     known_map = {x["address"]: x["name"] for x in known_items if x.get("type") == "ble"}
     cached_ble = {a for a in CACHE.all_addresses() if ":" in str(a)}
+    trusted_macs = set(known_map.keys()) | cached_ble
 
     adv_map = None
-    acquired = ble_hw_lock.acquire(timeout=10.0 if force else 2.0)
+    acquired = ble_hw_lock.acquire(timeout=14.0 if force else 2.0)
     if acquired:
         try:
-            adv_map = _ble_discover_map(timeout=timeout, force=force)
+            adv_map = _ble_discover_map(
+                timeout=timeout,
+                force=force,
+                usb_seed=usb_out,
+                known_map=known_map,
+                trusted_macs=trusted_macs,
+            )
         finally:
             ble_hw_lock.release()
 
-    if adv_map is None:
-        with lock:
-            prev_ble = [dict(x) for x in last_scan if x.get("type") == "ble"]
-            out = usb_out + prev_ble
-            last_scan = out
-        return out
-
-    out = list(usb_out)
+    now = time.time()
     name_updates = []
-    for ad, (nm, is_mesh) in adv_map.items():
-        if is_mesh or ad in known_map or ad in cached_ble:
-            best_nm = nm or known_map.get(ad) or f"Meshtastic ({ad[-5:]})"
-            out.append({"type": "ble", "name": best_nm, "address": ad})
-            if ad in known_map and nm and known_map[ad] in (ad, "Meshtastic BLE"):
-                name_updates.append({"type": "ble", "name": nm, "address": ad})
+    if adv_map is not None:
+        for ad, tup in adv_map.items():
+            nm, is_mesh, rssi_v, os_conn = tup
+            if is_mesh or ad in trusted_macs:
+                prev_c = _DISCOVERED_BLE_CACHE.get(ad) or {}
+                best_nm = nm or prev_c.get("name") or known_map.get(ad) or f"Meshtastic ({ad[-5:]})"
+                _DISCOVERED_BLE_CACHE[ad] = {
+                    "name": best_nm,
+                    "rssi": rssi_v if rssi_v is not None else prev_c.get("rssi"),
+                    "seen_ts": now,
+                    "os_connected": bool(os_conn),
+                }
+                if ad in known_map and nm and known_map[ad] in (ad, "Meshtastic BLE"):
+                    name_updates.append({"type": "ble", "name": nm, "address": ad})
+        _save_rolling_ble_cache()
+
     if name_updates:
         save_known(name_updates, overwrite_names=True)
+
+    # Prune entries older than 10 minutes & build unified Available Radios list
+    expired = [k for k, v in _DISCOVERED_BLE_CACHE.items() if (now - float(v.get("seen_ts") or 0)) > _ROLLING_BLE_TTL]
+    for k in expired:
+        _DISCOVERED_BLE_CACHE.pop(k, None)
+
+    out = list(usb_out)
+    for ad, info in sorted(
+        _DISCOVERED_BLE_CACHE.items(),
+        key=lambda kv: (-(kv[1].get("rssi") or -99), kv[0]),
+    ):
+        seen_t = float(info.get("seen_ts") or 0)
+        out.append({
+            "type": "ble",
+            "name": known_map.get(ad) or info.get("name") or f"Meshtastic ({ad[-5:]})",
+            "address": ad,
+            "rssi": info.get("rssi"),
+            "seen_ts": int(seen_t),
+            "os_connected": bool(info.get("os_connected")),
+            "live_now": (now - seen_t) <= 30.0,
+        })
+
     with lock:
         last_scan = out
     if force and usb_out:
@@ -1372,6 +1719,24 @@ def _best_lh(now_i, *vals):
             except Exception:
                 pass
     return best
+
+def _load_valid_client_gps():
+    if not os.path.exists(CLIENT_GPS_FILE):
+        return None
+    try:
+        d = json.load(open(CLIENT_GPS_FILE, "r", encoding="utf-8"))
+        lat = d.get("lat")
+        lon = d.get("lon")
+        if lat is None or lon is None:
+            return None
+        lat_f, lon_f = float(lat), float(lon)
+        if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+            return None
+        if abs(lat_f) < 0.001 and abs(lon_f) < 0.001:
+            return None
+        return (round(lat_f, 6), round(lon_f, 6))
+    except Exception:
+        return None
 
 def dump_maps(iface):
     now_i = int(time.time())
@@ -1511,6 +1876,34 @@ def dump_maps(iface):
                 }
 
     act_id = f"!{my_num:08x}" if isinstance(my_num, int) else None
+    if act_id and act_id not in merged:
+        cgps = _load_valid_client_gps()
+        if cgps:
+            fb_lat, fb_lon = cgps
+            sname_fb = (gps.get("shortName") or act_id[-4:]).strip()
+            merged[act_id] = {
+                "id": act_id,
+                "num": int(my_num),
+                "name": gps.get("name") or sname_fb or act_id,
+                "shortName": sname_fb,
+                "lat": fb_lat,
+                "lon": fb_lon,
+                "alt": None,
+                "battery": None,
+                "snr": None,
+                "lastHeard": now_i,
+                "hopsAway": 0,
+                "relayNode": None,
+                "role": local_dev_role or "CLIENT",
+                "hwModel": None,
+                "isLocalActive": True,
+                "gpsFallback": True,
+                "source": "DeviceGPS",
+            }
+            if gps.get("lat") is None or gps.get("lon") is None:
+                gps["lat"] = fb_lat
+                gps["lon"] = fb_lon
+                gps["approxFallback"] = True
     if act_id and act_id in merged:
         merged[act_id]["isLocalActive"] = True
         merged[act_id]["hopsAway"] = 0
@@ -1683,6 +2076,9 @@ class CleanBLE(mb.BLEInterface):
                 self._on_ble_disconnect()
                 break
 
+            if "_BLE_SCAN_ACTIVE" in globals() and _BLE_SCAN_ACTIVE.is_set():
+                time.sleep(0.3)
+                continue
             connected = bool(getattr(self, "isConnected", None) and self.isConnected.is_set())
             # Yield BLE airtime completely while a peer radio is syncing unless this radio explicitly notified FROMNUM
             if connected:
@@ -1780,6 +2176,7 @@ class CleanBLE(mb.BLEInterface):
         for attempt in (1, 2):
             if self._cancelled():
                 raise InterruptedError("Switched")
+            _open_ble_window(20.0)
             with lock:
                 syncing.update({"addr": addr, "name": self._label, "packets": 0, "phase": "Opening GATT", "cached": self._use_fast_cache})
                 _refresh_status_locked()
@@ -1801,8 +2198,8 @@ class CleanBLE(mb.BLEInterface):
                 if self._cancelled():
                     raise InterruptedError("Switched")
                 if attempt == 1 and "not found" in str(e).lower() and self._allow_scan:
-                    print(f"[{ts()}] [BLE] {self._label} not in Windows BLE cache; brief 3s scan...", flush=True)
-                    _ble_discover_map()
+                    print(f"[{ts()}] [BLE] {self._label} not in Windows BLE cache; brief 4.5s scan...", flush=True)
+                    _ble_discover_map(timeout=4.5, force=True)
                     if WIFI_SAFE_BLE:
                         time.sleep(1.2)
                 elif attempt == 1:
@@ -2165,21 +2562,24 @@ class AutoTraceRunner:
 AUTO_TRACER = AutoTraceRunner()
 
 def request_radio_history(iface, label="radio", window_min=1440, max_msgs=100):
-    """Requests offline chat history from Store & Forward module if enabled on the node or mesh."""
+    """Requests offline chat history from any Store & Forward router on the mesh."""
     try:
         my_num = (iface.getMyNodeInfo() or {}).get("num")
         if not my_num:
             return False
-        # Check if local node has Store & Forward enabled, or send to local/mesh S&F server
         sf = storeforward_pb2.StoreAndForward()
         sf.rr = storeforward_pb2.StoreAndForward.RequestResponse.CLIENT_HISTORY
         sf.history.window = int(window_min)
-        sf.history.max_messages = int(max_msgs)
+        if hasattr(sf.history, 'history_messages'):
+            sf.history.history_messages = int(max_msgs)
+        elif hasattr(sf.history, 'max_messages'):
+            sf.history.max_messages = int(max_msgs)
         mp = mesh_pb2.MeshPacket()
-        mp.to = int(my_num)
+        mp.to = 0xFFFFFFFF
+        mp.hop_limit = 3
         mp.decoded.portnum = portnums_pb2.PortNum.STORE_FORWARD_APP
         mp.decoded.payload = sf.SerializeToString()
-        mp.decoded.want_response = True
+        mp.decoded.want_response = False
         tr = mesh_pb2.ToRadio()
         tr.packet.CopyFrom(mp)
         if hasattr(iface, "_fast_until"):
@@ -2251,8 +2651,9 @@ def _open_candidate(cand, epoch_snap, allow_scan=True):
     try:
         lc = getattr(iface, "localNode", None)
         mc = getattr(lc, "moduleConfig", None) if lc else None
-        if mc and getattr(getattr(mc, "store_forward", None), "enabled", False):
-            threading.Timer(2.0, lambda: request_radio_history(iface, nm)).start()
+        sf_local = bool(mc and getattr(getattr(mc, "store_forward", None), "enabled", False))
+        if sf_local or CACHE.summary(ad).get("messages", 0) == 0:
+            threading.Timer(5.5, lambda: request_radio_history(iface, nm)).start()
     except Exception:
         pass
     return iface, info
@@ -2294,6 +2695,11 @@ def manager_loop():
     backoff_until = {}
     while True:
         manager_wake.clear()
+        if os.name != "nt" and os.path.exists(os.path.join(_DATA_DIR, ".windows_host_ble")):
+            with lock:
+                st.update({"connected": False, "status": "Standby (Windows Host BLE active)", "node": None})
+            manager_wake.wait(15.0)
+            continue
         with lock:
             cur_mode = mode
             pref = preferred_addr
@@ -2379,9 +2785,19 @@ def manager_loop():
                 trusted_addrs.add(pref)
 
             cands = []
+            try:
+                import ble_pin_pair as _bpp_chk
+                if _bpp_chk.is_pairing_active():
+                    manager_wake.wait(3.0)
+                    continue
+            except Exception:
+                pass
+            now_cand = time.time()
             for x in found:
                 ad_c = norm_addr(x["address"], x["type"])
-                if ad_c in manually_dropped:
+                if ad_c in manually_dropped or now_cand < backoff_until.get(ad_c, 0.0):
+                    continue
+                if not x.get("live_now", True) and not try_all_ble:
                     continue
                 if x["type"] == "usb" or try_all_ble or ad_c in trusted_addrs:
                     if x["type"] == "ble":
@@ -2405,7 +2821,7 @@ def manager_loop():
                 try:
                     time.sleep(0.5)
                     if cand.get("type") == "ble":
-                        _open_ble_window(12.0)
+                        _open_ble_window(16.0)
                     iface, info = _open_candidate(cand, ep, allow_scan=True)
                     with lock:
                         if cancel_epoch != ep or mode == "disconnected":
@@ -2424,6 +2840,7 @@ def manager_loop():
                 except InterruptedError:
                     break
                 except Exception as e:
+                    backoff_until[norm_addr(cand.get("address", ""), cand.get("type", "ble"))] = time.time() + 45.0
                     print(f"[{ts()}] [WARN] Could not open {cand.get('name')} ({cand.get('address')}): {e}", flush=True)
             with lock:
                 syncing.update({"addr": None, "name": None, "packets": 0, "phase": "", "cached": False})
@@ -2680,7 +3097,9 @@ function drawAvail(ds){
     const syn=d.state==='syncing'?`<span class="b b-syn">SYNCING (${d.packets||0} pkts)</span>`:'';
     const cac=d.cached?'<span class="b b-cac">CACHED</span>':'';
     const b=d.state==='syncing'?'<button class="s" disabled>Connecting...</button>':`<button onclick="conn(window._av[${i}])">Connect</button>`;
-    return `<div class="r"><div><b>${d.name}</b>${syn}${cac}<div class="m">${d.type.toUpperCase()} &middot; ${d.address}</div></div>${b}</div>`;
+    const sig=d.os_connected?' &middot; <span style="color:#38bdf8">Windows BLE Link Ready</span>':(d.rssi?` &middot; ${d.rssi} dBm`:'');
+    const seen=d.seen_ts?` &middot; seen ${ago(d.seen_ts)}`:'';
+    return `<div class="r"><div><b>${d.name}</b>${syn}${cac}<div class="m">${d.type.toUpperCase()} &middot; ${d.address}${sig}${seen}</div></div><div class="btns">${b}</div></div>`;
   }).join('');
 }
 function drawSaved(sv){
@@ -2713,7 +3132,7 @@ async function discAll(){await fetch('api/disconnect',{method:'POST',headers:{'C
 async function syncHist(addr){await fetch('api/history/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});setTimeout(poll,1000);}
 async function discOne(addr){await fetch('api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});poll();}
 poll();pollLogs();setInterval(poll,1500);setInterval(pollLogs,1000);
-</script><script src="api/pin-ui.js?v=20261129_115103"></script>
+</script><script src="api/pin-ui.js?v=20261129_162228"></script>
 </body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -2729,7 +3148,7 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self, "_quiet_log", False):
             return
         code = str(a[1]) if len(a) > 1 else ""
-        if self.path.startswith(("/api/status", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_115103", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
+        if self.path.startswith(("/api/status", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_162228", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
             return
         if self.path.startswith("/api/v1/toradio") and code == "503":
             now = time.time()
@@ -2813,7 +3232,7 @@ class Handler(BaseHTTPRequestHandler):
                 cur_seq = _LOG_SEQ
             return self._send(json.dumps({"seq": cur_seq, "lines": items}).encode("utf-8"), "application/json")
         if self.path.startswith("/api/scan"):
-            scan_all(timeout=4.5, force=True)
+            scan_all(timeout=6.5, force=True)
             return self._send(json.dumps(build_ui_payload()).encode("utf-8"), "application/json")
         if self.path.startswith("/api/v1/fromradio"):
             with lock:
@@ -2831,6 +3250,29 @@ class Handler(BaseHTTPRequestHandler):
         global mode, preferred_addr, manual_request_addr, active_addr, cancel_epoch
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         req = json.loads(raw.decode("utf-8")) if raw else {}
+
+        if self.path.startswith("/api/client-gps"):
+            lat = req.get("lat")
+            lon = req.get("lon", req.get("lng"))
+            try:
+                lat_f, lon_f = float(lat), float(lon)
+                if math.isfinite(lat_f) and math.isfinite(lon_f) and (abs(lat_f) > 0.001 or abs(lon_f) > 0.001):
+                    prev_cg = _load_valid_client_gps()
+                    write_json(CLIENT_GPS_FILE, {"lat": round(lat_f, 6), "lon": round(lon_f, 6), "updated": int(time.time())})
+                    moved = (prev_cg is None) or (abs(prev_cg[0] - lat_f) > 0.0002) or (abs(prev_cg[1] - lon_f) > 0.0002)
+                    with lock:
+                        act_s = sessions.get(active_addr)
+                        has_local_in_map = any(x.get("isLocalActive") for x in (_LATEST_MAP_STATE.get("nodes") or []))
+                    if act_s and _iface_alive(act_s["iface"]) and (moved or not has_local_in_map):
+                        try:
+                            dump_maps(act_s["iface"])
+                        except Exception:
+                            pass
+                    self._quiet_log = True
+                    return self._send(b'{"ok":true}')
+            except Exception:
+                pass
+            return self._send(b'{"ok":false}', code=400)
 
         if self.path.startswith("/api/autotrace"):
             act = req.get("action", "status")
@@ -3120,7 +3562,7 @@ class MeshMapsHandler(Handler):
 
     def do_GET(self):
         if self.path.startswith("/api/scan"):
-            _open_ble_window(12.0)
+            _open_ble_window(16.0)
             return super().do_GET()
         if self.path.startswith("/json/report"):
             self._quiet_log = True
@@ -3197,7 +3639,8 @@ atexit.register(_shutdown_all)
 # Clean Ctrl+C handled via KeyboardInterrupt + atexit without WinError 10038 wakeup socket conflict
 
 def main():
-    AUTO_TRACER.start_worker()
+    if not (os.name != "nt" and os.path.exists(os.path.join(_DATA_DIR, ".windows_host_ble"))):
+        AUTO_TRACER.start_worker()
     ThreadingHTTPServer.allow_reuse_address = (os.name != "nt")
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256

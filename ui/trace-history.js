@@ -287,6 +287,9 @@
         ev.preventDefault();
         clearMapHighlight();
       };
+      var cntNow = (state.data && state.data.stats && state.data.stats.total_successful) || (state.data && state.data.traces ? state.data.traces.length : 0);
+      var badgeInit = document.getElementById("mm-pt-cnt");
+      if (badgeInit) badgeInit.textContent = "(" + cntNow + ")";
     }
 
     // Bind #chkPaths once so toggling Node Paths hides/restores Past Traces immediately
@@ -825,4 +828,5 @@
     fetchHistory();
   }
   setInterval(injectSidebarButtons, 2000);
+  setInterval(fetchHistory, 6000);
 })();

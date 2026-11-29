@@ -109,19 +109,60 @@ def _load_node_catalog():
         except Exception:
             pass
 
-    # 2. Check cached radio node DBs so non-GPS intermediate relays also get names
-    for cp in glob.glob(os.path.join(_DATA_DIR, "*cache*.json")):
-        if cp.endswith("radio-config-cache.json"):
-            continue
+    # 2. Check cached radio node DBs (including base64 protobuf nodes in radio-cache.json)
+    rc_path = os.path.join(_DATA_DIR, "radio-cache.json")
+    if os.path.exists(rc_path):
         try:
-            raw_c = json.load(open(cp, "r", encoding="utf-8"))
-            if isinstance(raw_c, dict):
-                for v in raw_c.values():
-                    if isinstance(v, dict) and ("user" in v or "shortName" in v or "longName" in v):
-                        _ingest_node(v)
-                    elif isinstance(v, list):
-                        for it in v:
-                            _ingest_node(it)
+            import base64 as _b64
+            from meshtastic.protobuf import mesh_pb2 as _mpb
+            rc_raw = json.load(open(rc_path, "r", encoding="utf-8"))
+            if isinstance(rc_raw, dict):
+                for r_entry in rc_raw.values():
+                    if not isinstance(r_entry, dict):
+                        continue
+                    for n_s, b64_s in (r_entry.get("nodes") or {}).items():
+                        try:
+                            fr = _mpb.FromRadio()
+                            fr.ParseFromString(_b64.b64decode(b64_s))
+                            ni = fr.node_info
+                            num_i = int(ni.num or n_s)
+                            nid = ni.user.id or f"!{num_i:08x}"
+                            lat_v = ni.position.latitude_i * 1e-7 if ni.position.latitude_i else None
+                            lon_v = ni.position.longitude_i * 1e-7 if ni.position.longitude_i else None
+                            _ingest_node({
+                                "id": nid,
+                                "num": num_i,
+                                "shortName": ni.user.short_name,
+                                "longName": ni.user.long_name,
+                                "lat": lat_v,
+                                "lon": lon_v,
+                            })
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    # 3. Apply local-gps.json / client-gps.json fallback for indoor non-GPS active origin radio
+    lg_path = os.path.join(_DATA_DIR, "local-gps.json")
+    cg_path = os.path.join(_DATA_DIR, "client-gps.json")
+    if os.path.exists(lg_path):
+        try:
+            lg = json.load(open(lg_path, "r", encoding="utf-8"))
+            lnum = lg.get("nodeNum")
+            if lnum:
+                lid = f"!{int(lnum) & 0xFFFFFFFF:08x}"
+                fb_lat, fb_lon = lg.get("lat"), lg.get("lon")
+                if (fb_lat is None or fb_lon is None) and os.path.exists(cg_path):
+                    cg = json.load(open(cg_path, "r", encoding="utf-8"))
+                    fb_lat, fb_lon = cg.get("lat"), cg.get("lon")
+                _ingest_node({
+                    "id": lid,
+                    "num": int(lnum),
+                    "shortName": lg.get("shortName") or lid[-4:],
+                    "longName": lg.get("name") or lid,
+                    "lat": fb_lat,
+                    "lon": fb_lon,
+                })
         except Exception:
             pass
     return cat

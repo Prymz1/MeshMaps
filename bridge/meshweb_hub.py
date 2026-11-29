@@ -793,6 +793,9 @@ def get_live_connectedness() -> dict:
             elif k:
                 king_labels.append(str(k).strip())
 
+    clean_kings = list(dict.fromkeys(x for x in king_labels if x))
+    if clean_kings:
+        king_count = len(clean_kings)
     return {
         "ok": True,
         "score": score_int,
@@ -800,7 +803,7 @@ def get_live_connectedness() -> dict:
         "los_only_score": int(round(los_only_score)),
         "tier": tier,
         "king_count": king_count,
-        "kings": [x for x in king_labels if x],
+        "kings": clean_kings,
         "los_links": los_links,
         "graze_links": graze_links,
         "traced_nodes": len(traced_nodes),
@@ -1680,8 +1683,8 @@ def wrap_http_handler(cls):
                 # CRITICAL: Intercept unpaired or auth-failed BLE radios BEFORE BLEInterface touches GATT!
                 # Starts held WinRT pairing session so the 6-digit PIN stays displayed on the node's screen.
                 if not req.get("skip_pin_intercept") and ble_pin_pair.needs_pin_before_connect(t_up):
-                    print(f"[PAIR] {t_up} requires BLE PIN pairing before GATT connect — opening held PIN display session...", flush=True)
-                    pair_sess = ble_pin_pair.start_pair_session(t_up, re_pair=False)
+                    print(f"[PAIR] {t_up} requires BLE PIN pairing before GATT connect — prompting PIN modal...", flush=True)
+                    pair_sess = {"ok": True, "state": "idle"}
                     if pair_sess.get("state") != "paired":
                         out = json.dumps({
                             "ok": False,
@@ -1768,6 +1771,59 @@ _installed = False
 
 # === MESHMAPS_HUB_V6 ===
 import base64 as _mm_b64
+
+_mm_sender_cache_v6 = {"ts": 0.0, "names": {}}
+
+def _mm_get_sender_names_v6() -> dict:
+    now = time.time()
+    if (now - _mm_sender_cache_v6["ts"]) < 10.0 and _mm_sender_cache_v6["names"]:
+        return _mm_sender_cache_v6["names"]
+    names = {}
+    try:
+        mn_p = os.path.join(_DATA_DIR, "mesh-nodes.json")
+        if os.path.exists(mn_p):
+            mn_raw = json.load(open(mn_p, "r", encoding="utf-8"))
+            arr = mn_raw.get("nodes") if isinstance(mn_raw, dict) else mn_raw
+            for it in (arr or []):
+                if isinstance(it, dict) and it.get("num"):
+                    nm = str(it.get("name") or it.get("shortName") or "").strip()
+                    if nm:
+                        names[int(it["num"]) & 0xFFFFFFFF] = nm
+    except Exception:
+        pass
+    try:
+        from meshtastic.protobuf import mesh_pb2 as _mpb_nm
+        rc_p = os.path.join(_DATA_DIR, "radio-cache.json")
+        if os.path.exists(rc_p):
+            rc_raw = json.load(open(rc_p, "r", encoding="utf-8"))
+            if isinstance(rc_raw, dict):
+                for r_ent in rc_raw.values():
+                    if not isinstance(r_ent, dict):
+                        continue
+                    for n_k, b64_v in (r_ent.get("nodes") or {}).items():
+                        try:
+                            fr_n = _mpb_nm.FromRadio()
+                            fr_n.ParseFromString(_mm_b64.b64decode(b64_v))
+                            ni = fr_n.node_info
+                            num_v = int(ni.num or n_k) & 0xFFFFFFFF
+                            nm = (ni.user.long_name or ni.user.short_name or "").strip()
+                            if num_v and nm:
+                                names[num_v] = nm
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+    try:
+        lg_p = os.path.join(_DATA_DIR, "local-gps.json")
+        if os.path.exists(lg_p):
+            lg = json.load(open(lg_p, "r", encoding="utf-8"))
+            if lg.get("nodeNum") and (lg.get("name") or lg.get("shortName")):
+                names[int(lg["nodeNum"]) & 0xFFFFFFFF] = str(lg.get("name") or lg.get("shortName")).strip()
+    except Exception:
+        pass
+    _mm_sender_cache_v6["ts"] = now
+    _mm_sender_cache_v6["names"] = names
+    return names
 
 _orig_resolve_active_radio_v6 = _resolve_active_radio
 _orig_build_virtual_config_stream_v6 = _build_virtual_config_stream
@@ -2039,12 +2095,15 @@ def _collect_chats_for_radio(st: dict):
                 mc["ts"] = _mm_clamp_ts_v6(mc.get("ts"))
                 candidates.append(mc)
 
+    name_map_v6 = _mm_get_sender_names_v6()
     filtered = []
     seen_ids = set()
     seen_sigs = []  # (from_num, to_num, ch, text, ts)
 
     for c in candidates:
         s_num = int(c.get("from_num") or 0) & 0xFFFFFFFF
+        if s_num and not c.get("sender_name") and s_num in name_map_v6:
+            c["sender_name"] = name_map_v6[s_num]
         t_num = int(c.get("to_num") or 0xFFFFFFFF) & 0xFFFFFFFF
         ch = int(c.get("ch") or 0)
         txt = str(c.get("text") or "").strip()
@@ -2351,6 +2410,25 @@ def _on_iface_fromradio(iface, raw_bytes: bytes):
     if ad:
         with _lock:
             _ifaces_by_addr[_norm_str(ad)] = iface
+    try:
+        from meshtastic.protobuf import mesh_pb2, portnums_pb2, storeforward_pb2
+        fr_sf = mesh_pb2.FromRadio()
+        fr_sf.ParseFromString(raw_bytes)
+        if fr_sf.WhichOneof("payload_variant") == "packet" and fr_sf.packet.HasField("decoded"):
+            if fr_sf.packet.decoded.portnum == portnums_pb2.PortNum.STORE_FORWARD_APP:
+                sf_obj = storeforward_pb2.StoreAndForward()
+                sf_obj.ParseFromString(fr_sf.packet.decoded.payload)
+                if sf_obj.HasField("text") and sf_obj.text:
+                    syn_fr = mesh_pb2.FromRadio()
+                    syn_fr.CopyFrom(fr_sf)
+                    bcast_rr = int(getattr(storeforward_pb2.StoreAndForward.RequestResponse, "ROUTER_TEXT_BROADCAST", 8))
+                    if int(getattr(sf_obj, "rr", 0) or 0) == bcast_rr:
+                        syn_fr.packet.to = 0xFFFFFFFF
+                    syn_fr.packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
+                    syn_fr.packet.decoded.payload = bytes(sf_obj.text)
+                    raw_bytes = syn_fr.SerializeToString()
+    except Exception:
+        pass
     with _lock:
         before_lens = {cid: len(c.get("q", [])) for cid, c in _clients.items()}
     res = _orig_on_iface_fromradio_v6(iface, raw_bytes)

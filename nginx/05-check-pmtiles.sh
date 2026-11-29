@@ -2,7 +2,6 @@
 rm -rf /var/cache/nginx/tiles/* 2>/dev/null || true
 sed -i 's/sendfile[[:space:]]\+on;/sendfile off;/g; s/worker_processes[[:space:]]\+auto;/worker_processes 2;/g' /etc/nginx/nginx.conf 2>/dev/null || true
 
-# Copy bind-mounted UI files into native Linux container filesystem so WSL2 9P never serves stale inodes
 mkdir -p /var/www/meshmaps-ui
 cp -RLf /usr/share/nginx/html/. /var/www/meshmaps-ui/ 2>/dev/null || true
 echo "[UI-STAGE] /var/www/meshmaps-ui/index.html bytes: $(wc -c < /var/www/meshmaps-ui/index.html 2>/dev/null || echo 0)"
@@ -16,8 +15,7 @@ cat > /etc/nginx/conf.d/00-meshmaps-env.conf << EOF
 open_file_cache off;
 map \$uri \$has_offline_pmtiles { default ${PMTILES_FLAG}; }
 upstream bridge_backend {
-    server ${HOST_GW_IPV4}:8651 max_fails=2 fail_timeout=2s;
-    server meshmaps-bridge:8451 backup;
+    server ${HOST_GW_IPV4}:8651 max_fails=0;
     keepalive 16;
     keepalive_requests 5000;
     keepalive_timeout 20s;

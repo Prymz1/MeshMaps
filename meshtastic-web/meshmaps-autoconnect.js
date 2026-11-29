@@ -469,8 +469,9 @@
       var prevAddr = "";
       try { prevAddr = localStorage.getItem("mm_bound_radio_addr") || ""; } catch (e) {}
 
-      // Clean reload (NO storage mutation or DB deletion!) when user switches to a DIFFERENT live radio
-      if (s.connected && prevAddr && prevAddr !== pureAddr) {
+      // Clean reload when switching radios OR when first radio pairs after Meshtastic Web booted on standby
+      var wasStandbyMounted = (!prevAddr && Boolean(document.querySelector("aside, [data-sidebar='sidebar']")));
+      if (s.connected && pureAddr && ((prevAddr && prevAddr !== pureAddr) || wasStandbyMounted)) {
         switchingNow = true;
         sessionStorage.removeItem("mm_user_paused");
         try { localStorage.setItem("mm_bound_radio_addr", pureAddr); } catch (e) {}

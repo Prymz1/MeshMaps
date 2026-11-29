@@ -735,7 +735,7 @@
 
   <script src="./lib/maplibre-gl.js"></script>
   <script src="/meshmaps-pathing.js?v=7"></script>
-  <script src="/trace-history.js?v=3"></script>
+  <script src="/trace-history.js?v=20261129_123747"></script>
   <script>
     let map, srcKey, profile = 'car', startPt = null, endPt = null, startMk = null, endMk = null;
     let terrainKey = null, satKey = null, nyHiKey = null, nauticalKeys = [], baseFillIds = [];
@@ -1172,19 +1172,58 @@
       return hit || null;
     }
 
+    function _mmValidCoordPair(lat, lon) {
+      return typeof lat === 'number' && typeof lon === 'number' && Number.isFinite(lat) && Number.isFinite(lon) && (Math.abs(lat) > 0.001 || Math.abs(lon) > 0.001);
+    }
+
+    function _mmGetBrowserGpsCoord() {
+      if (typeof myGpsPt !== 'undefined' && myGpsPt && _mmValidCoordPair(myGpsPt.lat, myGpsPt.lng ?? myGpsPt.lon)) {
+        return { lat: myGpsPt.lat, lon: myGpsPt.lng ?? myGpsPt.lon };
+      }
+      const pEl = document.getElementById('panel') || document.body;
+      const txt = (pEl && pEl.innerText) || '';
+      const m = txt.match(/Device GPS:\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/i);
+      if (m) {
+        const la = parseFloat(m[1]), lo = parseFloat(m[2]);
+        if (_mmValidCoordPair(la, lo)) return { lat: la, lon: lo };
+      }
+      return null;
+    }
+
     function _mmResolveOriginNode() {
       _mmSyncScopeNodes();
       if (window.__mmActiveSessionNodeId) {
         const bySess = _mmResolveNodeRef(window.__mmActiveSessionNodeId);
-        if (bySess && Number.isFinite(bySess.lat) && Number.isFinite(bySess.lon)) return bySess;
+        if (bySess && _mmValidCoordPair(bySess.lat, bySess.lon)) return bySess;
       }
       for (const n of window.__mmKnownNodesMap.values()) {
-        if (n.isLocalActive && Number.isFinite(n.lat) && Number.isFinite(n.lon)) return n;
+        if (n.isLocalActive && _mmValidCoordPair(n.lat, n.lon)) return n;
       }
-      if (window.__mmLocalGpsFallback && Number.isFinite(window.__mmLocalGpsFallback.lat) && Number.isFinite(window.__mmLocalGpsFallback.lon)) {
+      if (typeof localRadioGps !== 'undefined' && localRadioGps && _mmValidCoordPair(localRadioGps.lat, localRadioGps.lng ?? localRadioGps.lon)) {
         return {
-          id: window.__mmActiveSessionNodeId || '!local',
-          shortName: 'Local',
+          id: (window.__mmActiveSessionNodeId || '!local').toLowerCase(),
+          shortName: window.__mmActiveSessionShortName || 'Local',
+          longName: localRadioGps.name || 'Active Radio',
+          lat: localRadioGps.lat,
+          lon: localRadioGps.lng ?? localRadioGps.lon,
+          isLocalActive: true
+        };
+      }
+      const bGps = _mmGetBrowserGpsCoord();
+      if (bGps) {
+        return {
+          id: (window.__mmActiveSessionNodeId || '!local').toLowerCase(),
+          shortName: window.__mmActiveSessionShortName || 'Local',
+          longName: window.__mmActiveSessionNodeName || 'Device GPS Origin',
+          lat: bGps.lat,
+          lon: bGps.lon,
+          isLocalActive: true
+        };
+      }
+      if (window.__mmLocalGpsFallback && _mmValidCoordPair(window.__mmLocalGpsFallback.lat, window.__mmLocalGpsFallback.lon)) {
+        return {
+          id: (window.__mmActiveSessionNodeId || '!local').toLowerCase(),
+          shortName: window.__mmActiveSessionShortName || 'Local',
           longName: 'Active Radio',
           lat: window.__mmLocalGpsFallback.lat,
           lon: window.__mmLocalGpsFallback.lon,
@@ -1459,8 +1498,15 @@
               if (Array.isArray(d)) _mmIngestNodeList(d);
               else if (Array.isArray(d.nodes)) _mmIngestNodeList(d.nodes);
               if (d.active_node_id) window.__mmActiveSessionNodeId = String(d.active_node_id);
-              if (url.includes('local-gps.json') && Number.isFinite(Number(d.lat)) && Number.isFinite(Number(d.lon))) {
-                window.__mmLocalGpsFallback = { lat: Number(d.lat), lon: Number(d.lon) };
+              if (url.includes('local-gps.json')) {
+                if (d.nodeNum) window.__mmActiveSessionNodeNum = Number(d.nodeNum);
+                if (d.name) window.__mmActiveSessionNodeName = String(d.name);
+                if (d.shortName) window.__mmActiveSessionShortName = String(d.shortName);
+                if (d.lat != null && d.lon != null && d.lat !== '' && d.lon !== '' && Number.isFinite(Number(d.lat)) && Number.isFinite(Number(d.lon)) && (Math.abs(Number(d.lat)) > 0.001 || Math.abs(Number(d.lon)) > 0.001)) {
+                  window.__mmLocalGpsFallback = { lat: Number(d.lat), lon: Number(d.lon) };
+                } else {
+                  window.__mmLocalGpsFallback = null;
+                }
               }
               const probeCand = d.probing_node_id || d.probe_target || d.probing_target || d.active_probe || (d.prober && (d.prober.target || d.prober.node_id));
               if (probeCand !== undefined) window.__mmApiReportedProbe = probeCand ? String(probeCand) : "";
@@ -2676,6 +2722,52 @@
       const byId = new Map();
       const liveNodes = [];
 
+      const bGpsNow = _mmGetBrowserGpsCoord();
+      if (bGpsNow) {
+        const gLat = bGpsNow.lat, gLon = bGpsNow.lon;
+        const gSig = `${gLat.toFixed(4)},${gLon.toFixed(4)}`;
+        if (window.__mmSentClientGpsSig !== gSig) {
+          window.__mmSentClientGpsSig = gSig;
+          fetch('./api/client-gps', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ lat: gLat, lon: gLon })
+          }).catch(() => {});
+        }
+        const hasValidLocal = latestNodes.some(n => n && n.isLocalActive && _mmValidCoordPair(n.lat, n.lon));
+        if (!hasValidLocal) {
+          let actId = (window.__mmActiveSessionNodeId || '').trim().toLowerCase();
+          if (!actId && window.__mmActiveSessionNodeNum) {
+            actId = '!' + (Number(window.__mmActiveSessionNodeNum) >>> 0).toString(16).padStart(8, '0');
+          }
+          if (!actId && latestTraces) {
+            const firstKey = Object.keys(latestTraces)[0] || '';
+            if (firstKey.includes('->')) actId = firstKey.split('->')[0].toLowerCase();
+          }
+          if (actId) {
+            const existingIdx = latestNodes.findIndex(n => n && String(n.id || '').toLowerCase() === actId);
+            const virtOrigin = {
+              id: actId,
+              _id: actId,
+              num: window.__mmActiveSessionNodeNum || parseInt(actId.slice(1), 16) || null,
+              name: window.__mmActiveSessionNodeName || 'Active Radio (Device GPS)',
+              shortName: window.__mmActiveSessionShortName || actId.slice(-4),
+              lat: gLat,
+              lon: gLon,
+              hopsAway: 0,
+              lastHeard: nowSec,
+              role: 'CLIENT',
+              isLocalActive: true,
+              _live: true,
+              gpsFallback: true
+            };
+            if (existingIdx >= 0) latestNodes[existingIdx] = Object.assign({}, latestNodes[existingIdx], virtOrigin);
+            else latestNodes.unshift(virtOrigin);
+            _mmIngestNodeList([virtOrigin]);
+          }
+        }
+      }
+
       latestNodes.forEach(n => {
         if (typeof n.lat !== 'number' || typeof n.lon !== 'number' || (n.lat === 0 && n.lon === 0)) return;
         const id = n.id || `${n.lat.toFixed(5)},${n.lon.toFixed(5)}`;
@@ -3570,7 +3662,11 @@
 
     function renderAutoTraceUI(at) {
       if (!at) return;
+      const prevOk = autoTraceState ? autoTraceState.tracedOk : -1;
       autoTraceState = at;
+      if (at.tracedOk !== prevOk && window.MeshMapsTraceHistory && typeof window.MeshMapsTraceHistory.notifyTracesUpdated === 'function') {
+        window.MeshMapsTraceHistory.notifyTracesUpdated();
+      }
       const btn = document.getElementById('btnAutoTrace');
       const bar = document.getElementById('atProgBar');
       const stEl = document.getElementById('atStatus');
