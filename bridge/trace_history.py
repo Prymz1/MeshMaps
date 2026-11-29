@@ -1,0 +1,596 @@
+import builtins
+import glob
+import io
+import json
+import math
+import os
+import re
+import threading
+import time
+import urllib.parse
+
+_lock = threading.RLock()
+_DATA_DIR = os.environ.get("MESHMAPS_DATA_DIR", "/data/ui")
+_HIST_PATH = os.path.join(_DATA_DIR, "trace-history.json")
+_TRACES_PATH = os.path.join(_DATA_DIR, "mesh-traces.json")
+_NODES_PATH = os.path.join(_DATA_DIR, "mesh-nodes.json")
+
+_MAX_TRACES = 2500
+_MAX_SWEEPS = 300
+
+_history = {
+    "version": 1,
+    "traces": [],   # newest last internally; sorted newest-first on API output
+    "sweeps": [],   # completed auto-trace sweeps with >= 1 successful trace
+}
+
+_single_requests = {}      # dest_id -> req_ts
+_last_via_radio = ""       # e.g. "🗿_8b2a" or "🥶_3cf0"
+_active_sweep = None       # dict tracking in-progress auto-trace sweep
+_last_traces_mtime = 0.0
+_tls = threading.local()
+_dirty_event = threading.Event()
+
+_RE_AT_START = re.compile(r"\[AUTO-TRACE\]\s+Started sweep\s*(?:\(([^)]*)\))?", re.I)
+_RE_AT_PROBE = re.compile(r"\[AUTO-TRACE\]\s+\((\d+)/(\d+)\)\s+Probing\s+(.+?)\s+\((![0-9a-fA-F]+)\)", re.I)
+_RE_AT_DONE  = re.compile(r"\[AUTO-TRACE\]\s+(Sweep complete|Completed|Finished|Done|Stopped)", re.I)
+_RE_TR_SENT  = re.compile(r"\[TRACEROUTE\]\s+Sent\b.*?via\s+(.+?)\s*->\s*(![0-9a-fA-F]+)", re.I)
+_RE_TR_OK    = re.compile(r"\[TRACEROUTE\]\s+Captured traced path\s+\((\d+)\s+hops?\):\s+(.+)$", re.I)
+
+def _haversine_km(lat1, lon1, lat2, lon2):
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    a = math.sin(dp * 0.5) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl * 0.5) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+def _norm_ts(val, fallback=None):
+    try:
+        v = float(val)
+        if v > 1e11:
+            v /= 1000.0
+        if v > 1700000000:
+            return round(v, 3)
+    except Exception:
+        pass
+    return round(fallback if fallback is not None else time.time(), 3)
+
+def _load_node_catalog():
+    cat = {}
+    def _ingest_node(item):
+        if not isinstance(item, dict):
+            return
+        u = item.get("user") or {}
+        pos = item.get("position") or {}
+        nid = str(item.get("id") or u.get("id") or item.get("node_id") or "").strip()
+        if not nid and item.get("num") is not None:
+            try:
+                nid = f"!{int(item['num']):08x}"
+            except Exception:
+                pass
+        if not nid:
+            return
+        nid_low = nid.lower()
+        short = str(item.get("shortName") or u.get("shortName") or item.get("short") or nid[-4:]).strip()
+        long_n = str(item.get("longName") or u.get("longName") or item.get("name") or short).strip()
+        lat = item.get("lat", item.get("latitude", pos.get("latitude")))
+        lon = item.get("lon", item.get("lng", item.get("longitude", pos.get("longitude"))))
+        if lat is None and pos.get("latitudeI") is not None:
+            lat = float(pos["latitudeI"]) * 1e-7
+        if lon is None and pos.get("longitudeI") is not None:
+            lon = float(pos["longitudeI"]) * 1e-7
+        try:
+            lat_f = float(lat) if lat is not None else None
+            lon_f = float(lon) if lon is not None else None
+            if lat_f is not None and lon_f is not None and abs(lat_f) < 1e-5 and abs(lon_f) < 1e-5:
+                lat_f, lon_f = None, None
+        except Exception:
+            lat_f, lon_f = None, None
+
+        prev = cat.get(nid_low, {})
+        cat[nid_low] = {
+            "id": nid,
+            "short": short or prev.get("short") or nid[-4:],
+            "name": long_n or prev.get("name") or short or nid,
+            "lat": lat_f if lat_f is not None else prev.get("lat"),
+            "lon": lon_f if lon_f is not None else prev.get("lon"),
+            "role": str(item.get("role") or u.get("role") or prev.get("role") or "CLIENT"),
+        }
+
+    # 1. Read mesh-nodes.json
+    if os.path.exists(_NODES_PATH):
+        try:
+            raw = json.load(open(_NODES_PATH, "r", encoding="utf-8"))
+            items = raw.get("nodes") if isinstance(raw, dict) else raw
+            if isinstance(items, dict):
+                items = list(items.values())
+            for it in (items or []):
+                _ingest_node(it)
+        except Exception:
+            pass
+
+    # 2. Check cached radio node DBs so non-GPS intermediate relays also get names
+    for cp in glob.glob(os.path.join(_DATA_DIR, "*cache*.json")):
+        if cp.endswith("radio-config-cache.json"):
+            continue
+        try:
+            raw_c = json.load(open(cp, "r", encoding="utf-8"))
+            if isinstance(raw_c, dict):
+                for v in raw_c.values():
+                    if isinstance(v, dict) and ("user" in v or "shortName" in v or "longName" in v):
+                        _ingest_node(v)
+                    elif isinstance(v, list):
+                        for it in v:
+                            _ingest_node(it)
+        except Exception:
+            pass
+    return cat
+
+def _save_history_unlocked():
+    if os.environ.get("MESHMAPS_RUNTIME", "docker") == "docker":
+        if os.path.exists(os.path.join(_DATA_DIR, ".windows_host_ble")):
+            return
+        try:
+            import meshweb_hub
+            if not getattr(meshweb_hub, "_ifaces_by_addr", None) and os.path.exists(_HIST_PATH):
+                return
+        except Exception:
+            pass
+    try:
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        if len(_history["traces"]) > _MAX_TRACES:
+            _history["traces"] = _history["traces"][-_MAX_TRACES:]
+        if len(_history["sweeps"]) > _MAX_SWEEPS:
+            _history["sweeps"] = _history["sweeps"][-_MAX_SWEEPS:]
+        tmp = _HIST_PATH + ".tmp"
+        _tls.saving = True
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(_history, f)
+            os.replace(tmp, _HIST_PATH)
+        finally:
+            _tls.saving = False
+    except Exception:
+        pass
+
+def _enrich_path_metrics(path_ids, cat):
+    labels = []
+    names = []
+    coords = []
+    gps_pts = []
+    for pid in path_ids:
+        k = str(pid).strip().lower()
+        info = cat.get(k)
+        if info:
+            labels.append(info["short"])
+            names.append(info["name"])
+            if info.get("lat") is not None and info.get("lon") is not None:
+                coords.append([round(info["lon"], 6), round(info["lat"], 6)])
+                gps_pts.append((info["lat"], info["lon"]))
+            else:
+                coords.append(None)
+        else:
+            short_fb = str(pid)[-4:]
+            labels.append(short_fb)
+            names.append(str(pid))
+            coords.append(None)
+    dist_km = 0.0
+    for i in range(len(gps_pts) - 1):
+        dist_km += _haversine_km(gps_pts[i][0], gps_pts[i][1], gps_pts[i + 1][0], gps_pts[i + 1][1])
+    return labels, names, coords, round(dist_km, 2)
+
+def _finalize_active_sweep_unlocked(reason="completed", ended_ts=None):
+    global _active_sweep
+    if not _active_sweep:
+        return
+    sw = _active_sweep
+    _active_sweep = None
+    # Strictly only save completed auto-traces that produced >= 1 successful traceroute
+    if not sw.get("trace_ids"):
+        return
+    end_t = _norm_ts(ended_ts, time.time())
+    summary = {
+        "id": sw["id"],
+        "started_at": sw["started_at"],
+        "ended_at": max(sw["started_at"], end_t),
+        "duration_sec": max(1, int(round(max(sw["started_at"], end_t) - sw["started_at"]))),
+        "mode": sw.get("mode") or "untraced",
+        "cutoff": sw.get("cutoff") or "",
+        "radio": sw.get("radio") or _last_via_radio or "",
+        "probed_count": max(len(sw.get("probed_ids", ())), sw.get("probed_count", 0), len(sw["trace_ids"])),
+        "total_targets": sw.get("total_targets") or 0,
+        "success_count": len(sw["trace_ids"]),
+        "completion_state": reason,
+        "trace_ids": list(sw["trace_ids"]),
+    }
+    # Replace if same id already saved, else append
+    existing_idx = next((i for i, x in enumerate(_history["sweeps"]) if x.get("id") == sw["id"]), None)
+    if existing_idx is not None:
+        _history["sweeps"][existing_idx] = summary
+    else:
+        _history["sweeps"].append(summary)
+    _save_history_unlocked()
+
+def _record_successful_trace_unlocked(path_ids, ts=None, snrs=None, via_radio=None, force_kind=None, cat=None):
+    if not isinstance(path_ids, list) or len(path_ids) < 2:
+        return None
+    clean_path = [str(p).strip() for p in path_ids if str(p).strip()]
+    if len(clean_path) < 2:
+        return None
+
+    now = time.time()
+    t_sec = _norm_ts(ts, now)
+    origin_id = clean_path[0]
+    dest_id = clean_path[-1]
+    hops = max(0, len(clean_path) - 2)
+
+    # Deduplicate / enrich if the exact same trace (dest + path) was just logged within 8 seconds
+    for prev in reversed(_history["traces"][-40:]):
+        if prev.get("dest") == dest_id and prev.get("path") == clean_path and abs(prev.get("ts", 0) - t_sec) < 8.0:
+            if snrs and not prev.get("snrs"):
+                prev["snrs"] = snrs
+                _save_history_unlocked()
+            if via_radio and not prev.get("radio"):
+                prev["radio"] = via_radio
+                _save_history_unlocked()
+            return prev["id"]
+        # Also prevent exact historical backfill duplicates
+        if prev.get("dest") == dest_id and prev.get("path") == clean_path and abs(prev.get("ts", 0) - t_sec) < 1.5:
+            return prev["id"]
+
+    # Determine Single vs Auto-Trace
+    req_t = _single_requests.get(dest_id.lower())
+    if force_kind in ("single", "auto"):
+        kind = force_kind
+    elif req_t and abs(now - req_t) <= 80.0:
+        kind = "single"
+        _single_requests.pop(dest_id.lower(), None)
+    elif _active_sweep is not None and (
+        dest_id.lower() in _active_sweep["probed_ids"] or (now - _active_sweep["last_activity"]) <= 65.0
+    ):
+        kind = "auto"
+    else:
+        kind = "single"
+
+    cat = cat if cat is not None else _load_node_catalog()
+    labels, names, coords, dist_km = _enrich_path_metrics(clean_path, cat)
+    tr_id = f"tr_{int(t_sec * 1000)}_{dest_id.lstrip('!')[-4:]}_{len(_history['traces']) % 1000}"
+    sweep_id = _active_sweep["id"] if (kind == "auto" and _active_sweep is not None) else None
+
+    rec = {
+        "id": tr_id,
+        "ts": t_sec,
+        "kind": kind,
+        "sweep_id": sweep_id,
+        "radio": via_radio or (_active_sweep.get("radio") if _active_sweep else "") or _last_via_radio or "",
+        "origin": origin_id,
+        "origin_short": labels[0],
+        "origin_name": names[0],
+        "dest": dest_id,
+        "dest_short": labels[-1],
+        "dest_name": names[-1],
+        "hops": hops,
+        "path": clean_path,
+        "path_labels": labels,
+        "path_coords": coords,
+        "dist_km": dist_km,
+        "snrs": list(snrs) if isinstance(snrs, list) else [],
+    }
+    _history["traces"].append(rec)
+
+    if kind == "auto" and _active_sweep is not None:
+        _active_sweep["trace_ids"].append(tr_id)
+        _active_sweep["last_activity"] = now
+        if via_radio and not _active_sweep.get("radio"):
+            _active_sweep["radio"] = via_radio
+
+    _save_history_unlocked()
+    return tr_id
+
+def sync_from_traces_file():
+    global _last_traces_mtime
+    if not os.path.exists(_TRACES_PATH):
+        return
+    try:
+        mt = os.path.getmtime(_TRACES_PATH)
+        if mt == _last_traces_mtime:
+            return
+        _last_traces_mtime = mt
+        with open(_TRACES_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return
+
+    if not isinstance(raw, dict):
+        return
+    traces_map = raw.get("traces") if isinstance(raw.get("traces"), dict) else raw
+    cat = _load_node_catalog()
+
+    with _lock:
+        for k, tr in traces_map.items():
+            if not isinstance(tr, dict):
+                continue
+            status = str(tr.get("status") or "").strip().lower()
+            path = tr.get("path") or tr.get("route")
+            # STRICT RULE: Only save confirmed 'traced' routes with >= 2 nodes
+            if status != "traced" or not isinstance(path, list) or len(path) < 2:
+                continue
+            ts = tr.get("updated") or tr.get("ts") or tr.get("timestamp") or mt
+            snrs = tr.get("snrs") or tr.get("snrTowards") or tr.get("snr_towards") or []
+            via = tr.get("via") or tr.get("radio") or ""
+            _record_successful_trace_unlocked(path, ts=ts, snrs=snrs, via_radio=via, cat=cat)
+
+def _bootstrap_initial_history():
+    loaded_existing = False
+    if os.path.exists(_HIST_PATH):
+        try:
+            d = json.load(open(_HIST_PATH, "r", encoding="utf-8"))
+            if isinstance(d, dict):
+                with _lock:
+                    _history["traces"] = list(d.get("traces") or [])
+                    _history["sweeps"] = list(d.get("sweeps") or [])
+                loaded_existing = True
+        except Exception:
+            pass
+
+    # Backfill any confirmed successful traces currently in mesh-traces.json
+    sync_from_traces_file()
+
+    # One-time local daemon log backfill on very first boot so prior session hits appear immediately
+    if not loaded_existing:
+        log_p = os.path.join(_DATA_DIR, "host_ble_daemon.log")
+        if os.path.exists(log_p):
+            try:
+                cat = _load_node_catalog()
+                base_day = os.path.getmtime(log_p)
+                cur_via = ""
+                with open(log_p, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = f.readlines()[-2000:]
+                with _lock:
+                    for ln in lines:
+                        ms = _RE_TR_SENT.search(ln)
+                        if ms:
+                            cur_via = ms.group(1).strip()
+                            continue
+                        mok = _RE_TR_OK.search(ln)
+                        if mok:
+                            pts = [x.strip() for x in mok.group(2).split("->") if x.strip()]
+                            if len(pts) >= 2:
+                                _record_successful_trace_unlocked(pts, ts=base_day, via_radio=cur_via, force_kind="single", cat=cat)
+                    _history["traces"].sort(key=lambda x: x.get("ts", 0))
+                    _save_history_unlocked()
+            except Exception:
+                pass
+
+def on_log_line(line: str):
+    global _last_via_radio, _active_sweep
+    if not line or ("AUTO-TRACE" not in line and "TRACEROUTE" not in line):
+        return
+    now = time.time()
+    with _lock:
+        m_start = _RE_AT_START.search(line)
+        if m_start:
+            if _active_sweep is not None:
+                _finalize_active_sweep_unlocked(reason="completed", ended_ts=now)
+            meta = m_start.group(1) or ""
+            mm = re.search(r"mode=([^,\s)]+)", meta)
+            cm = re.search(r"cutoff=([^,\s)]+)", meta)
+            _active_sweep = {
+                "id": f"sw_{int(now * 1000)}",
+                "started_at": round(now, 3),
+                "last_activity": now,
+                "mode": mm.group(1) if mm else "untraced",
+                "cutoff": cm.group(1) if cm else "",
+                "radio": _last_via_radio,
+                "probed_count": 0,
+                "total_targets": 0,
+                "probed_ids": set(),
+                "trace_ids": [],
+            }
+            return
+
+        m_probe = _RE_AT_PROBE.search(line)
+        if m_probe:
+            idx, tot, _, nid = int(m_probe.group(1)), int(m_probe.group(2)), m_probe.group(3), m_probe.group(4)
+            if _active_sweep is None:
+                _active_sweep = {
+                    "id": f"sw_{int(now * 1000)}",
+                    "started_at": round(now, 3),
+                    "last_activity": now,
+                    "mode": "untraced",
+                    "cutoff": "",
+                    "radio": _last_via_radio,
+                    "probed_count": idx,
+                    "total_targets": tot,
+                    "probed_ids": {nid.lower()},
+                    "trace_ids": [],
+                }
+            else:
+                _active_sweep["probed_count"] = max(_active_sweep["probed_count"], idx)
+                _active_sweep["total_targets"] = tot
+                _active_sweep["probed_ids"].add(nid.lower())
+                _active_sweep["last_activity"] = now
+            return
+
+        m_sent = _RE_TR_SENT.search(line)
+        if m_sent:
+            _last_via_radio = m_sent.group(1).strip()
+            if _active_sweep is not None:
+                _active_sweep["radio"] = _last_via_radio
+                _active_sweep["last_activity"] = now
+            return
+
+        m_ok = _RE_TR_OK.search(line)
+        if m_ok:
+            pts = [x.strip() for x in m_ok.group(2).split("->") if x.strip()]
+            if len(pts) >= 2:
+                _record_successful_trace_unlocked(pts, ts=now, via_radio=_last_via_radio)
+            return
+
+        m_done = _RE_AT_DONE.search(line)
+        if m_done and _active_sweep is not None:
+            word = m_done.group(1).lower()
+            reason = "stopped" if "stop" in word else "completed"
+            _finalize_active_sweep_unlocked(reason=reason, ended_ts=now)
+
+def build_api_payload():
+    sync_from_traces_file()
+    cat = _load_node_catalog()
+    with _lock:
+        traces_out = []
+        for t in reversed(_history["traces"]):
+            rec = dict(t)
+            # Refresh human labels & coordinates dynamically in case new GPS/names arrived later
+            labels, names, coords, dist_km = _enrich_path_metrics(rec.get("path") or [], cat)
+            if labels:
+                rec["path_labels"] = labels
+                rec["origin_short"] = labels[0]
+                rec["origin_name"] = names[0]
+                rec["dest_short"] = labels[-1]
+                rec["dest_name"] = names[-1]
+                rec["path_coords"] = coords
+                if dist_km > 0:
+                    rec["dist_km"] = dist_km
+            traces_out.append(rec)
+
+        sweeps_out = list(reversed(_history["sweeps"]))
+        unique_dests = len({t.get("dest") for t in traces_out if t.get("dest")})
+        single_cnt = sum(1 for t in traces_out if t.get("kind") == "single")
+        auto_cnt = sum(1 for t in traces_out if t.get("kind") == "auto")
+        return {
+            "ok": True,
+            "stats": {
+                "total_successful": len(traces_out),
+                "single_traces": single_cnt,
+                "auto_trace_hits": auto_cnt,
+                "completed_sweeps": len(sweeps_out),
+                "unique_nodes": unique_dests,
+            },
+            "traces": traces_out,
+            "sweeps": sweeps_out,
+        }
+
+def _watchdog_loop():
+    while True:
+        _dirty_event.wait(timeout=2.5)
+        _dirty_event.clear()
+        try:
+            sync_from_traces_file()
+            with _lock:
+                if _active_sweep is not None:
+                    idle = time.time() - _active_sweep["last_activity"]
+                    done_all = (
+                        _active_sweep["total_targets"] > 0
+                        and _active_sweep["probed_count"] >= _active_sweep["total_targets"]
+                        and idle >= 46.0
+                    )
+                    if done_all or idle >= 95.0:
+                        _finalize_active_sweep_unlocked(reason="completed")
+        except Exception:
+            pass
+
+def wrap_http_handler(cls):
+    if getattr(cls, "_trace_hist_wrapped", False):
+        return cls
+    orig_get = getattr(cls, "do_GET", None)
+    orig_post = getattr(cls, "do_POST", None)
+
+    def do_GET(self):
+        p = urllib.parse.urlsplit(self.path).path
+        if p == "/api/trace-history":
+            body = json.dumps(build_api_payload()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        return orig_get(self) if orig_get else None
+
+    def do_POST(self):
+        p = urllib.parse.urlsplit(self.path).path
+        if p == "/api/trace-history/clear":
+            with _lock:
+                _history["traces"].clear()
+                _history["sweeps"].clear()
+                _save_history_unlocked()
+            out = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(out)
+            return
+
+        if p in ("/api/traceroute", "/api/autotrace"):
+            ln = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(ln) if ln > 0 else b""
+            self.rfile = io.BytesIO(raw_body)
+            try:
+                req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                if p == "/api/traceroute" and isinstance(req, dict):
+                    dest = str(req.get("dest") or req.get("id") or req.get("nodeId") or req.get("to") or "").strip().lower()
+                    if dest:
+                        with _lock:
+                            _single_requests[dest] = time.time()
+                elif p == "/api/autotrace" and isinstance(req, dict):
+                    act = str(req.get("action") or "").lower()
+                    if act == "stop" or req.get("stop") is True:
+                        with _lock:
+                            _finalize_active_sweep_unlocked(reason="stopped")
+            except Exception:
+                pass
+        return orig_post(self) if orig_post else None
+
+    cls.do_GET = do_GET
+    cls.do_POST = do_POST
+    cls._trace_hist_wrapped = True
+    return cls
+
+_installed = False
+
+def install():
+    global _installed
+    if _installed:
+        return
+    _installed = True
+    _bootstrap_initial_history()
+
+    # 1. Non-blocking os.replace signal (never does disk I/O while mesh_talker lock is held)
+    orig_replace = os.replace
+    def _hooked_replace(src_p, dst_p):
+        res = orig_replace(src_p, dst_p)
+        if not getattr(_tls, "saving", False) and str(dst_p).endswith("mesh-traces.json"):
+            _dirty_event.set()
+        return res
+    os.replace = _hooked_replace
+
+    # 2. Exception-proof print tee
+    orig_print = builtins.print
+    def _hooked_print(*args, **kwargs):
+        msg = " ".join(str(a) for a in args) if args else ""
+        if "/api/trace-history" in msg or "/api/pair-status" in msg or "/api/pin-ui.js" in msg:
+            return
+        try:
+            orig_print(*args, **kwargs)
+        except Exception:
+            pass
+        try:
+            if msg:
+                on_log_line(msg)
+        except Exception:
+            pass
+    builtins.print = _hooked_print
+
+    # 3. Wrap ThreadingHTTPServer handler class for /api/trace-history
+    import http.server
+    orig_srv_init = http.server.ThreadingHTTPServer.__init__
+    def _hooked_srv_init(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        wrap_http_handler(RequestHandlerClass)
+        return orig_srv_init(self, server_address, RequestHandlerClass, bind_and_activate)
+    http.server.ThreadingHTTPServer.__init__ = _hooked_srv_init
+
+    threading.Thread(target=_watchdog_loop, daemon=True).start()

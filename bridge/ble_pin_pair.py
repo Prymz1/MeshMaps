@@ -1,0 +1,1037 @@
+import asyncio
+import ctypes
+import re
+import threading
+import time
+
+_RE_MAC = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+_state_lock = threading.RLock()
+_auth_failed_addrs = set()       # MACs that hit GATT Insufficient Authentication (stale Windows bond)
+_recently_paired = {}            # MAC -> timestamp
+_active_session = None           # Current held-open interactive WinRT pairing session dict
+_pairing_guard_until = 0.0
+
+_pair_loop = None
+_pair_loop_ready = threading.Event()
+
+
+def _norm_mac(addr: str) -> str:
+    return str(addr or "").strip().upper()
+
+
+def _is_mac(addr: str) -> bool:
+    return bool(_RE_MAC.match(_norm_mac(addr)))
+
+
+def _mac_to_u64(addr: str) -> int:
+    return int(_norm_mac(addr).replace(":", ""), 16)
+
+
+def _ensure_pair_loop():
+    global _pair_loop
+    if _pair_loop is not None and _pair_loop_ready.is_set():
+        return _pair_loop
+
+    with _state_lock:
+        if _pair_loop is not None and _pair_loop_ready.is_set():
+            return _pair_loop
+
+        def _runner():
+            global _pair_loop
+            try:
+                # Initialize COM as MTA (0x0) on this dedicated pairing thread so WinRT async & TypedEventHandler never deadlock
+                ctypes.windll.ole32.CoInitializeEx(None, 0)
+            except Exception:
+                pass
+            lp = asyncio.new_event_loop()
+            asyncio.set_event_loop(lp)
+            _pair_loop = lp
+            _pair_loop_ready.set()
+            lp.run_forever()
+
+        t = threading.Thread(target=_runner, name="MeshMaps-BLE-PairLoop", daemon=True)
+        t.start()
+
+    _pair_loop_ready.wait(timeout=5.0)
+    return _pair_loop
+
+
+def _load_winrt_ble():
+    """Load WinRT Bluetooth + Enumeration + Foundation bindings from whichever bleak WinRT backend is installed."""
+    for pkg in ("winrt.windows", "winsdk.windows", "bleak_winrt.windows"):
+        try:
+            wf = __import__(f"{pkg}.foundation", fromlist=["Deferral"])
+            wbt = __import__(f"{pkg}.devices.bluetooth", fromlist=["BluetoothLEDevice"])
+            wde = __import__(
+                f"{pkg}.devices.enumeration",
+                fromlist=[
+                    "DeviceInformation",
+                    "DevicePairingKinds",
+                    "DevicePairingProtectionLevel",
+                    "DevicePairingResultStatus",
+                ],
+            )
+            return wf, wbt, wde
+        except Exception:
+            continue
+    return None, None, None
+
+
+def _enum_val(enum_cls, *names):
+    for n in names:
+        v = getattr(enum_cls, n, None)
+        if v is not None:
+            return v
+    return None
+
+
+def mark_auth_failed(address: str):
+    mac = _norm_mac(address)
+    if _is_mac(mac):
+        with _state_lock:
+            _auth_failed_addrs.add(mac)
+            _recently_paired.pop(mac, None)
+
+
+def clear_auth_failed(address: str):
+    mac = _norm_mac(address)
+    with _state_lock:
+        _auth_failed_addrs.discard(mac)
+
+
+def is_pairing_active() -> bool:
+    with _state_lock:
+        if time.time() < _pairing_guard_until:
+            if _active_session and _active_session.get("state") in ("starting", "awaiting_pin", "submitting"):
+                return True
+        return False
+
+
+def is_pairing_active_for_other(address: str) -> bool:
+    mac = _norm_mac(address)
+    with _state_lock:
+        if not _active_session:
+            return False
+        if _active_session.get("state") in ("starting", "awaiting_pin", "submitting", "paired"):
+            if time.time() < _pairing_guard_until and _active_session.get("address") != mac:
+                return True
+    return False
+
+
+async def _open_winrt_ble_device(mac: str, scan_if_needed: bool = True):
+    _, wbt, wde = _load_winrt_ble()
+    if wbt is None:
+        return None, None
+
+    BluetoothLEDevice = wbt.BluetoothLEDevice
+    BluetoothAddressType = getattr(wbt, "BluetoothAddressType", None)
+    DeviceInformation = wde.DeviceInformation
+    mac_int = _mac_to_u64(mac)
+    first_byte = int(mac.split(":")[0], 16)
+    is_random_static = (first_byte & 0xC0) == 0xC0
+
+    async def _try_open():
+        dev = await BluetoothLEDevice.from_bluetooth_address_async(mac_int)
+        if dev is None and BluetoothAddressType is not None and hasattr(BluetoothLEDevice, "from_bluetooth_address_with_bluetooth_address_type_async"):
+            addr_type = _enum_val(BluetoothAddressType, "RANDOM", "Random") if is_random_static else _enum_val(BluetoothAddressType, "PUBLIC", "Public")
+            if addr_type is not None:
+                dev = await BluetoothLEDevice.from_bluetooth_address_with_bluetooth_address_type_async(mac_int, addr_type)
+        if dev is None:
+            return None, None
+        dinfo = getattr(dev, "device_information", None)
+        if dinfo is None or getattr(dinfo, "pairing", None) is None:
+            dinfo = await DeviceInformation.create_from_id_async(dev.device_id)
+        return dev, dinfo
+
+    dev, dinfo = await _try_open()
+    if dev is None and scan_if_needed:
+        try:
+            from bleak import BleakScanner
+            await BleakScanner.find_device_by_address(mac, timeout=4.5)
+        except Exception:
+            pass
+        dev, dinfo = await _try_open()
+
+    return dev, dinfo
+
+
+async def _query_is_paired_async(mac: str) -> bool:
+    dev = None
+    try:
+        dev, dinfo = await _open_winrt_ble_device(mac, scan_if_needed=False)
+        if dev is None or dinfo is None:
+            return False
+        return bool(dinfo.pairing.is_paired)
+    except Exception:
+        return False
+    finally:
+        if dev is not None:
+            try:
+                dev.close()
+            except Exception:
+                pass
+
+
+def is_device_paired_windows(address: str) -> bool:
+    mac = _norm_mac(address)
+    if not _is_mac(mac):
+        return True
+    with _state_lock:
+        if mac in _auth_failed_addrs:
+            return False
+        if mac in _recently_paired and (time.time() - _recently_paired[mac]) < 300.0:
+            return True
+    _, wbt, _ = _load_winrt_ble()
+    if wbt is None:
+        return True
+    lp = _ensure_pair_loop()
+    try:
+        fut = asyncio.run_coroutine_threadsafe(_query_is_paired_async(mac), lp)
+        return bool(fut.result(timeout=3.5))
+    except Exception:
+        return False
+
+
+def needs_pin_before_connect(address: str) -> bool:
+    mac = _norm_mac(address)
+    if not _is_mac(mac):
+        return False
+    with _state_lock:
+        if mac in _auth_failed_addrs:
+            return True
+    return not is_device_paired_windows(mac)
+
+
+def check_paired_map(addresses) -> dict:
+    paired_dict = {}
+    auth_failed_list = []
+    for raw in (addresses or []):
+        mac = _norm_mac(raw)
+        if not _is_mac(mac):
+            continue
+        is_p = is_device_paired_windows(mac)
+        paired_dict[mac] = is_p
+        with _state_lock:
+            if mac in _auth_failed_addrs:
+                auth_failed_list.append(mac)
+    out = {"ok": True, "paired": paired_dict, "auth_failed": auth_failed_list}
+    for k, v in paired_dict.items():
+        out[k] = v
+    return out
+
+
+def _serialize_session(sess: dict) -> dict:
+    if not sess:
+        return {"ok": True, "active": False, "state": "idle"}
+    now = time.time()
+    exp = float(sess.get("expires_at") or 0)
+    rem = max(0, int(round(exp - now))) if exp > 0 else 0
+    return {
+        "ok": sess.get("state") not in ("failed", "timeout"),
+        "active": sess.get("state") in ("starting", "awaiting_pin", "submitting"),
+        "address": sess.get("address", ""),
+        "state": sess.get("state", "idle"),
+        "paired": sess.get("state") == "paired",
+        "awaiting_pin": sess.get("state") == "awaiting_pin",
+        "display_pin": sess.get("display_pin", ""),
+        "seconds_remaining": rem,
+        "message": sess.get("message", ""),
+        "error": sess.get("error", ""),
+    }
+
+
+def _abort_session_internal(sess: dict, reason: str = "cancelled"):
+    if not sess:
+        return
+    if sess.get("state") in ("starting", "awaiting_pin"):
+        sess["state"] = reason
+    def_obj = sess.pop("deferral", None)
+    if def_obj is not None:
+        try:
+            def_obj.complete()
+        except Exception:
+            pass
+    wait_ev = sess.get("done_event")
+    if wait_ev:
+        wait_ev.set()
+    ready_ev = sess.get("ready_event")
+    if ready_ev:
+        ready_ev.set()
+
+
+async def _run_interactive_pair_ceremony(sess: dict, re_pair: bool):
+    global _pairing_guard_until
+    mac = sess["address"]
+    wf, wbt, wde = _load_winrt_ble()
+    if wbt is None or wde is None:
+        sess["state"] = "failed"
+        sess["error"] = "WinRT BLE libraries unavailable in current Python environment."
+        sess["ready_event"].set()
+        sess["done_event"].set()
+        return
+
+    DevicePairingKinds = wde.DevicePairingKinds
+    DevicePairingProtectionLevel = wde.DevicePairingProtectionLevel
+
+    kind_provide_pin = _enum_val(DevicePairingKinds, "PROVIDE_PIN", "ProvidePin")
+    kind_confirm_only = _enum_val(DevicePairingKinds, "CONFIRM_ONLY", "ConfirmOnly")
+    kind_confirm_match = _enum_val(DevicePairingKinds, "CONFIRM_PIN_MATCH", "ConfirmPinMatch")
+    kind_display_pin = _enum_val(DevicePairingKinds, "DISPLAY_PIN", "DisplayPin")
+    prot_enc_auth = _enum_val(DevicePairingProtectionLevel, "ENCRYPTION_AND_AUTHENTICATION", "EncryptionAndAuthentication")
+
+    kinds = kind_provide_pin | kind_confirm_only
+    if kind_confirm_match is not None:
+        kinds = kinds | kind_confirm_match
+
+    ble_dev = None
+    custom_pairing = None
+    event_token = None
+
+    try:
+        # Refresh advertisement visibility first (essential for nRF52 random-static MACs like CE:90:3E:1B:7A:AC)
+        try:
+            from bleak import BleakScanner
+            print(f"[PAIR] Scanning for {mac} advertisement before opening PIN session...", flush=True)
+            await BleakScanner.find_device_by_address(mac, timeout=4.5)
+        except Exception:
+            pass
+
+        ble_dev, dev_info = await _open_winrt_ble_device(mac, scan_if_needed=True)
+        if ble_dev is None or dev_info is None:
+            sess["state"] = "failed"
+            sess["error"] = f"Radio {mac} was not found advertising over BLE. Wake the radio screen and try again."
+            sess["ready_event"].set()
+            return
+
+        pairing_obj = dev_info.pairing
+        with _state_lock:
+            force_unpair = bool(re_pair or (mac in _auth_failed_addrs))
+
+        if pairing_obj.is_paired and not force_unpair:
+            print(f"[PAIR] {mac} is already paired in Windows.", flush=True)
+            with _state_lock:
+                _recently_paired[mac] = time.time()
+                _auth_failed_addrs.discard(mac)
+            sess["state"] = "paired"
+            sess["message"] = "Already paired in Windows."
+            sess["ready_event"].set()
+            return
+
+        if pairing_obj.is_paired and force_unpair:
+            print(f"[PAIR] Removing stale Windows BLE bond on {mac} before fresh PIN pairing...", flush=True)
+            try:
+                await pairing_obj.unpair_async()
+            except Exception as ue:
+                print(f"[PAIR] Unpair note for {mac}: {ue}", flush=True)
+            try:
+                ble_dev.close()
+            except Exception:
+                pass
+            ble_dev = None
+            await asyncio.sleep(1.2)
+            try:
+                from bleak import BleakScanner
+                await BleakScanner.find_device_by_address(mac, timeout=4.5)
+            except Exception:
+                pass
+            ble_dev, dev_info = await _open_winrt_ble_device(mac, scan_if_needed=True)
+            if ble_dev is None or dev_info is None:
+                sess["state"] = "failed"
+                sess["error"] = f"Radio {mac} stopped advertising after unpair — try again in 2 seconds."
+                sess["ready_event"].set()
+                return
+            pairing_obj = dev_info.pairing
+
+        for attempt in range(2):
+            custom_pairing = pairing_obj.custom
+            # Pin ALL WinRT wrapper references strongly in Python so GC never drops the COM event sink or deferral!
+            sess["_keep_alive"] = [ble_dev, dev_info, pairing_obj, custom_pairing]
+
+            def _on_pairing_requested(sender, args):
+                try:
+                    p_kind = args.pairing_kind
+                    deferral = args.get_deferral()
+                    sess["_keep_alive"].extend([sender, args, deferral])
+
+                    if p_kind == kind_confirm_only:
+                        print(f"[PAIR] Headless Just-Works pairing accepted for {mac}.", flush=True)
+                        args.accept()
+                        deferral.complete()
+                        sess["ready_event"].set()
+                        return
+
+                    if kind_confirm_match is not None and p_kind == kind_confirm_match:
+                        shown = str(getattr(args, "pin", "") or "").strip()
+                        sess["display_pin"] = shown
+                        print(f"[PAIR] Numeric comparison PIN {shown} matched for {mac}; holding/confirming...", flush=True)
+                        # Store deferral so user can confirm (or auto-accept if prefilled)
+                        sess["args"] = args
+                        sess["deferral"] = deferral
+                        sess["kind"] = "confirm_match"
+                        sess["state"] = "awaiting_pin"
+                        sess["pin_shown_at"] = time.time()
+                        sess["expires_at"] = time.time() + 29.0
+                        sess["message"] = f"Confirm PIN {shown} on your radio and click Pair & Connect."
+                        if sess.get("prefill_pin"):
+                            args.accept()
+                            sess.pop("deferral", None)
+                            deferral.complete()
+                            sess["state"] = "submitting"
+                        sess["ready_event"].set()
+                        return
+
+                    # Standard MeshtasticPROVIDE_PIN: radio screen is NOW displaying the 6-digit passkey!
+                    print(f"[PAIR] 6-digit PIN is NOW displayed on {mac}! Holding BLE pairing deferral open (29s)...", flush=True)
+                    sess["args"] = args
+                    sess["deferral"] = deferral
+                    sess["kind"] = "provide_pin"
+                    sess["state"] = "awaiting_pin"
+                    sess["pin_shown_at"] = time.time()
+                    sess["expires_at"] = time.time() + 29.0
+                    sess["message"] = "6-digit PIN is now displayed on your radio screen! Enter it below."
+                    with _state_lock:
+                        global _pairing_guard_until
+                        _pairing_guard_until = time.time() + 35.0
+
+                    if sess.get("prefill_pin"):
+                        p_val = sess["prefill_pin"]
+                        sess["state"] = "submitting"
+                        if hasattr(args, "accept_with_pin"):
+                            args.accept_with_pin(p_val)
+                        else:
+                            args.accept(p_val)
+                        sess.pop("deferral", None)
+                        deferral.complete()
+
+                    sess["ready_event"].set()
+                except Exception as cb_err:
+                    print(f"[PAIR] PairingRequested callback error on {mac}: {cb_err}", flush=True)
+                    sess["error"] = str(cb_err)
+                    sess["ready_event"].set()
+
+            sess["_keep_alive"].append(_on_pairing_requested)
+            event_token = custom_pairing.add_pairing_requested(_on_pairing_requested)
+            sess["_keep_alive"].append(event_token)
+
+            print(f"[PAIR] Starting held WinRT CustomPairing ceremony on {mac} (attempt {attempt + 1}/2)...", flush=True)
+            t0 = time.time()
+            result = await custom_pairing.pair_async(kinds, prot_enc_auth)
+            elapsed = time.time() - t0
+
+            try:
+                custom_pairing.remove_pairing_requested(event_token)
+                event_token = None
+            except Exception:
+                pass
+
+            status_code = int(result.status)
+            status_name = getattr(result.status, "name", str(status_code))
+            print(f"[PAIR] WinRT PairAsync finished for {mac}: status={status_name} ({status_code}) in {elapsed:.1f}s", flush=True)
+
+            # 0 = Paired, 2 = AlreadyPaired
+            if status_code in (0, 2):
+                with _state_lock:
+                    _recently_paired[mac] = time.time()
+                    _auth_failed_addrs.discard(mac)
+                sess["state"] = "paired"
+                sess["error"] = ""
+                sess["message"] = f"Successfully paired {mac}!"
+                sess["ready_event"].set()
+                return
+
+            # If attempt 1 aborted in <1.5s without ever showing a PIN (stale link from prior radio switch), refresh & retry once!
+            if attempt == 0 and elapsed < 1.8 and not sess.get("pin_shown_at"):
+                print(f"[PAIR] Fast transient status={status_name} on {mac}; refreshing BLE handle and retrying...", flush=True)
+                try:
+                    ble_dev.close()
+                except Exception:
+                    pass
+                ble_dev = None
+                await asyncio.sleep(1.3)
+                try:
+                    from bleak import BleakScanner
+                    await BleakScanner.find_device_by_address(mac, timeout=4.0)
+                except Exception:
+                    pass
+                ble_dev, dev_info = await _open_winrt_ble_device(mac, scan_if_needed=True)
+                if ble_dev is not None and dev_info is not None:
+                    pairing_obj = dev_info.pairing
+                    continue
+
+            if sess.get("state") == "cancelled":
+                sess["error"] = "Pairing cancelled."
+            elif sess.get("pin_shown_at") and not sess.get("submitted_pin") and elapsed >= 25.0:
+                sess["state"] = "timeout"
+                sess["error"] = "PIN timed out on radio screen (30s BLE limit). Click 'Refresh PIN on Node' to display a new code."
+            else:
+                sess["state"] = "failed"
+                sess["error"] = f"BLE pairing failed ({status_name}). Verify the 6-digit PIN shown on the radio and try again."
+            sess["ready_event"].set()
+            return
+
+    except Exception as e:
+        print(f"[PAIR] Exception during pairing ceremony for {mac}: {e}", flush=True)
+        sess["state"] = "failed"
+        sess["error"] = str(e)
+        sess["ready_event"].set()
+    finally:
+        if custom_pairing is not None and event_token is not None:
+            try:
+                custom_pairing.remove_pairing_requested(event_token)
+            except Exception:
+                pass
+        # CRITICAL: Always close WinRT BluetoothLEDevice immediately so the Meshtastic radio resumes BLE advertising!
+        if ble_dev is not None:
+            try:
+                ble_dev.close()
+            except Exception:
+                pass
+        sess.pop("deferral", None)
+        sess.pop("args", None)
+        sess["_keep_alive"] = []
+        sess["done_event"].set()
+        with _state_lock:
+            _pairing_guard_until = min(_pairing_guard_until, time.time() + 3.0)
+
+
+def start_pair_session(address: str, re_pair: bool = False, prefill_pin: str = "") -> dict:
+    """Start (or reuse) a held-open BLE pairing session so the PIN stays on the Meshtastic radio's screen."""
+    global _active_session, _pairing_guard_until
+    mac = _norm_mac(address)
+    if not _is_mac(mac):
+        return {"ok": False, "state": "failed", "error": f"Invalid BLE MAC address: {address}"}
+
+    with _state_lock:
+        # Reuse existing held-open session if it is already displaying a fresh PIN on this exact MAC!
+        if (
+            _active_session
+            and _active_session.get("address") == mac
+            and _active_session.get("state") == "awaiting_pin"
+            and (_active_session.get("expires_at", 0) - time.time()) > 6.0
+            and not prefill_pin
+        ):
+            return _serialize_session(_active_session)
+
+        if _active_session and _active_session.get("state") in ("starting", "awaiting_pin"):
+            _abort_session_internal(_active_session, "cancelled")
+
+        _pairing_guard_until = time.time() + 40.0
+        sess = {
+            "address": mac,
+            "state": "starting",
+            "message": f"Requesting PIN display on {mac}...",
+            "error": "",
+            "display_pin": "",
+            "prefill_pin": re.sub(r"\D", "", str(prefill_pin or "")),
+            "submitted_pin": False,
+            "started_at": time.time(),
+            "pin_shown_at": 0.0,
+            "expires_at": time.time() + 35.0,
+            "ready_event": threading.Event(),
+            "done_event": threading.Event(),
+            "_keep_alive": [],
+        }
+        _active_session = sess
+
+    lp = _ensure_pair_loop()
+    asyncio.run_coroutine_threadsafe(_run_interactive_pair_ceremony(sess, bool(re_pair)), lp)
+
+    # Wait until on_pairing_requested fires (so the PIN is actively glowing on the node's screen!) or ceremony finishes
+    sess["ready_event"].wait(timeout=11.0)
+    return _serialize_session(sess)
+
+
+def get_pair_session_status(address: str = "") -> dict:
+    mac = _norm_mac(address)
+    with _state_lock:
+        sess = _active_session
+        if not sess or (mac and sess.get("address") != mac):
+            return {"ok": True, "active": False, "state": "idle", "address": mac}
+        if sess.get("state") == "awaiting_pin" and time.time() > float(sess.get("expires_at") or 0):
+            _abort_session_internal(sess, "timeout")
+            sess["error"] = "PIN timed out on radio screen. Click 'Refresh PIN on Node' for a new code."
+        return _serialize_session(sess)
+
+
+def cancel_pair_session(address: str = "") -> dict:
+    global _pairing_guard_until
+    mac = _norm_mac(address)
+    with _state_lock:
+        sess = _active_session
+        if sess and (not mac or sess.get("address") == mac):
+            _abort_session_internal(sess, "cancelled")
+            _pairing_guard_until = 0.0
+    return {"ok": True, "state": "cancelled"}
+
+
+def submit_pair_pin(address: str, pin: str) -> dict:
+    """Complete the held-open WinRT PairingRequested deferral with the 6-digit PIN shown on the node."""
+    mac = _norm_mac(address)
+    clean_pin = re.sub(r"\D", "", str(pin or ""))
+
+    with _state_lock:
+        sess = _active_session
+
+    if not sess or sess.get("address") != mac:
+        if len(clean_pin) >= 4:
+            # Fixed-PIN or direct call fallback
+            s_res = start_pair_session(mac, re_pair=False, prefill_pin=clean_pin)
+            with _state_lock:
+                sess = _active_session
+            if sess:
+                sess["done_event"].wait(timeout=15.0)
+                if sess.get("state") == "paired":
+                    time.sleep(1.2)
+                return _serialize_session(sess)
+            return s_res
+        return {"ok": False, "state": "failed", "error": "No active PIN session — click 'Refresh PIN on Node' first."}
+
+    if sess.get("state") == "paired":
+        return _serialize_session(sess)
+
+    if sess.get("state") != "awaiting_pin":
+        return _serialize_session(sess)
+
+    if sess.get("kind") != "confirm_match" and len(clean_pin) < 4:
+        return {"ok": False, "state": "awaiting_pin", "error": "Please enter the 6-digit PIN displayed on your radio."}
+
+    args = sess.get("args")
+    deferral = sess.pop("deferral", None)
+    if args is None or deferral is None:
+        return {"ok": False, "state": "failed", "error": "PIN session expired on radio — click 'Refresh PIN on Node'."}
+
+    sess["submitted_pin"] = True
+    sess["state"] = "submitting"
+
+    def _complete_on_loop():
+        try:
+            if sess.get("kind") == "confirm_match":
+                args.accept()
+            elif hasattr(args, "accept_with_pin"):
+                args.accept_with_pin(clean_pin)
+            else:
+                args.accept(clean_pin)
+        except Exception as e:
+            sess["error"] = f"Failed to submit PIN: {e}"
+        finally:
+            try:
+                deferral.complete()
+            except Exception:
+                pass
+
+    lp = _ensure_pair_loop()
+    lp.call_soon_threadsafe(_complete_on_loop)
+
+    sess["done_event"].wait(timeout=15.0)
+    if sess.get("state") == "paired":
+        # Allow radio 1.2s after ble_dev.close() to commit bond keys to NVS and resume BLE advertisements
+        time.sleep(1.2)
+    return _serialize_session(sess)
+
+
+def pair_ble_device(address: str, pin: str = "", re_pair: bool = False) -> dict:
+    """Unified entry point for POST /api/pair (supports two-phase start & PIN completion)."""
+    clean_pin = re.sub(r"\D", "", str(pin or ""))
+    if not clean_pin:
+        return start_pair_session(address, re_pair=re_pair)
+    with _state_lock:
+        has_waiting = (
+            _active_session is not None
+            and _active_session.get("address") == _norm_mac(address)
+            and _active_session.get("state") == "awaiting_pin"
+        )
+    if has_waiting:
+        return submit_pair_pin(address, clean_pin)
+    start_pair_session(address, re_pair=re_pair, prefill_pin=clean_pin)
+    with _state_lock:
+        sess = _active_session
+    if sess:
+        sess["done_event"].wait(timeout=15.0)
+        if sess.get("state") == "paired":
+            time.sleep(1.2)
+        return _serialize_session(sess)
+    return {"ok": False, "state": "failed", "error": "Pairing session could not be initialized."}
+
+
+PIN_UI_JS = r"""(function () {
+  "use strict";
+  if (window.__meshmapsPinUiV5) return;
+  window.__meshmapsPinUiV5 = true;
+
+  var MAC_RE = /([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/;
+  var pairedMap = {};
+  var authFailedSet = {};
+  var modalState = { open: false, addr: "", label: "", rePair: false, pollTimer: null };
+  var origFetch = window.fetch;
+
+  function notifyParentRadioSwitched(addr) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "meshmaps-radio-switched", address: addr || "", ts: Date.now() }, "*");
+      }
+    } catch (e) {}
+  }
+
+  function injectStyles() {
+    if (document.getElementById("mm-pin-ui-v5-css")) return;
+    var st = document.createElement("style");
+    st.id = "mm-pin-ui-v5-css";
+    st.textContent =
+      "#mm-ble-pin-backdrop { position:fixed; inset:0; z-index:99999; background:rgba(2,6,23,0.78); backdrop-filter:blur(6px); display:none; align-items:center; justify-content:center; font-family:system-ui,-apple-system,sans-serif; }\n" +
+      "#mm-ble-pin-backdrop.mm-show { display:flex; }\n" +
+      "#mm-ble-pin-card { width:92%; max-width:410px; background:#0f172a; border:1px solid rgba(56,189,248,0.45); border-radius:16px; padding:20px 22px; color:#f8fafc; box-shadow:0 20px 50px rgba(0,0,0,0.7); }\n" +
+      ".mm-pin-status { margin:12px 0; padding:10px 12px; border-radius:10px; font-size:12.5px; line-height:1.4; background:#1e293b; border:1px solid #334155; color:#e2e8f0; }\n" +
+      ".mm-pin-status.mm-ready { background:rgba(16,185,129,0.12); border-color:rgba(16,185,129,0.5); color:#a7f3d0; }\n" +
+      ".mm-pin-status.mm-warn { background:rgba(245,158,11,0.14); border-color:rgba(245,158,11,0.55); color:#fde68a; }\n" +
+      ".mm-pin-status.mm-err { background:rgba(239,68,68,0.15); border-color:rgba(239,68,68,0.55); color:#fecaca; }\n" +
+      "#mm-ble-pin-input { width:100%; box-sizing:border-box; text-align:center; font-size:26px; font-weight:700; letter-spacing:0.32em; padding:10px 12px; border-radius:10px; border:1.5px solid #38bdf8; background:#020617; color:#f8fafc; outline:none; font-family:ui-monospace,Consolas,monospace; }\n" +
+      "#mm-ble-pin-input:focus { box-shadow:0 0 0 3px rgba(56,189,248,0.28); }\n" +
+      ".mm-pin-btn { padding:9px 14px; border-radius:9px; border:1px solid transparent; font-size:13px; font-weight:600; cursor:pointer; transition:opacity 0.15s; }\n" +
+      ".mm-pin-btn:disabled { opacity:0.5; cursor:not-allowed; }\n" +
+      ".mm-pin-chip { background:#1e293b; border:1px solid #475569; color:#cbd5e1; border-radius:999px; padding:4px 10px; font-size:11.5px; cursor:pointer; }\n" +
+      ".mm-pin-chip:hover { border-color:#38bdf8; color:#fff; }\n" +
+      ".mm-row-pair-btn { margin-left:6px; padding:4px 9px; border-radius:7px; border:1px solid rgba(251,191,36,0.5); background:rgba(245,158,11,0.14); color:#fcd34d; font-size:11.5px; font-weight:600; cursor:pointer; }\n" +
+      ".mm-row-pair-btn.mm-paired { border-color:rgba(148,163,184,0.35); background:rgba(30,41,59,0.7); color:#94a3b8; }\n";
+    document.head.appendChild(st);
+  }
+
+  function ensureModal() {
+    injectStyles();
+    var bd = document.getElementById("mm-ble-pin-backdrop");
+    if (bd) return bd;
+    bd = document.createElement("div");
+    bd.id = "mm-ble-pin-backdrop";
+    bd.innerHTML =
+      '<div id="mm-ble-pin-card">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+          '<div style="font-size:16px;font-weight:700;">\uD83D\uDD11 Bluetooth PIN Pairing</div>' +
+          '<button id="mm-pin-close" style="background:none;border:none;color:#94a3b8;font-size:20px;cursor:pointer;">\u00D7</button>' +
+        '</div>' +
+        '<div id="mm-pin-sub" style="font-size:12px;color:#94a3b8;margin-top:3px;"></div>' +
+        '<div id="mm-pin-status" class="mm-pin-status">Connecting to radio to display PIN...</div>' +
+        '<input id="mm-ble-pin-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022" />' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:9px;gap:6px;flex-wrap:wrap;">' +
+          '<button type="button" id="mm-pin-default" class="mm-pin-chip">Use Default 123456</button>' +
+          '<button type="button" id="mm-pin-refresh" class="mm-pin-chip">\uD83D\uDD04 Refresh PIN on Node</button>' +
+        '</div>' +
+        '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">' +
+          '<button type="button" id="mm-pin-cancel" class="mm-pin-btn" style="background:#1e293b;border-color:#334155;color:#cbd5e1;">Cancel</button>' +
+          '<button type="button" id="mm-pin-submit" class="mm-pin-btn" style="background:#0284c7;color:#fff;">Pair & Connect</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(bd);
+
+    var inp = document.getElementById("mm-ble-pin-input");
+    inp.addEventListener("input", function () {
+      inp.value = inp.value.replace(/\D/g, "").slice(0, 6);
+    });
+    inp.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        submitPinModal();
+      } else if (ev.key === "Escape") {
+        closePinModal(true);
+      }
+    });
+    document.getElementById("mm-pin-default").onclick = function () {
+      inp.value = "123456";
+      inp.focus();
+    };
+    document.getElementById("mm-pin-refresh").onclick = function () {
+      inp.value = "";
+      requestHeldPinOnNode(modalState.addr, true);
+    };
+    document.getElementById("mm-pin-close").onclick = function () { closePinModal(true); };
+    document.getElementById("mm-pin-cancel").onclick = function () { closePinModal(true); };
+    document.getElementById("mm-pin-submit").onclick = submitPinModal;
+    return bd;
+  }
+
+  function setStatus(text, kind) {
+    var el = document.getElementById("mm-pin-status");
+    if (!el) return;
+    el.className = "mm-pin-status" + (kind ? (" mm-" + kind) : "");
+    el.textContent = text;
+  }
+
+  function stopSessionPoll() {
+    if (modalState.pollTimer) {
+      clearInterval(modalState.pollTimer);
+      modalState.pollTimer = null;
+    }
+  }
+
+  function closePinModal(sendCancel) {
+    stopSessionPoll();
+    var addr = modalState.addr;
+    modalState.open = false;
+    var bd = document.getElementById("mm-ble-pin-backdrop");
+    if (bd) bd.classList.remove("mm-show");
+    if (sendCancel && addr) {
+      origFetch("api/pair/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address: addr })
+      }).catch(function () {});
+    }
+  }
+
+  async function finishConnectAfterPair(addr) {
+    setStatus("\u2705 Paired! Connecting GATT session...", "ready");
+    pairedMap[addr] = true;
+    delete authFailedSet[addr];
+    try {
+      await origFetch("api/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address: addr, skip_pin_intercept: true })
+      });
+    } catch (e) {}
+    notifyParentRadioSwitched(addr);
+    setTimeout(function () {
+      closePinModal(false);
+      decorateRadioRows();
+    }, 500);
+  }
+
+  function startSessionPoll(addr) {
+    stopSessionPoll();
+    modalState.pollTimer = setInterval(async function () {
+      if (!modalState.open || modalState.addr !== addr) return stopSessionPoll();
+      try {
+        var r = await origFetch("api/pair/session?address=" + encodeURIComponent(addr) + "&_=" + Date.now(), { cache: "no-store" });
+        if (!r.ok) return;
+        var s = await r.json();
+        if (s.state === "paired") {
+          stopSessionPoll();
+          await finishConnectAfterPair(addr);
+        } else if (s.state === "awaiting_pin") {
+          var extra = s.display_pin ? (" [Code: " + s.display_pin + "]") : "";
+          setStatus("\uD83D\uDCDF PIN is now held open on your radio screen!" + extra + " (" + (s.seconds_remaining || 0) + "s remaining)", "ready");
+        } else if (s.state === "timeout" || s.state === "failed") {
+          stopSessionPoll();
+          setStatus(s.error || "PIN window expired on radio — click 'Refresh PIN on Node' to show a new PIN.", "warn");
+        }
+      } catch (e) {}
+    }, 1000);
+  }
+
+  async function requestHeldPinOnNode(addr, rePair, existingSession) {
+    var submitBtn = document.getElementById("mm-pin-submit");
+    var inp = document.getElementById("mm-ble-pin-input");
+    if (submitBtn) submitBtn.disabled = false;
+
+    if (existingSession && existingSession.state === "awaiting_pin") {
+      setStatus("\uD83D\uDCDF PIN is now held open on your radio screen! (" + (existingSession.seconds_remaining || 28) + "s remaining)", "ready");
+      if (inp) inp.focus();
+      startSessionPoll(addr);
+      return;
+    }
+    if (existingSession && existingSession.state === "paired") {
+      await finishConnectAfterPair(addr);
+      return;
+    }
+
+    setStatus("\uD83D\uDCE1 Parking other BLE links & requesting PIN on radio screen...", "");
+    try {
+      var r = await origFetch("api/pair/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address: addr, re_pair: Boolean(rePair) })
+      });
+      var d = await r.json();
+      if (d.state === "paired") {
+        await finishConnectAfterPair(addr);
+        return;
+      }
+      if (d.state === "awaiting_pin") {
+        if (d.display_pin && inp) inp.value = d.display_pin;
+        setStatus("\uD83D\uDCDF 6-digit PIN is NOW displayed on your node screen! Enter it below (" + (d.seconds_remaining || 28) + "s left).", "ready");
+        if (inp) inp.focus();
+        startSessionPoll(addr);
+      } else {
+        setStatus(d.error || "Could not trigger PIN screen. Wake the radio and click 'Refresh PIN on Node'.", "err");
+      }
+    } catch (e) {
+      setStatus("Request error: " + e.message, "err");
+    }
+  }
+
+  async function submitPinModal() {
+    var addr = modalState.addr;
+    var inp = document.getElementById("mm-ble-pin-input");
+    var submitBtn = document.getElementById("mm-pin-submit");
+    var pin = (inp && inp.value || "").replace(/\D/g, "");
+    if (pin.length < 4) {
+      setStatus("Please enter the 6-digit PIN currently shown on your radio screen.", "warn");
+      if (inp) inp.focus();
+      return;
+    }
+    stopSessionPoll();
+    if (submitBtn) submitBtn.disabled = true;
+    setStatus("\uD83D\uDD10 Verifying PIN " + pin + " with radio...", "");
+    try {
+      var r = await origFetch("api/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address: addr, pin: pin, re_pair: Boolean(modalState.rePair) })
+      });
+      var d = await r.json();
+      if (d.paired || d.state === "paired") {
+        await finishConnectAfterPair(addr);
+      } else {
+        if (submitBtn) submitBtn.disabled = false;
+        setStatus((d.error || "PIN rejected.") + " Click 'Refresh PIN on Node' for a fresh code.", "err");
+      }
+    } catch (e) {
+      if (submitBtn) submitBtn.disabled = false;
+      setStatus("Pairing error: " + e.message, "err");
+    }
+  }
+
+  window.openMeshMapsPinModal = function (addr, label, rePair, existingSession) {
+    var mac = String(addr || "").trim().toUpperCase();
+    if (!MAC_RE.test(mac)) return;
+    var bd = ensureModal();
+    modalState.open = true;
+    modalState.addr = mac;
+    modalState.label = label || mac;
+    modalState.rePair = Boolean(rePair);
+    document.getElementById("mm-pin-sub").textContent = (label && label !== mac ? (label + " \u00B7 ") : "") + mac;
+    var inp = document.getElementById("mm-ble-pin-input");
+    inp.value = "";
+    bd.classList.add("mm-show");
+    setTimeout(function () { inp.focus(); }, 40);
+    requestHeldPinOnNode(mac, Boolean(rePair), existingSession || null);
+  };
+
+  // Intercept /api/connect & /api/switch so unpaired or auth-failed radios open the held-PIN modal cleanly
+  if (typeof origFetch === "function") {
+    window.fetch = async function (input, init) {
+      var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      var method = String((init && init.method) || "GET").toUpperCase();
+      var isConnectCall = method === "POST" && /(?:^|\/)api\/(?:connect|switch)(?:\?|$)/.test(url);
+
+      if (isConnectCall && init && typeof init.body === "string") {
+        var reqObj = null;
+        try { reqObj = JSON.parse(init.body); } catch (e) {}
+        if (reqObj && !reqObj.skip_pin_intercept) {
+          var targetAddr = String(reqObj.address || reqObj.addr || reqObj.id || "").trim().toUpperCase();
+          var res = await origFetch.apply(this, arguments);
+          try {
+            var cloneData = await res.clone().json();
+            if (cloneData && cloneData.needs_pin && MAC_RE.test(targetAddr)) {
+              window.openMeshMapsPinModal(targetAddr, reqObj.name || targetAddr, Boolean(authFailedSet[targetAddr]), cloneData.pair_session || null);
+              return new Response(JSON.stringify({ ok: true, pairing_started: true, message: "Enter the 6-digit PIN shown on your radio." }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" }
+              });
+            }
+          } catch (e) {}
+          if (res.ok && targetAddr) {
+            setTimeout(function () { notifyParentRadioSwitched(targetAddr); }, 700);
+            setTimeout(function () { pollPostConnectAuthFailure(targetAddr); }, 2600);
+          }
+          return res;
+        }
+      }
+      if (method === "POST" && /(?:^|\/)api\/disconnect(?:\?|$)/.test(url)) {
+        var dres = await origFetch.apply(this, arguments);
+        setTimeout(function () { notifyParentRadioSwitched(""); }, 400);
+        return dres;
+      }
+      return origFetch.apply(this, arguments);
+    };
+  }
+
+  async function pollPostConnectAuthFailure(mac) {
+    if (modalState.open) return;
+    try {
+      var r = await origFetch("api/pair-status?addresses=" + encodeURIComponent(mac) + "&_=" + Date.now(), { cache: "no-store" });
+      if (!r.ok) return;
+      var d = await r.json();
+      if (d && Array.isArray(d.auth_failed) && d.auth_failed.indexOf(mac) !== -1) {
+        authFailedSet[mac] = true;
+        window.openMeshMapsPinModal(mac, mac, true, null);
+      }
+    } catch (e) {}
+  }
+
+  async function refreshPairedBadges() {
+    var textNodes = document.body ? document.body.innerText : "";
+    var matches = textNodes.match(/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/g) || [];
+    var uniq = [];
+    matches.forEach(function (m) {
+      var u = m.toUpperCase();
+      if (uniq.indexOf(u) === -1) uniq.push(u);
+    });
+    if (!uniq.length) return;
+    try {
+      var r = await origFetch("api/pair-status?addresses=" + encodeURIComponent(uniq.join(",")) + "&_=" + Date.now(), { cache: "no-store" });
+      if (!r.ok) return;
+      var d = await r.json();
+      if (d && d.paired) pairedMap = d.paired;
+      authFailedSet = {};
+      (d.auth_failed || []).forEach(function (a) { authFailedSet[a] = true; });
+      decorateRadioRows();
+    } catch (e) {}
+  }
+
+  function decorateRadioRows() {
+    if (!document.body) return;
+    var btns = Array.prototype.slice.call(document.querySelectorAll("button"));
+    btns.forEach(function (b) {
+      if (b.classList.contains("mm-row-pair-btn") || b.closest("#mm-ble-pin-backdrop")) return;
+      var txt = (b.textContent || "").trim();
+      if (!/^(connect|switch)$/i.test(txt)) return;
+      var row = b.parentElement;
+      for (var d = 0; d < 4 && row; d++) {
+        var m = (row.textContent || "").match(MAC_RE);
+        if (m) {
+          var mac = m[0].toUpperCase();
+          var existing = row.querySelector('.mm-row-pair-btn[data-mac="' + mac + '"]');
+          var isPaired = Boolean(pairedMap[mac]) && !authFailedSet[mac];
+          if (!existing) {
+            existing = document.createElement("button");
+            existing.type = "button";
+            existing.className = "mm-row-pair-btn";
+            existing.setAttribute("data-mac", mac);
+            existing.onclick = function (ev) {
+              ev.stopPropagation();
+              window.openMeshMapsPinModal(mac, mac, isPaired || Boolean(authFailedSet[mac]), null);
+            };
+            b.insertAdjacentElement("afterend", existing);
+          }
+          existing.classList.toggle("mm-paired", isPaired);
+          existing.textContent = isPaired ? "\uD83D\uDD11 PIN" : "\uD83D\uDD11 Pair PIN";
+          existing.title = isPaired ? "Re-pair BLE PIN if radio was reset" : "Display & enter 6-digit BLE PIN";
+          break;
+        }
+        row = row.parentElement;
+      }
+    });
+  }
+
+  setInterval(refreshPairedBadges, 4000);
+  setTimeout(refreshPairedBadges, 500);
+})();
+"""
+
+# === MESHMAPS_PIN_FIX_V6 ===
+_MM_PIN_PRE_JS = "/* MESHMAPS_PIN_FIX_V6 */\n(function(){\n  if (window.__mmPinFixV6) return;\n  window.__mmPinFixV6 = true;\n  var rawHtmlMap = new WeakMap();\n  var busy = false;\n\n  function findRow(btn) {\n    var el = btn.parentElement, best = el;\n    while (el && el !== document.body) {\n      var cCnt = 0, rCnt = 0, bs = el.querySelectorAll('button');\n      for (var i = 0; i < bs.length; i++) {\n        var t = (bs[i].textContent || '').trim();\n        if (t === 'Connect' || t === 'Reconnect' || t === 'Disconnect') cCnt++;\n        if (t === 'Remove') rCnt++;\n      }\n      if (cCnt > 1 || rCnt > 1) break;\n      best = el;\n      if (/\\b(BLE|USB|TCP|Serial)\\s*[\\u00B7|:-]/i.test(el.textContent || '')) break;\n      el = el.parentElement;\n    }\n    return best;\n  }\n\n  function makeBtn(mac, label) {\n    var b = document.createElement('button');\n    b.type = 'button';\n    b.setAttribute('data-pin-btn', '1');\n    b.setAttribute('data-mac', mac);\n    b.className = 'pin-pair-btn';\n    b.textContent = '\\uD83D\\uDD11 PIN';\n    b.style.cssText = 'background:#2563eb;color:#fff;border:none;border-radius:6px;padding:6px 10px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:4px;margin-right:4px;';\n    b.addEventListener('click', function(e) {\n      e.preventDefault();\n      e.stopPropagation();\n      if (typeof window.openMeshMapsPinModal === 'function') {\n        window.openMeshMapsPinModal(mac, label, false, null);\n      } else if (typeof window.__mmOrigOpenPinModal === 'function') {\n        window.__mmOrigOpenPinModal(mac, label);\n      }\n    });\n    return b;\n  }\n\n  function decorateBleOnly(root) {\n    if (busy) return;\n    busy = true;\n    try {\n      var scope = (root && root.querySelectorAll) ? root : document;\n      var bs = scope.querySelectorAll('button');\n      for (var i = 0; i < bs.length; i++) {\n        var btn = bs[i], t = (btn.textContent || '').trim();\n        if (t !== 'Connect' && t !== 'Reconnect') continue;\n        var row = findRow(btn);\n        if (!row) continue;\n        var rt = row.textContent || '';\n        var nonBle = /\\b(USB|TCP|Serial)\\s*[\\u00B7|:-]/i.test(rt) || /\\bCOM\\d+\\b/i.test(rt);\n        if (nonBle || !/\\bBLE\\b/i.test(rt)) {\n          var bad = row.querySelectorAll('[data-pin-btn], .pin-pair-btn');\n          for (var k = 0; k < bad.length; k++) bad[k].remove();\n          continue;\n        }\n        if (row.querySelector('[data-pin-btn]')) continue;\n        var m = rt.match(/([0-9A-F]{2}(?::[0-9A-F]{2}){5})/i);\n        if (!m) continue;\n        var mac = m[1].toUpperCase();\n        var lbl = (rt.split('\\n').map(function(s){ return s.trim(); }).filter(Boolean)[0]) || mac;\n        btn.insertAdjacentElement('beforebegin', makeBtn(mac, lbl));\n      }\n    } finally {\n      busy = false;\n    }\n  }\n\n  window.__meshDecoratePinRows = decorateBleOnly;\n  window.decorateRadioRows = decorateBleOnly;\n\n  var d = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');\n  if (d && d.set) {\n    Object.defineProperty(Element.prototype, 'innerHTML', {\n      configurable: true,\n      enumerable: d.enumerable,\n      get: function() { return d.get.call(this); },\n      set: function(v) {\n        var next = String(v == null ? '' : v);\n        if (rawHtmlMap.get(this) === next && this.querySelector && this.querySelector('[data-pin-btn]')) {\n          return;\n        }\n        rawHtmlMap.set(this, next);\n        d.set.call(this, next);\n        if (next.indexOf('Connect') !== -1 || next.indexOf('Reconnect') !== -1 || next.indexOf('BLE') !== -1) {\n          decorateBleOnly(this);\n        }\n      }\n    });\n    var origDP = Object.defineProperty;\n    Object.defineProperty = function(t, p, desc) {\n      if (p === 'innerHTML' && (t === Element.prototype || t === HTMLElement.prototype)) return t;\n      return origDP.call(Object, t, p, desc);\n    };\n  }\n\n  if (document.body) decorateBleOnly(document);\n  else window.addEventListener('DOMContentLoaded', function(){ decorateBleOnly(document); });\n})();"
+def _apply_mm_pin_v6(_js: str) -> str:
+    if 'MESHMAPS_PIN_FIX_V6' in _js:
+        return _js
+    _js = re.sub(
+        r'(function\s+openPinModal\s*\([^)]*\)\s*\{)',
+        r'\1 window.__mmOrigOpenPinModal = openPinModal; ',
+        _js, count=1
+    )
+    _js = re.sub(
+        r'(function\s+decorateRadioRows\s*\([^)]*\)\s*\{)',
+        r'\1 return window.__meshDecoratePinRows ? window.__meshDecoratePinRows(arguments[0]) : undefined; ',
+        _js, count=1
+    )
+    return _MM_PIN_PRE_JS + '\n' + _js
+PIN_UI_JS = _apply_mm_pin_v6(PIN_UI_JS)

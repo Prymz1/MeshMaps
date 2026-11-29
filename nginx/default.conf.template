@@ -1,0 +1,184 @@
+proxy_cache_path /var/cache/nginx/tiles levels=1:2 keys_zone=tile_cache:16m max_size=2g inactive=30d use_temp_path=off;
+
+proxy_buffers 16 256k;
+proxy_buffer_size 128k;
+proxy_busy_buffers_size 256k;
+
+upstream meshweb_backend {
+    server meshmaps-meshtastic-web:8080 max_fails=2 fail_timeout=3s;
+    server meshmaps-meshtastic-web:80 backup;
+    keepalive 16;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location = /meshmaps-config.json {
+        default_type application/json;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        return 200 "{\"meshtasticWebPort\": ${MESHTASTIC_WEB_PORT}}\n";
+    }
+
+    location = /mesh-nodes.json {
+        root /data/ui;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /mesh-nodes.json @empty_arr;
+    }
+    location = /mesh-coverage.geojson {
+        root /data/ui;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /mesh-coverage.geojson @empty_fc;
+    }
+    location = /trace-history.json {
+        root /data/ui;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /trace-history.json @empty_obj;
+    }
+    location = /mesh-traces.json {
+        root /data/ui;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /mesh-traces.json @empty_obj;
+    }
+        location = /mesh-connectedness.json {
+        root /data/ui;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /mesh-connectedness.json @empty_obj;
+    }
+    location = /local-gps.json {
+        root /data/ui;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /local-gps.json @empty_obj;
+    }
+
+    location @empty_arr { default_type application/json; return 200 "[]\n"; }
+    location @empty_fc  { default_type application/json; return 200 "{\"type\":\"FeatureCollection\",\"features\":[]}\n"; }
+    location @empty_obj { default_type application/json; return 200 "{}\n"; }
+
+    location = /bridge { return 301 /bridge/; }
+    location ^~ /bridge/ {
+        proxy_pass http://bridge_backend/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "close";
+        proxy_set_header Host $host;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 120s;
+        proxy_next_upstream error;
+    }
+
+    location ^~ /json/ {
+        proxy_pass http://bridge_backend/json/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "close";
+        proxy_connect_timeout 5s;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+    }
+
+    location ^~ /api/ {
+        proxy_pass http://bridge_backend/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "close";
+        proxy_set_header Host $host;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 120s;
+        proxy_buffering off;
+        proxy_next_upstream error;
+    }
+
+    location = /tiles/catalog {
+        if ($has_offline_pmtiles = 0) {
+            return 200 "{\"tiles\":{\"terrain-us\":{\"content_type\":\"image/png\",\"name\":\"AWS Terrarium DEM\"}}}\n";
+        }
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $tiles_upstream http://meshmaps-tiles:3000;
+        proxy_intercept_errors on;
+        error_page 500 502 503 504 = @default_catalog;
+        proxy_connect_timeout 300ms;
+        proxy_pass $tiles_upstream/catalog;
+    }
+    location @default_catalog {
+        default_type application/json;
+        return 200 "{\"tiles\":{\"terrain-us\":{\"content_type\":\"image/png\",\"name\":\"AWS Terrarium DEM\"}}}\n";
+    }
+
+    location ~ ^/tiles/terrain-us/(\d+)/(\d+)/(\d+)$ {
+        resolver 1.1.1.1 8.8.8.8 valid=300s ipv6=off;
+        set $dem_url https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$1/$2/$3.png;
+        proxy_ssl_server_name on;
+        proxy_set_header Host s3.amazonaws.com;
+        proxy_cache tile_cache;
+        proxy_cache_valid 200 30d;
+        proxy_hide_header Access-Control-Allow-Origin;
+        add_header Access-Control-Allow-Origin * always;
+        proxy_pass $dem_url;
+    }
+
+    location ~ ^/tiles/(.*)$ {
+        if ($has_offline_pmtiles = 0) { return 404; }
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $tiles_upstream http://meshmaps-tiles:3000;
+        proxy_set_header Host $host;
+        proxy_pass $tiles_upstream/$1$is_args$args;
+    }
+
+    location ~ ^/search/(.*)$ {
+        resolver 1.1.1.1 8.8.8.8 valid=300s ipv6=off;
+        set $photon_upstream https://photon.komoot.io;
+        proxy_ssl_server_name on;
+        proxy_set_header Host photon.komoot.io;
+        proxy_pass $photon_upstream/$1$is_args$args;
+    }
+
+    location = / {
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /index.html =404;
+    }
+
+    location ~* ^/(?!lib/|assets/).*\.(html|js|css|json|geojson)$ {
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+    }
+}
+
+server {
+    listen 8080;
+    listen [::]:8080;
+
+    location ^~ /json/ {
+        proxy_pass http://bridge_backend/json/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "close";
+        proxy_connect_timeout 5s;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+    }
+
+    location = /hotspot-detect.html {
+        proxy_pass http://bridge_backend/hotspot-detect.html;
+        proxy_connect_timeout 5s;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+    }
+
+    location ^~ /api/ {
+        proxy_pass http://bridge_backend/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "close";
+        proxy_set_header Host $host;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 120s;
+        proxy_buffering off;
+        proxy_next_upstream error;
+    }
+
+
+
+    location / {
+        proxy_pass http://meshweb_backend/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "close";
+        proxy_set_header Host $host;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header Content-Security-Policy;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+    }
+}
