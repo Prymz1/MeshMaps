@@ -510,31 +510,56 @@
     }
   </style>
   <style id="mm-connectedness-fix-css">
-    .mm-empty-hud-hidden {
-      display: none !important;
+    #kingBox { display: none !important; }
+    #panelBody { gap: 7px !important; padding: 6px 10px 11px !important; }
+    .mm-subcard, #rfLegend {
+      background: #141b29 !important;
+      border: 1px solid #283548 !important;
+      border-radius: 8px !important;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
     }
-    #mm-conn-popover {
-      position: fixed;
-      bottom: 56px;
-      left: 50%;
-      transform: translateX(-50%);
-      z-index: 950;
-      min-width: 320px;
-      max-width: 440px;
-      background: rgba(15, 23, 42, 0.96);
-      border: 1px solid rgba(56, 189, 248, 0.42);
-      border-radius: 14px;
-      padding: 12px 15px;
-      color: #f1f5f9;
-      font-family: system-ui, -apple-system, sans-serif;
-      font-size: 12px;
-      box-shadow: 0 14px 34px rgba(0, 0, 0, 0.6);
-      backdrop-filter: blur(10px);
-      display: none;
+    .mm-sc-hdr, #rfLegendHeader {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 9px !important;
+      cursor: pointer;
+      user-select: none;
+      font-size: 12px !important;
+      font-weight: 700 !important;
+      color: #e2e8f0 !important;
     }
-    #mm-conn-popover.mm-open {
-      display: block !important;
+    .mm-sc-hdr:hover, #rfLegendHeader:hover { background: rgba(255, 255, 255, 0.035) !important; }
+    .mm-sc-lhs { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .mm-sc-rhs { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .mm-sc-badge {
+      font-size: 10px;
+      font-weight: 600;
+      color: #94a3b8;
+      background: #0f1522;
+      border: 1px solid #233044;
+      padding: 1px 6px;
+      border-radius: 999px;
+      max-width: 132px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
+    .mm-sc-chev { font-size: 11px; color: #94a3b8; transition: transform 0.18s ease; display: inline-block; }
+    .mm-subcard.collapsed .mm-sc-chev { transform: rotate(-90deg); }
+    .mm-sc-body {
+      padding: 7px 9px 9px;
+      border-top: 1px solid rgba(148, 163, 184, 0.14);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .mm-subcard.collapsed .mm-sc-body { display: none !important; }
+    #mmSecTrace .at-box { background: transparent !important; border: none !important; padding: 0 !important; }
+    #mmSecLayers .layers { background: transparent !important; padding: 2px 0 0 !important; }
   </style>
 </head>
 <body>
@@ -606,99 +631,142 @@
         <span id="bridgeText" class="hint" style="color:#cbd5e1">Connecting Bridge...</span>
         <div style="display:flex;gap:6px;align-items:center">
           <button id="btnSyncNow" title="Sync with Mesh Bridge now" style="padding:2px 7px;font-size:11px">&#8635;</button>
-          <button type="button" id="btnOpenSwitcherInline" title="Open Integrated Radio Switcher" style="padding:2px 8px;font-size:11px;background:#132238;border:1px solid #38bdf8;color:#38bdf8;border-radius:5px;cursor:pointer">Switcher</button>
+          <button type="button" id="btnOpenSwitcherInline" title="Open Integrated Radio Switcher" style="padding:2px 8px;font-size:11px;background:#132238;border:1px solid #38bdf8;color:#38bdf8;border-radius:5px;cursor:pointer;font-weight:600">Switcher</button>
         </div>
       </div>
-      <div class="row">
-        <input id="q" placeholder="Search address or place..." autocomplete="off" />
-        <button id="btnSearch">Go</button>
-      </div>
-      <div id="results"></div>
-      <div class="row">
-        <button class="prof active" data-p="car">Car</button>
-        <button class="prof" data-p="bike">Bike</button>
-        <button class="prof" data-p="foot">Foot</button>
-        <button id="btnSwap" title="Swap start/end">Swap</button>
-        <button id="btnClear">Clear</button>
-      </div>
-      <div class="row">
-        <button id="btnGps" title="Center on active radio or browser GPS">My GPS</button>
-        <button id="btnGpsStart" title="Use GPS as route start">GPS &rarr; Start</button>
-        <button id="btnMesh" class="active" title="Toggle Mesh node bars">Mesh Nodes</button>
-      </div>
-      <div class="row">
-        <span class="hint" style="white-space:nowrap">Live Cutoff:</span>
-        <select id="selLiveWin" title="Max Last-Heard age for Live Node Pathing">
-          <option value="3600">1 Hour (Strict)</option>
-          <option value="7200" selected>2 Hours (Optimal &middot; 6&sigma;)</option>
-          <option value="21600">6 Hours (Diurnal)</option>
-          <option value="43200">12 Hours</option>
-          <option value="86400">24 Hours</option>
-        
-          <option value="all">All Cached (Show Offline)</option>
-        </select>
-        <label class="toggle" style="white-space:nowrap" title="Hide inactive/offline nodes completely"><input type="checkbox" id="chkHideOff" /> Live Only</label>
-      </div>
-      <div class="declutter-wrap row" style="background:#161c28;padding:5px 8px;border-radius:6px;border:1px solid #283449;justify-content:space-between">
-        <span class="hint" style="color:#cbd5e1;font-weight:600">Declutter:</span>
-        <label class="toggle" title="Show ONLY confirmed Traced nodes & routes (hide Failed & Assumed)"><input type="checkbox" id="chkTracedOnly" /> Traced/Probing routes</label>
-        <label class="toggle" title="Show ONLY KING backbone anchor nodes & origin"><input type="checkbox" id="chkKingOnly" /> &#128081; King Only</label>
-        <label class="toggle" title="Show ONLY KING backbone anchor nodes & origin"><input type="checkbox" id="chkEstLos"> &#128225; LOS/Graze</label>
-        <label class="toggle" title="Only render route & LOS lines for the currently clicked/selected node"><input type="checkbox" id="chkSelRouteOnly" checked> &#127919; Selected Route</label>
-      </div>
-      <div class="at-box">
-        <div class="row">
-          <button id="btnAutoTrace" class="btn-trace" style="flex:1.15;font-weight:700">&#9654; Auto-Trace</button>
-          <select id="selAutoMode" style="flex:1.35" title="Auto-Trace sweep mode">
-            <option value="untraced" selected>Untraced Live</option>
-            <option value="all">Re-Trace All Live</option>
-            <option value="continuous">Continuous (30m)</option>
-          </select>
-          <button id="btnResetTraces" title="Clear saved traced & failed routes">Reset</button>
+
+      <div id="mmConnCard" class="mm-conn-card"></div>
+
+      <div id="mmSecTrace" class="mm-subcard" data-mm-card="trace">
+        <div class="mm-sc-hdr" title="Click to expand/collapse Auto-Trace &amp; Sweep History">
+          <div class="mm-sc-lhs"><span>&#128225; Auto-Trace &amp; Sweep</span></div>
+          <div class="mm-sc-rhs">
+            <span id="mmBadgeTrace" class="mm-sc-badge">Ready</span>
+            <span class="mm-sc-chev">&#9662;</span>
+          </div>
         </div>
-        <div class="at-prog-wrap"><div id="atProgBar" class="at-prog-bar"></div></div>
-        <div id="atStatus" class="hint" style="color:#cbd5e1">Idle &mdash; ready to sweep live nodes</div>
-      </div>
-      <div id="estLosBanner" class="est-los-banner"></div>
-      <div id="spofBanner" class="spof-banner">
-        <div class="spof-top">
-          <span>&#9888; <b>SPOF What-If Active</b></span>
-          <button id="btnClearSpof" class="btn-spof-clear">Restore All</button>
+        <div class="mm-sc-body">
+          <div class="at-box">
+            <div class="row">
+              <button id="btnAutoTrace" class="btn-trace" style="flex:1.15;font-weight:700">&#9654; Auto-Trace</button>
+              <select id="selAutoMode" style="flex:1.35" title="Auto-Trace sweep mode">
+                <option value="untraced" selected>Untraced Live</option>
+                <option value="all">Re-Trace All Live</option>
+                <option value="continuous">Continuous (30m)</option>
+              </select>
+              <button id="btnResetTraces" title="Clear saved traced &amp; failed routes">Reset</button>
+            </div>
+            <div class="at-prog-wrap"><div id="atProgBar" class="at-prog-bar"></div></div>
+            <div id="atStatus" class="hint" style="color:#cbd5e1">Idle &mdash; ready to sweep live nodes</div>
+          </div>
         </div>
-        <div id="spofSummary" style="color:#fed7aa;line-height:1.35"></div>
       </div>
-      <div id="kingBox" class="king-box" style="display:none">
-        <div id="kingHdr" class="king-hdr" title="Click to expand/collapse KING backbone relays">
-          <span>&#128081; KING Backbone Nodes</span>
-          <span id="kingCount" style="color:#fbbf24;font-size:10.5px">0 anchors &#9662;</span>
+
+      <div id="mmSecFilters" class="mm-subcard collapsed" data-mm-card="filters">
+        <div class="mm-sc-hdr" title="Click to expand/collapse Mesh Node Cutoff &amp; Declutter Filters">
+          <div class="mm-sc-lhs"><span>&#127898;&#65039; Mesh Nodes &amp; Filters</span></div>
+          <div class="mm-sc-rhs">
+            <span id="mmBadgeFilters" class="mm-sc-badge">2h Cutoff</span>
+            <span class="mm-sc-chev">&#9662;</span>
+          </div>
         </div>
-        <div id="kingList" class="king-list"></div>
+        <div class="mm-sc-body">
+          <div class="row">
+            <button id="btnMesh" class="active" style="white-space:nowrap" title="Toggle Mesh node bars">Mesh Nodes</button>
+            <select id="selLiveWin" title="Max Last-Heard age for Live Node Pathing">
+              <option value="3600">1 Hour (Strict)</option>
+              <option value="7200" selected>2 Hours (Optimal &middot; 6&sigma;)</option>
+              <option value="21600">6 Hours (Diurnal)</option>
+              <option value="43200">12 Hours</option>
+              <option value="86400">24 Hours</option>
+              <option value="all">All Cached (Show Offline)</option>
+            </select>
+          </div>
+          <div class="declutter-wrap row" style="background:#0f1522;padding:6px 8px;border-radius:6px;border:1px solid #233044;justify-content:space-between">
+            <label class="toggle" title="Hide inactive/offline nodes completely"><input type="checkbox" id="chkHideOff" /> Live Only</label>
+            <label class="toggle" title="Show ONLY confirmed Traced nodes &amp; routes"><input type="checkbox" id="chkTracedOnly" /> Traced Only</label>
+            <label class="toggle" title="Show ONLY proven Auto-Trace KING backbone nodes"><input type="checkbox" id="chkKingOnly" /> <span id="lblKingOnlyTxt">&#128081; King Only</span></label>
+            <label class="toggle" title="Filter by estimated DEM Line-of-Sight / Graze"><input type="checkbox" id="chkEstLos" /> &#128225; LOS/Graze</label>
+            <label class="toggle" title="Only render route &amp; LOS lines for the currently clicked node"><input type="checkbox" id="chkSelRouteOnly" checked /> &#127919; Selected Route</label>
+          </div>
+          <div id="estLosBanner" class="est-los-banner"></div>
+          <div id="spofBanner" class="spof-banner">
+            <div class="spof-top">
+              <span>&#9888; <b>SPOF What-If Active</b></span>
+              <button id="btnClearSpof" class="btn-spof-clear">Restore All</button>
+            </div>
+            <div id="spofSummary" style="color:#fed7aa;line-height:1.35"></div>
+          </div>
+        </div>
       </div>
-      <div id="gpsStatus" class="hint" style="display:none"></div>
-      <input id="startIn" placeholder="Start (click map or search)" readonly />
-      <input id="endIn" placeholder="End (click map or search)" readonly />
-      <div class="row">
-        <span class="hint" style="white-space:nowrap">Basemap:</span>
-        <select id="selBase"></select>
+
+      <div id="mmSecNav" class="mm-subcard collapsed" data-mm-card="nav">
+        <div class="mm-sc-hdr" title="Click to expand/collapse Address Search &amp; Turn-by-Turn GPS Routing">
+          <div class="mm-sc-lhs"><span>&#129517; GPS Navigation &amp; Routing</span></div>
+          <div class="mm-sc-rhs">
+            <span id="mmBadgeNav" class="mm-sc-badge">Car</span>
+            <span class="mm-sc-chev">&#9662;</span>
+          </div>
+        </div>
+        <div class="mm-sc-body">
+          <div class="row">
+            <input id="q" placeholder="Search address or place..." autocomplete="off" />
+            <button id="btnSearch">Go</button>
+          </div>
+          <div id="results"></div>
+          <div class="row">
+            <button id="btnGps" style="flex:1" title="Center on active radio or browser GPS">My GPS</button>
+            <button id="btnGpsStart" style="flex:1" title="Use GPS as route start">GPS &rarr; Start</button>
+            <button id="btnSwap" title="Swap start/end">Swap</button>
+            <button id="btnClear" title="Clear route">Clear</button>
+          </div>
+          <div id="gpsStatus" class="hint" style="display:none"></div>
+          <input id="startIn" placeholder="Start (click map, node, or search)" readonly />
+          <input id="endIn" placeholder="End (click map, node, or search)" readonly />
+          <div class="row">
+            <button class="prof active" style="flex:1" data-p="car">Car</button>
+            <button class="prof" style="flex:1" data-p="bike">Bike</button>
+            <button class="prof" style="flex:1" data-p="foot">Foot</button>
+          </div>
+          <div id="summary" class="summary" style="display:none"></div>
+          <div id="steps"></div>
+        </div>
       </div>
-      <div class="layers">
-        <label class="toggle"><input type="checkbox" id="chkPaths" checked /> Node Paths</label>
-        <label class="toggle" id="lblKings"><input type="checkbox" id="chkKings" checked /> &#128081; King Nodes</label>
-        <label class="toggle" id="lblRf"><input type="checkbox" id="chkRf" checked /> RF Coverage</label>
-        <label class="toggle" title="Weight RF map with proven Traceroute corridors & King relay gain"><input type="checkbox" id="chkTraceRf" checked /> Trace-Weight RF</label>
-        <label class="toggle"><input type="checkbox" id="chk3D" /> 3D Buildings</label>
-        <label class="toggle disabled" id="lblTerrain"><input type="checkbox" id="chkTerrain" disabled /> Terrain (3D)</label>
-        <label class="toggle"><input type="checkbox" id="chkTrails" /> Trails &amp; Tracks</label>
-        <label class="toggle"><input type="checkbox" id="chkBike" /> Bikeways</label>
-        <label class="toggle"><input type="checkbox" id="chkRail" /> Railways</label>
-        <label class="toggle disabled" id="lblSat"><input type="checkbox" id="chkSat" disabled /> Satellite</label>
-        <label class="toggle disabled" id="lblNautical"><input type="checkbox" id="chkNautical" disabled /> Nautical</label>
-        <label class="toggle disabled" id="lblNyHi"><input type="checkbox" id="chkNyHi" disabled /> NY Hi-Res</label>
-        <label class="toggle" id="lblRoads"><input type="checkbox" id="chkRoads" checked /> Roads</label>
+
+      <div id="mmSecLayers" class="mm-subcard collapsed" data-mm-card="layers">
+        <div class="mm-sc-hdr" title="Click to expand/collapse Basemap &amp; Map Overlay Layers">
+          <div class="mm-sc-lhs"><span>&#128506;&#65039; Map Layers &amp; Basemap</span></div>
+          <div class="mm-sc-rhs">
+            <span id="mmBadgeLayers" class="mm-sc-badge">Layers</span>
+            <span class="mm-sc-chev">&#9662;</span>
+          </div>
+        </div>
+        <div class="mm-sc-body">
+          <div class="row">
+            <span class="hint" style="white-space:nowrap">Basemap:</span>
+            <select id="selBase"></select>
+          </div>
+          <div class="layers">
+            <label class="toggle"><input type="checkbox" id="chkPaths" checked /> Node Paths</label>
+            <label class="toggle" id="lblKings"><input type="checkbox" id="chkKings" checked /> &#128081; King Nodes</label>
+            <label class="toggle" id="lblRf"><input type="checkbox" id="chkRf" checked /> RF Coverage</label>
+            <label class="toggle" title="Weight RF map with proven Traceroute corridors &amp; King relay gain"><input type="checkbox" id="chkTraceRf" checked /> Trace-Weight RF</label>
+            <label class="toggle"><input type="checkbox" id="chk3D" /> 3D Buildings</label>
+            <label class="toggle disabled" id="lblTerrain"><input type="checkbox" id="chkTerrain" disabled /> Terrain (3D)</label>
+            <label class="toggle"><input type="checkbox" id="chkTrails" /> Trails &amp; Tracks</label>
+            <label class="toggle"><input type="checkbox" id="chkBike" /> Bikeways</label>
+            <label class="toggle"><input type="checkbox" id="chkRail" /> Railways</label>
+            <label class="toggle disabled" id="lblSat"><input type="checkbox" id="chkSat" disabled /> Satellite</label>
+            <label class="toggle disabled" id="lblNautical"><input type="checkbox" id="chkNautical" disabled /> Nautical</label>
+            <label class="toggle disabled" id="lblNyHi"><input type="checkbox" id="chkNyHi" disabled /> NY Hi-Res</label>
+            <label class="toggle" id="lblRoads"><input type="checkbox" id="chkRoads" checked /> Roads</label>
+          </div>
+        </div>
       </div>
-    <div id="rfLegend" class="collapsed">
+
+      <div id="rfLegend" class="collapsed">
         <div id="rfLegendHeader" title="Click to collapse/expand map key">
-          <span>Live Mesh Key &amp; RF</span>
+          <span>&#128202; Live Mesh Key &amp; RF</span>
           <span id="legChev">&#9662;</span>
         </div>
         <div id="rfLegendBody">
@@ -706,10 +774,10 @@
           <div><span style="display:inline-block;width:16px;border-top:2.6px dashed #e879f9;vertical-align:middle;margin-right:6px"></span>Traced Route (Actual)</div>
           <div><span style="display:inline-block;width:16px;border-top:3px dashed #fbbf24;vertical-align:middle;margin-right:6px"></span>Selected Node Route</div>
           <div><span style="display:inline-block;width:16px;border-top:2.8px dashed #ef4444;vertical-align:middle;margin-right:6px"></span>No Connection (Failed)</div>
-      <div><span style="display:inline-block;width:16px;border-top:2.8px dashed #f97316;vertical-align:middle;margin-right:6px"></span>SPOF Severed Link (What-If)</div>
-      <div><span style="display:inline-block;width:16px;border-top:2.6px solid #34d399;vertical-align:middle;margin-right:6px"></span>Est. Clear LOS (60%+ Fresnel)</div>
-      <div><span style="display:inline-block;width:16px;border-top:2.5px dashed #fbbf24;vertical-align:middle;margin-right:6px"></span>Est. Fresnel Graze (0-59% Clr)</div>
-          <div><span style="display:inline-block;width:16px;text-align:center;margin-right:6px;font-size:11px">&#128081;</span>KING Node (Multi-Hop Anchor)</div>
+          <div><span style="display:inline-block;width:16px;border-top:2.8px dashed #f97316;vertical-align:middle;margin-right:6px"></span>SPOF Severed Link (What-If)</div>
+          <div><span style="display:inline-block;width:16px;border-top:2.6px solid #34d399;vertical-align:middle;margin-right:6px"></span>Est. Clear LOS (60%+ Fresnel)</div>
+          <div><span style="display:inline-block;width:16px;border-top:2.5px dashed #fbbf24;vertical-align:middle;margin-right:6px"></span>Est. Fresnel Graze (0-59% Clr)</div>
+          <div><span style="display:inline-block;width:16px;text-align:center;margin-right:6px;font-size:11px">&#128081;</span>KING Node (Auto-Trace Relay)</div>
           <div style="display:flex;flex-wrap:wrap;gap:4px;margin:5px 0 7px">
             <span style="background:#0e7490;border:1px solid #22d3ee;padding:0 5px;border-radius:4px;font-size:10px;font-weight:700">ACTIVE</span>
             <span style="background:#1e3a8a;border:1px solid #60a5fa;padding:0 5px;border-radius:4px;font-size:10px;font-weight:700">BASE</span>
@@ -726,15 +794,18 @@
           <div><span style="display:inline-block;width:9px;height:9px;background:#ef4444;opacity:.75;border-radius:2px;margin-right:6px"></span>3D / Topo Deadspot</div>
         </div>
       </div>
-      <div id="summary" class="summary" style="display:none"></div>
-      <div id="steps"></div>
-      <div class="hint">Click any node bar for hop path, distance &amp; traceroute. KING nodes anchor multi-hop traffic.</div>
+
+      <div id="kingBox" class="king-box" style="display:none !important">
+        <div id="kingHdr" class="king-hdr"><span id="kingCount"></span></div>
+        <div id="kingList" class="king-list"></div>
+      </div>
+      <div class="hint" style="font-size:10.5px;text-align:center;opacity:0.8">Click any node bar on map for path, SNR &amp; traceroute.</div>
     </div>
   </div>
 
 
   <script src="./lib/maplibre-gl.js"></script>
-  <script src="/meshmaps-pathing.js?v=7"></script>
+  <script src="/meshmaps-pathing.js?v=20261129_205807"></script>
   <script src="/trace-history.js?v=20261129_123747"></script>
   <script>
     let map, srcKey, profile = 'car', startPt = null, endPt = null, startMk = null, endMk = null;
@@ -901,42 +972,7 @@
       return res;
     }
 
-    function augmentRfLosKings(byId, originNode) {
-      if (_syncDemTiles.size === 0 || !byId || byId.size < 5) return;
-      const nodesArr = Array.from(byId.values()).filter(n => n && typeof n.lat === 'number' && typeof n.lon === 'number');
-      const losScores = [];
-      for (const cand of nodesArr) {
-        if (originNode && cand._id === originNode._id) continue;
-        if (kingNodesMap.has(cand._id)) continue;
-        let clearPeers = 0, grazePeers = 0;
-        for (const other of nodesArr) {
-          if (other._id === cand._id) continue;
-          const d = haversineKm(cand.lat, cand.lon, other.lat, other.lon);
-          if (d > 28.0) continue;
-          const ev = evalPairLosForRouting(cand, other, d);
-          if (ev.status === 'clear') clearPeers++;
-          else if (ev.status === 'graze') grazePeers++;
-        }
-        const roleBoost = isInfrastructureRole(cand.role) ? 2.0 : 0.0;
-        const effReach = clearPeers + 0.3 * grazePeers + roleBoost;
-        if (clearPeers >= 4 || (isInfrastructureRole(cand.role) && clearPeers >= 2)) {
-          losScores.push({ node: cand, clearPeers, effReach });
-        }
-      }
-      losScores.sort((a, b) => b.effReach - a.effReach);
-      const maxExtra = Math.max(1, Math.min(4, Math.ceil(nodesArr.length / 12) - kingNodesMap.size));
-      for (let i = 0; i < Math.min(maxExtra, losScores.length); i++) {
-        const item = losScores[i];
-        const shareEst = Math.min(95, Math.max(12, Math.round((item.clearPeers / Math.max(1, nodesArr.length - 1)) * 100)));
-        kingNodesMap.set(item.node._id, {
-          id: item.node._id,
-          label: item.node.shortName || item.node.name || item.node._id.slice(-4),
-          count: item.clearPeers,
-          sharePct: shareEst,
-          isRfKing: true
-        });
-      }
-    }
+    function augmentRfLosKings() { return; }
 
     function isNodeOnActiveProbe(nodeKey) {
       if (!nodeKey) return false;
@@ -962,17 +998,30 @@
       },
       shortLabel: function (id, m) { return typeof shortLabelFor === 'function' ? shortLabelFor(id, m) : id; },
       getSnapshot: function () {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const winEl = document.getElementById('selLiveWin');
+        const winSec = winEl ? parseInt(winEl.value || '7200', 10) : 7200;
         const nodesOut = [];
         const nodeMap = new Map();
-        if (typeof renderedMarkers !== 'undefined' && renderedMarkers instanceof Map) {
-          renderedMarkers.forEach((entry, k) => {
-            if (entry && entry.node && typeof entry.node.lat === 'number') {
-              nodeMap.set(k, entry.node);
-              nodesOut.push(entry.node);
-            }
-          });
-        }
+        let originId = null, originLabel = '';
+        (latestNodes || []).forEach(n => {
+          if (!n || typeof n.lat !== 'number' || typeof n.lon !== 'number' || (n.lat === 0 && n.lon === 0)) return;
+          const id = n._id || n.id || `${n.lat.toFixed(5)},${n.lon.toFixed(5)}`;
+          n._id = id;
+          if (typeof isNodeLive === 'function') n._live = isNodeLive(n, nowSec, winSec);
+          if (!nodeMap.has(id)) {
+            nodeMap.set(id, n);
+            nodesOut.push(n);
+          }
+          if (n.isLocalActive && !originId) {
+            originId = id;
+            originLabel = n.shortName || n.name || id;
+          }
+        });
         return {
+          originId: originId,
+          originLabel: originLabel,
+          hasTraceStore: Boolean(latestTraces && Object.keys(latestTraces).length > 0),
           nodes: nodesOut,
           nodeMap: nodeMap,
           routes: computedRoutes,
@@ -981,6 +1030,17 @@
           evalPair: evalPairLosForRouting,
           demReady: _syncDemTiles.size > 0
         };
+      },
+      flyToNode: function (id) {
+        if (!id || !map) return;
+        const target = (latestNodes || []).find(n => n && (n._id === id || n.id === id) && typeof n.lat === 'number' && typeof n.lon === 'number');
+        if (!target) return;
+        selectedNodeId = target._id || target.id;
+        map.flyTo({ center: [target.lon, target.lat], zoom: Math.max(map.getZoom(), 12.2), speed: 1.35 });
+        if (typeof renderNodeBars === 'function') renderNodeBars();
+        if (typeof openNodeDropdown === 'function') {
+          setTimeout(() => { try { openNodeDropdown(target); } catch (e) {} }, 220);
+        }
       },
       toggleSpoF: function (id) { if (typeof toggleSpoFNode === 'function') toggleSpoFNode(id); },
       clearSpoF: function () {
@@ -1545,240 +1605,34 @@
     setInterval(() => window.__mmSyncActiveProbingRoute(false), 600);
 /* MESHMAPS_PROBING_ROUTE_SYNC_END */
 /* MESHMAPS_CONNECTEDNESS_LIVE_START */
-    window.__mmConnectednessPopulated = false;
-    window.__mmLastConnData = null;
     window.__mmWasAutoTracing = false;
-
-    function _mmTierPalette(score) {
-      if (score >= 80) return { dot: '#10b981', border: 'rgba(16,185,129,0.5)', text: '#6ee7b7' };
-      if (score >= 65) return { dot: '#38bdf8', border: 'rgba(56,189,248,0.5)', text: '#7dd3fc' };
-      if (score >= 45) return { dot: '#f59e0b', border: 'rgba(245,158,11,0.5)', text: '#fcd34d' };
-      return { dot: '#ef4444', border: 'rgba(239,68,68,0.5)', text: '#fca5a5' };
-    }
-
-    function _mmFindConnectednessPills() {
-      const found = new Set();
-      document.querySelectorAll('[id*="connectedness" i], [class*="connectedness" i]').forEach(el => {
-        if (!el || el.id === 'mm-conn-popover' || el.tagName === 'STYLE' || el.tagName === 'SCRIPT') return;
-        const txt = (el.textContent || '').trim();
-        if (el.children.length <= 6 && (txt.includes('Mesh Connectedness') || txt === '' || /pill|bar|badge/i.test(el.id))) {
-          found.add(el);
-        }
-      });
-      const leafDivs = document.querySelectorAll('div, button, span');
-      for (let i = 0; i < leafDivs.length; i++) {
-        const el = leafDivs[i];
-        if (el.id === 'mm-conn-popover' || el.children.length > 5) continue;
-        if (/^Mesh Connectedness:/i.test((el.textContent || '').trim())) found.add(el);
-      }
-      return Array.from(found);
-    }
-
-    function _mmSuppressEmptyPhantomBars(primaryPill) {
-      document.querySelectorAll('.mm-empty-hud-hidden').forEach(el => {
-        if (!el.id || !/connectedness/i.test(el.id)) el.classList.remove('mm-empty-hud-hidden');
-      });
-      document.querySelectorAll('[id*="connectedness" i], [class*="connectedness" i]').forEach(el => {
-        if (!el || el === primaryPill || el.id === 'mm-conn-popover') return;
-        if (primaryPill && (el.contains(primaryPill) || primaryPill.contains(el))) return;
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0 || rect.height > 90) return;
-        if ((el.textContent || '').trim() === '') el.classList.add('mm-empty-hud-hidden');
-        else el.classList.remove('mm-empty-hud-hidden');
-      });
-    }
-
-    function _mmEnsurePopover() {
-      let pop = document.getElementById('mm-conn-popover');
-      if (!pop) {
-        pop = document.createElement('div');
-        pop.id = 'mm-conn-popover';
-        document.body.appendChild(pop);
-        document.addEventListener('click', (ev) => {
-          if (!pop.classList.contains('mm-open')) return;
-          const t = ev.target;
-          if (pop.contains(t) || (t && t.closest && t.closest('[data-mm-conn-pill="1"]'))) return;
-          pop.classList.remove('mm-open');
-        });
-      }
-      return pop;
-    }
-
-    function _mmRenderConnectednessUI(d) {
-      if (!d) return;
-      window.__mmLastConnData = d;
-      window.__mmConnectednessPopulated = true;
-      if (typeof map !== 'undefined' && map && !window.map) window.map = map;
-
-      let browserTracedNodes = 0;
-      try {
-        if (window.__mmActiveTracedNodeIds && window.__mmActiveTracedNodeIds.size > 0) {
-          const uniqHex = new Set();
-          window.__mmActiveTracedNodeIds.forEach(v => {
-            const s = String(v || '').trim().toLowerCase().replace(/^!/, '');
-            if (/^[0-9a-f]{8}$/.test(s)) uniqHex.add(s);
-          });
-          browserTracedNodes = uniqHex.size > 1 ? (uniqHex.size - 1) : uniqHex.size;
-        }
-      } catch (e) {}
-
-      const tracedNodes = Math.max(Number(d.traced_nodes || 0), browserTracedNodes);
-      const provenHops = Math.max(Number(d.proven_hops || 0), tracedNodes);
-      let score = Number(d.score ?? d.rf_score ?? 0);
-      const rfScore = Number(d.rf_score ?? score);
-      if (score === rfScore && browserTracedNodes > Number(d.traced_nodes || 0) && rfScore > 0) {
-        const bonus = Math.min(6, Math.round((browserTracedNodes / Math.max(8, Number(d.node_count || 25))) * 12));
-        score = Math.min(100, rfScore + bonus);
-      }
-
-      const tier = d.tier || (score >= 80 ? 'Excellent' : score >= 65 ? 'Strong' : score >= 45 ? 'Moderate' : score >= 25 ? 'Sparse' : 'Isolated');
-      const pal = _mmTierPalette(score);
-      const kingsCnt = Number(d.king_count || 0);
-      const losCnt = Number(d.los_links || 0);
-      const grazeCnt = Number(d.graze_links || 0);
-
-      const pills = _mmFindConnectednessPills();
-      let primaryPill = pills.find(el => /Mesh Connectedness/i.test(el.textContent || '')) || pills[0];
-      if (!primaryPill) return;
-
-      pills.forEach(el => {
-        if (el !== primaryPill && (el.textContent || '').trim() === '') el.classList.add('mm-empty-hud-hidden');
-      });
-
-      primaryPill.classList.remove('mm-empty-hud-hidden');
-      primaryPill.setAttribute('data-mm-conn-pill', '1');
-      primaryPill.style.cursor = 'pointer';
-      primaryPill.style.pointerEvents = 'auto';
-      primaryPill.style.border = '1px solid ' + pal.border;
-      primaryPill.title = 'Click for RF + Live Auto-Trace Connectedness breakdown';
-
-      const parts = [];
-      if (kingsCnt > 0) parts.push('\uD83D\uDC51 ' + kingsCnt + ' King' + (kingsCnt === 1 ? '' : 's'));
-      if (losCnt > 0 || grazeCnt > 0) parts.push(losCnt + ' LOS' + (grazeCnt > 0 ? (' + ' + grazeCnt + ' Graze') : ''));
-      if (tracedNodes > 0) parts.push('<span style="color:#c084fc;font-weight:700;">\u2713 ' + tracedNodes + ' Traced</span>');
-      const suffixHtml = parts.length ? ('<span style="color:#94a3b8;margin-left:5px;">\u00B7 ' + parts.join(' \u00B7 ') + '</span>') : '';
-
-      primaryPill.innerHTML =
-        '<span style="display:inline-flex;align-items:center;gap:6px;">' +
-        '<span style="width:8px;height:8px;border-radius:50%;background:' + pal.dot + ';box-shadow:0 0 8px ' + pal.dot + ';display:inline-block;"></span>' +
-        '<span>Mesh Connectedness: <b style="color:' + pal.text + ';">' + score + '/100</b> <span style="color:#cbd5e1;">(' + tier + ')</span>' + suffixHtml + '</span>' +
-        '</span>';
-
-      if (!primaryPill.__mmBoundClick) {
-        primaryPill.__mmBoundClick = true;
-        primaryPill.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          _mmEnsurePopover().classList.toggle('mm-open');
-        });
-      }
-
-      const pop = _mmEnsurePopover();
-      const rawKings = Array.isArray(d.king_labels) && d.king_labels.length
-        ? d.king_labels
-        : (Array.isArray(d.kings) ? d.kings.map(k => (typeof k === 'object' && k ? (k.shortName || k.name || k.id) : k)).filter(Boolean) : []);
-      const kingsList = rawKings.length ? rawKings.slice(0, 6).join(', ') : (kingsCnt > 0 ? (kingsCnt + ' backbone relays') : 'None');
-      const nonLosTxt = Number(d.non_los_proven_hops || 0) > 0 ? (' (+' + d.non_los_proven_hops + ' non-LOS diffraction hops)') : '';
-      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-
-      pop.innerHTML =
-        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(148,163,184,0.2);">' +
-          '<span style="font-weight:700;font-size:13px;color:' + pal.text + ';">Mesh Connectedness: ' + score + '/100 (' + tier + ')</span>' +
-          '<span style="font-size:10.5px;color:#94a3b8;">' + timeStr + '</span>' +
-        '</div>' +
-        '<div style="display:grid;grid-template-columns:1fr auto;row-gap:5px;column-gap:14px;font-size:11.5px;">' +
-          '<span style="color:#94a3b8;">RF Terrain / DEM Score:</span><b>' + rfScore + '/100 (' + losCnt + ' LOS, ' + grazeCnt + ' Graze)</b>' +
-          '<span style="color:#94a3b8;">Live Auto-Trace Verified:</span><b style="color:#c084fc;">' + tracedNodes + ' node' + (tracedNodes === 1 ? '' : 's') + ' \u00B7 ' + provenHops + ' hop' + (provenHops === 1 ? '' : 's') + nonLosTxt + '</b>' +
-          '<span style="color:#94a3b8;">King Relay Backbone:</span><b>\uD83D\uDC51 ' + kingsList + '</b>' +
-          '<span style="color:#94a3b8;">Mesh Nodes Modeled:</span><b>' + (d.node_count || 0) + '</b>' +
-        '</div>';
-
-      _mmSuppressEmptyPhantomBars(primaryPill);
-    }
-
-    window.refreshMeshConnectedness = async function () {
-      try {
-        const r1 = await fetch('/api/v1/connectedness?_=' + Date.now(), { cache: 'no-store' }).catch(() => null);
-        if (r1 && r1.ok) {
-          const d1 = await r1.json();
-          if (d1 && d1.ok) {
-            _mmRenderConnectednessUI(d1);
-            if (window.MeshMapsPathing && typeof window.MeshMapsPathing.refresh === 'function') {
-              try { window.MeshMapsPathing.refresh(); } catch (e) {}
-            }
-            return d1;
-          }
-        }
-        const [mcRes, thRes] = await Promise.all([
-          fetch('/mesh-connectedness.json?_=' + Date.now(), { cache: 'no-store' }).catch(() => null),
-          fetch('/api/trace-history?_=' + Date.now(), { cache: 'no-store' }).catch(() => null)
-        ]);
-        const mc = (mcRes && mcRes.ok) ? await mcRes.json() : {};
-        const th = (thRes && thRes.ok) ? await thRes.json() : {};
-        const c = (mc && mc.connectedness) ? mc.connectedness : mc;
-        const traces = Array.isArray(th?.traces) ? th.traces : [];
-        const tNodes = new Set();
-        const tEdges = new Set();
-        traces.forEach(tr => {
-          const p = Array.isArray(tr?.path) ? tr.path : [];
-          if (p.length >= 2) {
-            p.slice(1).forEach(n => tNodes.add(String(n).toLowerCase()));
-            for (let i = 0; i < p.length - 1; i++) tEdges.add([String(p[i]).toLowerCase(), String(p[i + 1]).toLowerCase()].sort().join('|'));
-          }
-        });
-        const links = Array.isArray(mc?.links) ? mc.links : [];
-        const losLinks = links.length ? links.filter(l => !String(l.type || '').toLowerCase().includes('graze')).length : Number(c?.los_links || 0);
-        const grazeLinks = links.length ? (links.length - losLinks) : Number(c?.graze_links || 0);
-        const rfSc = Number(c?.score ?? mc?.score ?? 0);
-        const bonus = tNodes.size > 0 ? Math.min(6, Math.round((tNodes.size / Math.max(8, Number(c?.node_count || 25))) * 12)) : 0;
-        const fb = {
-          ok: true,
-          score: Math.min(100, rfSc + bonus),
-          rf_score: rfSc,
-          tier: c?.tier || mc?.tier || '',
-          king_count: Array.isArray(mc?.kings) ? mc.kings.length : Number(c?.king_count || 0),
-          kings: Array.isArray(mc?.kings) ? mc.kings : [],
-          los_links: losLinks,
-          graze_links: grazeLinks,
-          traced_nodes: tNodes.size,
-          proven_hops: tEdges.size,
-          node_count: Number(c?.node_count || mc?.node_count || 0)
-        };
-        _mmRenderConnectednessUI(fb);
-        return fb;
-      } catch (e) { return null; }
-    };
 
     function _mmWatchAutoTraceCompletion() {
       const stopActive = typeof _mmIsStopButtonActive === 'function' ? _mmIsStopButtonActive() : false;
       const probingLbl = typeof _mmDetectDomProbingLabel === 'function' ? _mmDetectDomProbingLabel() : '';
       const isTracingNow = Boolean(stopActive || probingLbl);
-      if (window.__mmWasAutoTracing && !isTracingNow) {
+      if (window.__mmWasAutoTracing && !isTracingNow && typeof window.refreshMeshConnectedness === 'function') {
         window.refreshMeshConnectedness('autotrace-complete');
         setTimeout(() => window.refreshMeshConnectedness('autotrace-complete-settle'), 1500);
       }
       window.__mmWasAutoTracing = isTracingNow;
-      _mmSuppressEmptyPhantomBars(_mmFindConnectednessPills()[0] || null);
     }
 
     window.addEventListener('message', (ev) => {
-      if (ev && ev.data && ev.data.type === 'meshmaps-radio-switched') {
+      if (ev && ev.data && ev.data.type === 'meshmaps-radio-switched' && typeof window.refreshMeshConnectedness === 'function') {
         setTimeout(() => window.refreshMeshConnectedness('radio-switch'), 600);
       }
     });
 
     document.addEventListener('click', (ev) => {
       const btn = ev && ev.target && ev.target.closest ? ev.target.closest('button') : null;
-      if (btn && /Trace|Stop|Reset/i.test(btn.textContent || '')) {
+      if (btn && /Trace|Stop|Reset/i.test(btn.textContent || '') && typeof window.refreshMeshConnectedness === 'function') {
         setTimeout(() => window.refreshMeshConnectedness('btn'), 800);
         setTimeout(() => window.refreshMeshConnectedness('btn-late'), 2500);
       }
     });
 
-    setTimeout(() => window.refreshMeshConnectedness('boot-150ms'), 150);
-    setTimeout(() => window.refreshMeshConnectedness('boot-1200ms'), 1200);
-    setTimeout(() => window.refreshMeshConnectedness('boot-3500ms'), 3500);
     setInterval(_mmWatchAutoTraceCompletion, 900);
-    setInterval(() => window.refreshMeshConnectedness('poll'), 8000);
 /* MESHMAPS_CONNECTEDNESS_LIVE_END */
     let estLosOn = localStorage.getItem('nomad_est_los_on') === '1', estLosReady = false;
     let estLosMap = new Map(), _estLosSig = '', _estLosOriginRef = null, _lastTopoOrigin = null;
@@ -2782,6 +2636,11 @@
         map.getSource('mesh-paths-src').setData({ type: 'FeatureCollection', features: [] });
         if (map.getSource('mesh-rf-boost-src')) map.getSource('mesh-rf-boost-src').setData({ type: 'FeatureCollection', features: [] });
         renderKingLeaderboard();
+        const _ko0 = document.getElementById('lblKingOnlyTxt');
+        if (_ko0) _ko0.innerHTML = '&#128081; King Only (0)';
+        if (window.MeshMapsPathing && typeof window.MeshMapsPathing.onLiveTopologyUpdated === 'function') {
+          try { window.MeshMapsPathing.onLiveTopologyUpdated(); } catch (e) {}
+        }
         return { liveCount: liveNodes.length, edgeCount: 0 };
       }
 
@@ -2795,21 +2654,17 @@
       const relayDownstream = new Map(); // relayId -> Set(destId)
       let totalMultiHopRoutes = 0;
 
+      const _finiteWin = Number.isFinite(winSec) ? Math.max(winSec, 7200) : 21600;
+      let _latestOriginTraceTs = 0;
+      Object.values(latestTraces || {}).forEach(t0 => {
+        if (t0 && t0.from === originNode._id && typeof t0.updated === 'number' && t0.updated > _latestOriginTraceTs) {
+          _latestOriginTraceTs = t0.updated;
+        }
+      });
+
       Object.values(latestTraces || {}).forEach(tr => {
         if (!tr || tr.from !== originNode._id || !tr.to) return;
         const st = tr.status || (Array.isArray(tr.path) && tr.path.length >= 2 ? 'traced' : '');
-
-        // Track KING centrality across ALL confirmed multi-hop traces from active radio (even if dest lacks GPS)
-        if (st === 'traced' && Array.isArray(tr.path) && tr.path.length >= 3 && tr.path[0] === originNode._id) {
-          totalMultiHopRoutes++;
-          const mids = tr.path.slice(1, -1);
-          mids.forEach(midId => {
-            if (!midId || midId === originNode._id || midId === tr.to) return;
-            if (!relayDownstream.has(midId)) relayDownstream.set(midId, new Set());
-            relayDownstream.get(midId).add(tr.to);
-          });
-        }
-
         const destNode = byId.get(tr.to);
         if (!destNode || !destNode._live) return;
 
@@ -2817,12 +2672,33 @@
           pendingIds.add(tr.to);
           return;
         }
+
+        if (tr.updated) {
+          if ((nowSec - tr.updated) > _finiteWin) return;
+          if (_latestOriginTraceTs > 0 && (_latestOriginTraceTs - tr.updated) > 7200) return;
+        }
+
         if (st === 'failed') {
-          if (!tr.updated || (nowSec - tr.updated) <= Math.max(winSec, 7200)) {
-            failedIds.add(tr.to);
-          }
+          failedIds.add(tr.to);
           return;
         }
+
+        // Track KING centrality strictly across latest Auto-Trace mapped multi-hop routes & mapped relays
+        if (st === 'traced' && Array.isArray(tr.path) && tr.path.length >= 3 && tr.path[0] === originNode._id) {
+          const gpsCheck = tr.path.filter(pid => byId.has(pid));
+          if (gpsCheck.length >= 2) {
+            totalMultiHopRoutes++;
+            const mids = tr.path.slice(1, -1);
+            mids.forEach(midId => {
+              if (!midId || midId === originNode._id || midId === tr.to || !byId.has(midId)) return;
+              const midTr = latestTraces[`${originNode._id}->${midId}`];
+              if (midTr && midTr.status === 'failed' && (!midTr.updated || (_latestOriginTraceTs - midTr.updated) <= 7200)) return;
+              if (!relayDownstream.has(midId)) relayDownstream.set(midId, new Set());
+              relayDownstream.get(midId).add(tr.to);
+            });
+          }
+        }
+
         if (st === 'traced' && Array.isArray(tr.path) && tr.path.length >= 2 && tr.path[0] === originNode._id) {
           const hitSimDrop = tr.path.slice(1).find(pid => simDroppedIds.has(pid));
           const gpsPath = tr.path.filter(pid => byId.has(pid));
@@ -3060,6 +2936,7 @@
       // Prune any King node that is NOT a relay on at least one currently valid traced route (or whose own trace failed)
       let _reRenderKings = false;
       for (const kId of Array.from(kingNodesMap.keys())) {
+        if (simDroppedIds.has(kId)) continue;
         let onActiveMultiHop = false;
         computedRoutes.forEach((rtVal) => {
           if (!rtVal || (rtVal.mode !== 'traced' && rtVal.mode !== 'severed')) return;
@@ -3073,6 +2950,12 @@
         }
       }
       if (_reRenderKings) renderKingLeaderboard();
+      const _koLbl = document.getElementById('lblKingOnlyTxt');
+      if (_koLbl) _koLbl.innerHTML = `&#128081; King Only (${kingNodesMap.size})`;
+      if (window.MeshMapsPathing && typeof window.MeshMapsPathing.onLiveTopologyUpdated === 'function') {
+        try { window.MeshMapsPathing.onLiveTopologyUpdated(); } catch (e) {}
+      }
+      if (typeof window.__mmSyncSubcardBadges === 'function') window.__mmSyncSubcardBadges();
 
       // 4. Emit Path Features
       const feats = [];
@@ -3525,7 +3408,9 @@
         const key = n.id || `${n.lat.toFixed(5)},${n.lon.toFixed(5)}`;
         n._id = key;
         n._live = isNodeLive(n, nowSec, winSec);
-        if (hideOff && !n._live) return;
+        const _kingStrict = (typeof kingOnly !== 'undefined' && kingOnly);
+        if (_kingStrict && !kingNodesMap.has(key)) return;
+        if (!_kingStrict && hideOff && !n._live) return;
         const rtCheck = computedRoutes.get(key);
         const _selRtChain = (typeof selectedRouteOnly !== 'undefined' && selectedRouteOnly && typeof selectedNodeId !== 'undefined' && selectedNodeId && computedRoutes.has(selectedNodeId))
           ? new Set(((computedRoutes.get(selectedNodeId).pathIds) || []).concat((computedRoutes.get(selectedNodeId).gpsPathIds) || [selectedNodeId]))
@@ -3538,16 +3423,17 @@
         if (estLosOn && estLosReady && !n.isLocalActive && losRec && losRec.status === 'blocked') {
           _losRenderStats.blocked++;
         }
-        if (estLosOn && tracedOnly) {
-          if (!isTracedNode && !isLosReachable) return;
-        } else if (estLosOn) {
-          if (!isLosReachable) return;
-        } else if (tracedOnly) {
-          if (!isTracedNode) return;
+        if (!_kingStrict) {
+          if (estLosOn && tracedOnly) {
+            if (!isTracedNode && !isLosReachable) return;
+          } else if (estLosOn) {
+            if (!isLosReachable) return;
+          } else if (tracedOnly) {
+            if (!isTracedNode) return;
+          }
+          if (_nomadIsLiveOnly() && !n._live && !n.isLocalActive) return;
         }
-        if (_nomadIsLiveOnly() && !n._live && !n.isLocalActive) return;
-        if (typeof kingOnly !== 'undefined' && kingOnly && !kingNodesMap.has(key) && !n.isLocalActive) return;
-        if (_isClusterMode) {
+        if (!_kingStrict && _isClusterMode) {
           if (Number.isFinite(n.lat) && Number.isFinite(n.lon)) {
             _clusterCandidates.push({
               node: n,
@@ -3561,7 +3447,7 @@
           }
           return;
         }
-        if (kingOnly && !(n.isLocalActive || kingNodesMap.has(key))) return;
+        if (_kingStrict && !kingNodesMap.has(key)) return;
 
         seen.add(key);
         const isSel = (selectedNodeId === key);
@@ -4557,6 +4443,92 @@
       recomputeMeshTopology();
       renderNodeBars();
     };
+
+
+    (function initMeshMapsSubcards() {
+      const cards = document.querySelectorAll('.mm-subcard[data-mm-card]');
+      cards.forEach(card => {
+        const key = 'mm_subcard_' + card.getAttribute('data-mm-card');
+        const saved = localStorage.getItem(key);
+        if (saved === '1') card.classList.remove('collapsed');
+        else if (saved === '0') card.classList.add('collapsed');
+        const hdr = card.querySelector('.mm-sc-hdr');
+        if (hdr) {
+          hdr.addEventListener('click', () => {
+            const isCol = card.classList.toggle('collapsed');
+            localStorage.setItem(key, isCol ? '0' : '1');
+          });
+        }
+      });
+
+      window.__mmSyncSubcardBadges = function () {
+        const bTrace = document.getElementById('mmBadgeTrace');
+        const atStat = document.getElementById('atStatus');
+        const atBtn = document.getElementById('btnAutoTrace');
+        if (bTrace && atStat) {
+          const running = Boolean(atBtn && /stop/i.test(atBtn.textContent || ''));
+          const stTxt = (atStat.textContent || '').trim();
+          if (running) {
+            bTrace.textContent = stTxt.slice(0, 22) || 'Sweeping...';
+            bTrace.style.color = '#38bdf8';
+          } else {
+            let tCnt = 0;
+            computedRoutes.forEach(rt => { if (rt && (rt.mode === 'traced' || rt.mode === 'severed')) tCnt++; });
+            bTrace.textContent = tCnt > 0 ? (`✓ ${tCnt} Traced`) : 'Idle';
+            bTrace.style.color = tCnt > 0 ? '#c084fc' : '#94a3b8';
+          }
+        }
+
+        const bFilt = document.getElementById('mmBadgeFilters');
+        const selWin = document.getElementById('selLiveWin');
+        if (bFilt && selWin) {
+          const wVal = selWin.value;
+          const wLbl = wVal === 'all' ? 'All' : (Math.round(Number(wVal) / 3600) + 'h');
+          const activeF = ['chkHideOff', 'chkTracedOnly', 'chkKingOnly', 'chkEstLos']
+            .filter(id => { const el = document.getElementById(id); return el && el.checked; });
+          if (document.getElementById('chkKingOnly')?.checked) {
+            bFilt.textContent = `King Only (${kingNodesMap.size})`;
+            bFilt.style.color = '#fde68a';
+          } else if (activeF.length > 0) {
+            bFilt.textContent = `${wLbl} · ${activeF.length} filter${activeF.length === 1 ? '' : 's'}`;
+            bFilt.style.color = '#38bdf8';
+          } else {
+            bFilt.textContent = `${wLbl} Cutoff`;
+            bFilt.style.color = '#94a3b8';
+          }
+        }
+
+        const bNav = document.getElementById('mmBadgeNav');
+        const sIn = document.getElementById('startIn');
+        const eIn = document.getElementById('endIn');
+        const activeProf = document.querySelector('.prof.active');
+        if (bNav) {
+          const pName = activeProf ? activeProf.textContent.trim() : 'Car';
+          const hasRoute = Boolean((sIn && sIn.value) && (eIn && eIn.value));
+          bNav.textContent = hasRoute ? (`${pName} · Active`) : pName;
+          bNav.style.color = hasRoute ? '#34d399' : '#94a3b8';
+        }
+
+        const bLay = document.getElementById('mmBadgeLayers');
+        if (bLay) {
+          const checkedL = document.querySelectorAll('#mmSecLayers .layers input[type="checkbox"]:checked').length;
+          bLay.textContent = `${checkedL} active`;
+        }
+      };
+
+      document.addEventListener('click', (ev) => {
+        const t = ev && ev.target;
+        if (!t || !t.closest) return;
+        if (t.closest('.b-start') || t.closest('.b-end')) {
+          const navCard = document.getElementById('mmSecNav');
+          if (navCard) navCard.classList.remove('collapsed');
+        }
+        setTimeout(() => window.__mmSyncSubcardBadges(), 60);
+      });
+      document.addEventListener('change', () => setTimeout(() => window.__mmSyncSubcardBadges(), 40));
+      setInterval(() => window.__mmSyncSubcardBadges(), 2000);
+      setTimeout(() => window.__mmSyncSubcardBadges(), 300);
+    })();
 
     init();
   </script>

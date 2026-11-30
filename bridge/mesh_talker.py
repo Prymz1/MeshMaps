@@ -3295,6 +3295,11 @@ class Handler(BaseHTTPRequestHandler):
                 TRACES.clear_origin(my_n)
                 print(f"[{ts()}] [AUTO-TRACE] Reset saved trace states", flush=True)
             elif act in ("start", "stop"):
+                if act == "start" and req.get("mode") == "all":
+                    with lock:
+                        sess = sessions.get(active_addr)
+                    my_n = (sess["iface"].getMyNodeInfo() or {}).get("num") if (sess and hasattr(sess["iface"], "getMyNodeInfo")) else None
+                    TRACES.clear_origin(my_n)
                 AUTO_TRACER.configure(act, mode=req.get("mode"), live_win=req.get("liveWindowSec"))
             return self._send(json.dumps({"ok": True, "autoTrace": AUTO_TRACER.status()}).encode("utf-8"))
 

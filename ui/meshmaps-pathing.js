@@ -1,251 +1,542 @@
 (function () {
   "use strict";
 
-  var uiState = { open: false, allowGraze: true, lastReport: null };
+  var STORAGE_OPEN_KEY = "mm_conn_card_open";
+  var uiState = {
+    open: localStorage.getItem(STORAGE_OPEN_KEY) !== "0",
+    lastReport: null,
+    apiData: null,
+    fetching: false,
+    lastFetchTs: 0,
+    bootSettled: false
+  };
+
+  setTimeout(function () { uiState.bootSettled = true; }, 1800);
+
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
 
-  function computeFromLiveSnapshot() {
-    var api = window.MeshMapsTopologyAPI;
-    if (!api || !api.getSnapshot) return null;
-    var snap = api.getSnapshot();
-    var dropped = snap.dropped || new Set();
-    // Always score actual LIVE mesh nodes so switching "All Cached (Show Offline)" never corrupts mesh health
-    var activeNodes = (snap.nodes || []).filter(function (n) {
-      return n && !dropped.has(n._id) && Boolean(n._live || n.isLocalActive);
+  function paletteFor(score, unverified) {
+    if (unverified) {
+      return { tier: "Unverified", color: "#94a3b8", bg: "rgba(148,163,184,0.14)" };
+    }
+    var col = score >= 85 ? "#10b981" : score >= 70 ? "#22d3ee" : score >= 50 ? "#f59e0b" : score >= 30 ? "#f97316" : "#ef4444";
+    var bg = score >= 85 ? "rgba(16,185,129,0.16)" : score >= 70 ? "rgba(34,211,238,0.16)" : score >= 50 ? "rgba(245,158,11,0.16)" : score >= 30 ? "rgba(249,115,22,0.16)" : "rgba(239,68,68,0.16)";
+    var tier = score >= 85 ? "Fortress Mesh" : score >= 70 ? "Robust" : score >= 50 ? "Moderate" : score >= 30 ? "Fragile" : "Fragmented";
+    return { tier: tier, color: col, bg: bg };
+  }
+
+  function scoreFromRoutes(routesList, nFailed, nLive, kingsArr, droppedSet) {
+    var activeRoutes = [];
+    var severedCount = 0;
+
+    routesList.forEach(function (rt) {
+      var p = rt.pathIds || [];
+      var hitDrop = p.slice(1).some(function (pid) { return droppedSet && droppedSet.has(pid); });
+      if (hitDrop || rt.mode === "severed") {
+        severedCount++;
+      } else {
+        activeRoutes.push(rt);
+      }
     });
-    var N = activeNodes.length;
-    if (N < 2) return null;
 
-    var adj = {};
-    activeNodes.forEach(function (n) { adj[n._id] = []; });
-    var losCount = 0, grazeCount = 0, provenCount = 0;
-    var seenPair = new Set();
+    var nTotalTraced = routesList.length;
+    var nActiveTraced = activeRoutes.length;
+    var nProbed = nTotalTraced + nFailed;
+    var effLive = Math.max(nLive, nProbed);
 
-    if (snap.routes) {
-      snap.routes.forEach(function (rt) {
-        if (!rt || rt.mode !== "traced") return;
-        var p = rt.gpsPathIds || rt.pathIds || [];
-        for (var i = 0; i < p.length - 1; i++) {
-          var a = p[i], b = p[i + 1];
-          if (!adj[a] || !adj[b] || a === b) continue;
-          var pk = a < b ? (a + "|" + b) : (b + "|" + a);
-          if (seenPair.has(pk)) continue;
-          seenPair.add(pk);
-          provenCount++;
-          adj[a].push({ to: b, q: "proven" });
-          adj[b].push({ to: a, q: "proven" });
-        }
-      });
+    if (nTotalTraced === 0 && nFailed === 0) {
+      return {
+        unverified: true,
+        score: 0,
+        tracedNodes: 0,
+        activeTraced: 0,
+        severedRoutes: 0,
+        probedNodes: 0,
+        liveNodes: effLive,
+        provenHops: 0,
+        avgSnr: null,
+        meanHops: 0,
+        pillars: { reach: 0, qual: 0, spof: 0, hops: 0, king: 0 }
+      };
     }
 
-    for (var i = 0; i < activeNodes.length; i++) {
-      for (var j = i + 1; j < activeNodes.length; j++) {
-        var u = activeNodes[i], v = activeNodes[j];
-        var pk2 = u._id < v._id ? (u._id + "|" + v._id) : (v._id + "|" + u._id);
-        if (seenPair.has(pk2)) continue;
-        var ev = snap.evalPair(u, v);
-        if (ev.dKm > 28) continue;
-        if (ev.status === "clear" || (ev.status === "unknown" && ev.dKm <= 10)) {
-          losCount++;
-          adj[u._id].push({ to: v._id, q: "los" });
-          adj[v._id].push({ to: u._id, q: "los" });
-        } else if (ev.status === "graze" && ev.dKm <= 18) {
-          grazeCount++;
-          adj[u._id].push({ to: v._id, q: "graze" });
-          adj[v._id].push({ to: u._id, q: "graze" });
-        }
+    var edgeSet = new Set();
+    var snrs = [];
+    var hopsArr = [];
+    var multiHopTotal = 0;
+
+    activeRoutes.forEach(function (rt) {
+      var gp = rt.gpsPathIds && rt.gpsPathIds.length >= 2 ? rt.gpsPathIds : (rt.pathIds || []);
+      for (var i = 0; i < gp.length - 1; i++) {
+        var a = gp[i], b = gp[i + 1];
+        if (a && b && a !== b) edgeSet.add(a < b ? (a + "|" + b) : (b + "|" + a));
       }
-    }
-
-    function components(allowG, extraDrop) {
-      var seen = new Set(), comps = [];
-      for (var idx = 0; idx < activeNodes.length; idx++) {
-        var id = activeNodes[idx]._id;
-        if ((extraDrop && extraDrop.has(id)) || seen.has(id)) continue;
-        var comp = [], q = [id];
-        seen.add(id);
-        while (q.length) {
-          var cur = q.shift();
-          comp.push(cur);
-          var nb = adj[cur] || [];
-          for (var m = 0; m < nb.length; m++) {
-            var e = nb[m];
-            if ((extraDrop && extraDrop.has(e.to)) || seen.has(e.to)) continue;
-            if (!allowG && e.q === "graze") continue;
-            seen.add(e.to);
-            q.push(e.to);
-          }
-        }
-        comps.push(comp);
+      var h = typeof rt.hops === "number" ? rt.hops : Math.max(0, (rt.pathIds || []).length - 2);
+      hopsArr.push(h);
+      if ((rt.pathIds || []).length >= 3) multiHopTotal++;
+      if (Array.isArray(rt.snrs)) {
+        rt.snrs.forEach(function (s) { if (typeof s === "number" && isFinite(s)) snrs.push(s); });
       }
-      comps.sort(function (a, b) { return b.length - a.length; });
-      return comps;
+    });
+
+    var nEdges = edgeSet.size;
+    var avgSnr = snrs.length ? (snrs.reduce(function (a, b) { return a + b; }, 0) / snrs.length) : null;
+    var meanHops = hopsArr.length ? (hopsArr.reduce(function (a, b) { return a + b; }, 0) / hopsArr.length) : 0;
+
+    if (nActiveTraced === 0) {
+      return {
+        unverified: false,
+        score: 0,
+        tracedNodes: nTotalTraced,
+        activeTraced: 0,
+        severedRoutes: severedCount,
+        probedNodes: nProbed,
+        liveNodes: effLive,
+        provenHops: 0,
+        avgSnr: avgSnr != null ? Math.round(avgSnr * 10) / 10 : null,
+        meanHops: 0,
+        pillars: { reach: 0, qual: 0, spof: 0, hops: 0, king: 0 }
+      };
     }
 
-    var comps = components(uiState.allowGraze, null);
-    var giant = comps[0] || [];
-    var giantSet = new Set(giant);
-    var cMax = giant.length;
+    var conf = clamp(nProbed / Math.min(8, Math.max(1, effLive)), 0.30, 1.0);
+    var sweepRate = nActiveTraced / Math.max(1, nProbed);
+    var meshCov = clamp(nActiveTraced / Math.max(1, effLive), 0, 1);
+    var pReach = Math.round(30 * (0.55 * sweepRate * conf + 0.45 * Math.pow(meshCov, 0.85)) * 10) / 10;
 
-    var reachRatio = (cMax - 1) / Math.max(1, N - 1);
-    var pReach = 30 * Math.pow(reachRatio, 1.2);
+    var snrNorm = clamp(((avgSnr != null ? avgSnr : -6.5) + 18) / 22, 0.2, 1.0);
+    var edgeRel = clamp(nEdges / Math.max(1, nActiveTraced), 0, 1);
+    var pQual = Math.round(20 * conf * (0.65 * snrNorm + 0.35 * edgeRel) * 10) / 10;
 
-    var totalUsable = provenCount + losCount + (uiState.allowGraze ? grazeCount : 0);
-    var clearShare = totalUsable ? ((provenCount + losCount) / totalUsable) : 0;
-    var losOnlyComps = components(false, null);
-    var losGiant = losOnlyComps[0] ? losOnlyComps[0].length : 0;
-    var losReach = (losGiant - 1) / Math.max(1, N - 1);
-    var pQual = totalUsable ? 20 * (0.60 * losReach + 0.40 * clearShare) : 0;
-
-    var kingsArr = [];
-    if (snap.kings) snap.kings.forEach(function (k) { kingsArr.push(k); });
-    var activeKingIds = kingsArr.map(function (k) { return k.id; }).filter(function (id) { return giantSet.has(id); });
-    var spofCands = activeKingIds.length ? activeKingIds : giant.slice(0, Math.min(8, giant.length));
-    var sWorst = 1, sAvg = 1;
-    if (cMax >= 3 && spofCands.length) {
-      var survs = spofCands.map(function (cid) {
-        var sub = components(uiState.allowGraze, new Set([cid]));
-        return (sub[0] ? sub[0].length : 0) / Math.max(1, cMax - 1);
+    var activeKings = kingsArr.filter(function (k) { return !droppedSet || !droppedSet.has(k.id); });
+    var sWorst = 1.0, sAvg = 1.0;
+    if (activeKings.length > 0 && nActiveTraced >= 2) {
+      var survs = activeKings.map(function (k) {
+        var cut = activeRoutes.filter(function (rt) {
+          var mids = (rt.pathIds || []).slice(1);
+          return mids.indexOf(k.id) !== -1;
+        }).length;
+        return clamp((nActiveTraced - cut) / Math.max(1, nActiveTraced), 0, 1);
       }).sort(function (a, b) { return a - b; });
       sWorst = survs[0];
       var top3 = survs.slice(0, Math.min(3, survs.length));
       sAvg = top3.reduce(function (a, b) { return a + b; }, 0) / top3.length;
     }
-    var deg2 = 0;
-    giant.forEach(function (id) {
-      var d = (adj[id] || []).filter(function (e) { return giantSet.has(e.to) && (uiState.allowGraze || e.q !== "graze"); }).length;
-      if (d >= 2) deg2++;
-    });
-    var pSpof = 25 * (0.50 * sWorst + 0.25 * sAvg + 0.25 * (deg2 / Math.max(1, cMax)));
+    var spofDropFactor = nTotalTraced > 0 ? (nActiveTraced / nTotalTraced) : 1.0;
+    var pSpof = Math.round(25 * conf * spofDropFactor * (0.65 * sWorst + 0.35 * sAvg) * 10) / 10;
 
-    var routeHops = [];
-    if (snap.routes) {
-      snap.routes.forEach(function (rt, id) {
-        if (!dropped.has(id) && giantSet.has(id) && typeof rt.hops === "number" && (rt.mode === "traced" || rt.mode === "assumed")) {
-          routeHops.push(Math.max(1, rt.hops + 1));
-        }
-      });
+    var le3 = hopsArr.filter(function (h) { return h <= 3; }).length / Math.max(1, hopsArr.length);
+    var hopEff = clamp((4.5 - meanHops) / 3.5, 0, 1);
+    var pHops = Math.round(15 * conf * (0.65 * le3 + 0.35 * hopEff) * 10) / 10;
+
+    var pKing;
+    if (multiHopTotal === 0) {
+      pKing = Math.round(5.0 * conf * 10) / 10;
+    } else {
+      var targetK = Math.max(2, Math.min(4, Math.round(Math.max(2, multiHopTotal) / 4)));
+      var kRatio = clamp(activeKings.length / targetK, 0, 1);
+      pKing = Math.round(10 * conf * (activeKings.length >= 2 ? (0.6 * kRatio + 0.4) : (0.55 * kRatio)) * 10) / 10;
     }
-    var meanHops = routeHops.length ? (routeHops.reduce(function (a, b) { return a + b; }, 0) / routeHops.length) : 2.0;
-    var le4 = routeHops.length ? (routeHops.filter(function (h) { return h <= 4; }).length / routeHops.length) : 0.85;
-    var pHops = 15 * (0.65 * le4 + 0.35 * clamp((6 - meanHops) / 4, 0, 1));
 
-    var targetKings = cMax >= 4 ? Math.max(2, Math.min(5, Math.round(cMax / 10))) : 1;
-    var kScore = clamp(activeKingIds.length / targetKings, 0, 1);
-    var pKing = 10 * (activeKingIds.length >= 2 ? (0.6 * kScore + 0.4) : (0.5 * kScore));
-
-    var raw = pReach + pQual + pSpof + pHops + pKing;
-    if (cMax >= 5 && sWorst < 0.50) raw = Math.min(raw, 64);
-    var score = Math.round(clamp(raw, 0, 100));
-    var tier = score >= 85 ? "Fortress Mesh" : score >= 70 ? "Robust" : score >= 50 ? "Moderate" : score >= 30 ? "Fragile" : "Fragmented";
-    var color = score >= 85 ? "#10b981" : score >= 70 ? "#22d3ee" : score >= 50 ? "#f59e0b" : score >= 30 ? "#f97316" : "#ef4444";
+    var rawSum = pReach + pQual + pSpof + pHops + pKing;
+    var score = clamp(Math.round(rawSum), 0, 100);
+    var resid = Math.round((score - Math.round(rawSum * 10) / 10) * 10) / 10;
+    if (Math.abs(resid) >= 0.1 && (pReach + resid) >= 0 && (pReach + resid) <= 30) {
+      pReach = Math.round((pReach + resid) * 10) / 10;
+    }
 
     return {
-      score: score, tier: tier, color: color,
-      nodeCount: N, giant: cMax,
-      losLinks: provenCount + losCount, grazeLinks: grazeCount,
-      kings: kingsArr, dropped: dropped,
-      pillars: { reach: pReach.toFixed(1), qual: pQual.toFixed(1), spof: pSpof.toFixed(1), hops: pHops.toFixed(1), king: pKing.toFixed(1) }
+      unverified: false,
+      score: score,
+      tracedNodes: nTotalTraced,
+      activeTraced: nActiveTraced,
+      severedRoutes: severedCount,
+      probedNodes: nProbed,
+      liveNodes: effLive,
+      provenHops: nEdges,
+      avgSnr: avgSnr != null ? Math.round(avgSnr * 10) / 10 : null,
+      meanHops: Math.round(meanHops * 100) / 100,
+      pillars: { reach: pReach, qual: pQual, spof: pSpof, hops: pHops, king: pKing }
     };
   }
 
-  function isMapCanvasVisible() {
-    var hit = document.elementFromPoint(Math.round(window.innerWidth * 0.65), Math.round(window.innerHeight * 0.5));
-    if (!hit) return true;
-    return hit.tagName !== "IFRAME";
+  function buildReport() {
+    var topoApi = window.MeshMapsTopologyAPI;
+    var snap = (topoApi && typeof topoApi.getSnapshot === "function") ? topoApi.getSnapshot() : null;
+    var api = uiState.apiData;
+    var tracesReady = Boolean(uiState.bootSettled || (snap && snap.hasTraceStore));
+
+    if (snap && snap.originId && snap.routes && snap.routes.size > 0 && (tracesReady || !api || Number(api.probed_nodes || 0) === 0)) {
+      var dropped = snap.dropped || new Set();
+      var kingsArr = [];
+      if (snap.kings) {
+        snap.kings.forEach(function (k) { kingsArr.push(k); });
+        kingsArr.sort(function (a, b) { return (b.count - a.count) || (b.sharePct - a.sharePct); });
+      }
+
+      var allTracedRoutes = [];
+      var nFailed = 0;
+      snap.routes.forEach(function (rt, dstId) {
+        if (!rt || dstId === snap.originId) return;
+        if (rt.mode === "traced" || rt.mode === "severed") {
+          allTracedRoutes.push({
+            to: dstId,
+            mode: rt.mode,
+            pathIds: rt.pathIds || rt.origPath || [],
+            gpsPathIds: rt.gpsPathIds || [],
+            hops: rt.hops,
+            snrs: rt.snrs || []
+          });
+        } else if (rt.mode === "failed") {
+          nFailed++;
+        }
+      });
+
+      var nLive = 0;
+      if (Array.isArray(snap.nodes)) {
+        snap.nodes.forEach(function (n) {
+          if (n && n._live && !n.isLocalActive && n._id !== snap.originId) nLive++;
+        });
+      }
+
+      var curEval = scoreFromRoutes(allTracedRoutes, nFailed, nLive, kingsArr, dropped);
+      var baseEval = dropped.size > 0 ? scoreFromRoutes(allTracedRoutes, nFailed, nLive, kingsArr, new Set()) : curEval;
+      var pal = paletteFor(curEval.score, curEval.unverified);
+      var activeKingCount = kingsArr.filter(function (k) { return !dropped.has(k.id); }).length;
+
+      return {
+        unverified: curEval.unverified,
+        score: curEval.score,
+        spofDelta: dropped.size > 0 ? (curEval.score - baseEval.score) : 0,
+        tier: pal.tier,
+        color: pal.color,
+        tierBg: pal.bg,
+        kings: kingsArr,
+        totalKings: kingsArr.length,
+        activeKingCount: activeKingCount,
+        tracedNodes: curEval.activeTraced,
+        totalTracedNodes: curEval.tracedNodes,
+        severedRoutes: curEval.severedRoutes,
+        probedNodes: curEval.probedNodes,
+        liveNodes: curEval.liveNodes,
+        provenHops: curEval.provenHops,
+        avgSnr: curEval.avgSnr,
+        meanHops: curEval.meanHops,
+        activeRadio: (api && api.active_radio) || snap.originLabel || "Live Radio",
+        dropped: dropped,
+        pillars: curEval.pillars
+      };
+    }
+
+    if (api && api.ok) {
+      var unv = api.tier === "Unverified" || (Number(api.probed_nodes || 0) === 0 && Number(api.traced_nodes || 0) === 0);
+      var sc = Number(api.score || 0);
+      var pal2 = paletteFor(sc, unv);
+      var pObj = api.pillars || {};
+      var apiKings = Array.isArray(api.king_nodes) ? api.king_nodes.map(function (k) {
+        return { id: k.id, label: k.short || k.name || k.id.slice(-4), fullName: k.name || "", count: k.count || 0, sharePct: k.share_pct || 0 };
+      }) : [];
+      return {
+        unverified: unv,
+        score: sc,
+        spofDelta: 0,
+        tier: api.tier || pal2.tier,
+        color: pal2.color,
+        tierBg: pal2.bg,
+        kings: apiKings,
+        totalKings: apiKings.length,
+        activeKingCount: apiKings.length,
+        tracedNodes: Number(api.traced_nodes || 0),
+        totalTracedNodes: Number(api.traced_nodes || 0),
+        severedRoutes: 0,
+        probedNodes: Number(api.probed_nodes || 0),
+        liveNodes: Number(api.live_nodes || 0),
+        provenHops: Number(api.proven_hops || 0),
+        avgSnr: api.avg_snr != null ? Number(api.avg_snr) : null,
+        meanHops: Number(api.mean_hops || 0),
+        activeRadio: String(api.active_radio || "Live Radio"),
+        dropped: new Set(),
+        pillars: {
+          reach: Number(pObj.reachability || 0),
+          qual: Number(pObj.link_quality || 0),
+          spof: Number(pObj.spof_resilience || 0),
+          hops: Number(pObj.hop_efficiency || 0),
+          king: Number(pObj.king_backbone || 0)
+        }
+      };
+    }
+    return null;
   }
 
-  function ensureDom() {
-    if (document.getElementById("mm-conn-hud")) return;
-    var st = document.createElement("style");
-    st.textContent = [
-      "#mm-conn-hud{position:fixed;bottom:16px;left:55%;transform:translateX(-50%);z-index:4500;font-family:system-ui,-apple-system,sans-serif;color:#e2e8f0;user-select:none;}",
-      "#mm-conn-pill{display:flex;align-items:center;gap:9px;background:rgba(15,23,42,0.93);border:1px solid rgba(148,163,184,0.35);backdrop-filter:blur(10px);padding:7px 14px;border-radius:999px;cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0,0.5);font-size:12.5px;font-weight:600;}",
-      "#mm-conn-pill:hover{border-color:#38bdf8;}",
-      "#mm-conn-drawer{position:absolute;bottom:44px;left:50%;transform:translateX(-50%);width:355px;max-width:92vw;background:rgba(15,23,42,0.97);border:1px solid rgba(148,163,184,0.35);backdrop-filter:blur(14px);border-radius:13px;padding:14px;box-shadow:0 16px 40px rgba(0,0,0,0.68);display:none;font-size:12px;}",
-      "#mm-conn-drawer.open{display:block;}",
-      ".mm-p-row{margin:6px 0;}.mm-p-lbl{display:flex;justify-content:space-between;font-size:11px;color:#cbd5e1;margin-bottom:2px;}",
-      ".mm-p-bg{height:5px;background:#1e293b;border-radius:4px;overflow:hidden;}.mm-p-fg{height:100%;border-radius:4px;}",
-      ".mm-k-chip{display:inline-block;padding:3px 8px;margin:3px 4px 0 0;border-radius:999px;font-size:11px;font-weight:600;background:#1e293b;border:1px solid #854d0e;color:#fde68a;cursor:pointer;}",
-      ".mm-k-chip.off{background:rgba(220,38,38,0.22);border-color:#ef4444;color:#fca5a5;text-decoration:line-through;}"
-    ].join("\n");
-    document.head.appendChild(st);
+  function ensureCardDom() {
+    ["mm-conn-hud", "mm-conn-popover"].forEach(function (id) {
+      var old = document.getElementById(id);
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+    });
 
-    var wrap = document.createElement("div");
-    wrap.id = "mm-conn-hud";
-    wrap.innerHTML = '<div id="mm-conn-drawer"></div><div id="mm-conn-pill" title="Click for 5-Pillar Mesh Connectedness Breakdown & King SPOF What-If"></div>';
-    document.body.appendChild(wrap);
+    if (!document.getElementById("mm-conn-card-css")) {
+      var st = document.createElement("style");
+      st.id = "mm-conn-card-css";
+      st.textContent = [
+        ".mm-conn-card{background:#141b29;border:1px solid #283548;border-radius:8px;padding:7px 9px;display:flex;flex-direction:column;gap:6px;color:#e2e8f0;user-select:none;}",
+        ".mm-conn-hdr{display:flex;justify-content:space-between;align-items:center;gap:6px;cursor:pointer;}",
+        ".mm-conn-hdr:hover .mm-conn-title{color:#f8fafc;}",
+        ".mm-conn-lhs{display:flex;align-items:center;gap:7px;min-width:0;}",
+        ".mm-conn-dot{width:8.5px;height:8.5px;border-radius:50%;flex-shrink:0;}",
+        ".mm-conn-title{font-size:12px;font-weight:700;color:#e2e8f0;white-space:nowrap;}",
+        ".mm-conn-rhs{display:flex;align-items:center;gap:5px;flex-shrink:0;}",
+        ".mm-conn-score{font-size:12.5px;font-weight:800;letter-spacing:-0.2px;}",
+        ".mm-conn-tier{font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;border:1px solid rgba(148,163,184,0.28);}",
+        ".mm-conn-delta{font-size:10px;font-weight:800;padding:1px 5px;border-radius:5px;background:rgba(239,68,68,0.22);border:1px solid #ef4444;color:#fca5a5;}",
+        ".mm-conn-chev{font-size:11px;color:#94a3b8;transition:transform 0.18s ease;display:inline-block;}",
+        ".mm-conn-card.collapsed .mm-conn-chev{transform:rotate(-90deg);}",
+        ".mm-conn-bar-wrap{height:4.5px;background:#0b101b;border-radius:999px;overflow:hidden;border:1px solid #1e293b;}",
+        ".mm-conn-bar-fill{height:100%;border-radius:999px;transition:width 0.3s ease,background 0.3s ease;}",
+        ".mm-conn-meta{display:flex;flex-wrap:wrap;gap:4px 7px;font-size:10.8px;color:#94a3b8;align-items:center;line-height:1.25;}",
+        ".mm-conn-body{display:flex;flex-direction:column;gap:7px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.14);}",
+        ".mm-conn-card.collapsed .mm-conn-body{display:none;}",
+        ".mm-conn-grid{display:grid;grid-template-columns:1fr 1fr;gap:5px;}",
+        ".mm-conn-stat{background:#0f1522;border:1px solid #1e293b;border-radius:6px;padding:4px 6px;display:flex;flex-direction:column;gap:1px;}",
+        ".mm-conn-stat span{font-size:9.8px;color:#94a3b8;}",
+        ".mm-conn-stat b{font-size:11px;color:#f1f5f9;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}",
+        ".mm-p-row{margin:1px 0;}",
+        ".mm-p-lbl{display:flex;justify-content:space-between;font-size:10.4px;color:#cbd5e1;margin-bottom:2px;}",
+        ".mm-p-bg{height:4.5px;background:#0b101b;border-radius:4px;overflow:hidden;}",
+        ".mm-p-fg{height:100%;border-radius:4px;transition:width 0.25s ease;}",
+        ".mm-k-sec{padding-top:6px;border-top:1px solid #1e293b;display:flex;flex-direction:column;gap:4px;}",
+        ".mm-k-sec-hdr{display:flex;justify-content:space-between;align-items:center;font-size:10.8px;font-weight:700;color:#fde68a;}",
+        ".mm-k-list{display:flex;flex-direction:column;gap:3px;max-height:132px;overflow-y:auto;}",
+        ".mm-k-row{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:3px 6px;border-radius:5px;background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.24);font-size:11px;color:#fef3c7;}",
+        ".mm-k-row.off{background:rgba(220,38,38,0.15);border-color:rgba(239,68,68,0.55);}",
+        ".mm-k-jump{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;}",
+        ".mm-k-jump:hover{color:#38bdf8;text-decoration:underline;}",
+        ".mm-k-row.off .mm-k-jump{text-decoration:line-through;color:#fca5a5;}",
+        ".mm-k-meta{font-size:10.3px;color:#fbbf24;font-weight:700;white-space:nowrap;}",
+        ".mm-k-sim{padding:1px 6px;font-size:10px;border-radius:4px;background:#272015;border:1px solid #a16207;color:#fde68a;cursor:pointer;}",
+        ".mm-k-sim:hover{border-color:#fbbf24;}",
+        ".mm-k-sim.active{background:#dc2626;border-color:#f87171;color:#fff;}",
+        ".mm-k-rst{padding:1px 6px;font-size:10px;border-radius:4px;background:#0f172a;border:1px solid #38bdf8;color:#7dd3fc;cursor:pointer;}"
+      ].join("\n");
+      document.head.appendChild(st);
+    }
 
-    document.getElementById("mm-conn-pill").onclick = function () {
-      uiState.open = !uiState.open;
-      document.getElementById("mm-conn-drawer").classList.toggle("open", uiState.open);
-      render();
-    };
+    var card = document.getElementById("mmConnCard");
+    if (!card) {
+      var panelBody = document.getElementById("panelBody");
+      if (!panelBody) return null;
+      card = document.createElement("div");
+      card.id = "mmConnCard";
+      card.className = "mm-conn-card" + (uiState.open ? "" : " collapsed");
+      var bridgeBar = panelBody.querySelector(".bridge-bar");
+      if (bridgeBar && bridgeBar.nextSibling) panelBody.insertBefore(card, bridgeBar.nextSibling);
+      else panelBody.insertBefore(card, panelBody.firstChild);
+    }
+    card.classList.toggle("collapsed", !uiState.open);
+    return card;
   }
 
   function render() {
-    ensureDom();
-    var hud = document.getElementById("mm-conn-hud");
-    if (!hud) return;
-    hud.style.display = isMapCanvasVisible() ? "block" : "none";
+    var card = ensureCardDom();
+    if (!card) return;
 
-    var rep = computeFromLiveSnapshot();
+    var rep = buildReport();
     if (!rep) {
-      document.getElementById("mm-conn-pill").innerHTML = '<span style="color:#94a3b8;">Mesh Connectedness: Syncing live mesh...</span>';
+      card.innerHTML =
+        '<div class="mm-conn-hdr">' +
+          '<div class="mm-conn-lhs"><span class="mm-conn-dot" style="background:#64748b;"></span><span class="mm-conn-title">Mesh Connectedness</span></div>' +
+          '<span style="font-size:11px;color:#94a3b8;">Syncing...</span>' +
+        '</div>';
       return;
     }
+
     uiState.lastReport = rep;
-    var activeKCount = rep.kings.filter(function (k) { return !rep.dropped.has(k.id); }).length;
 
-    document.getElementById("mm-conn-pill").innerHTML =
-      '<span style="width:9px;height:9px;border-radius:50%;background:' + rep.color + ';box-shadow:0 0 8px ' + rep.color + ';"></span>' +
-      '<span>Mesh Connectedness: <strong style="color:' + rep.color + ';">' + rep.score + '/100</strong></span>' +
-      '<span style="color:#94a3b8;font-weight:500;">\u00B7 ' + rep.tier + ' \u00B7 \uD83D\uDC51 ' + activeKCount + ' King' + (activeKCount === 1 ? '' : 's') + '</span>';
-
-    if (!uiState.open) return;
-    var drawer = document.getElementById("mm-conn-drawer");
-    function bar(lbl, val, max, col) {
-      var w = clamp((Number(val) / max) * 100, 0, 100);
-      return '<div class="mm-p-row"><div class="mm-p-lbl"><span>' + lbl + '</span><span>' + val + ' / ' + max + '</span></div><div class="mm-p-bg"><div class="mm-p-fg" style="width:' + w + '%;background:' + col + ';"></div></div></div>';
+    function pBar(lbl, val, max, col) {
+      var vStr = Number(val || 0).toFixed(1);
+      var w = clamp((Number(val || 0) / max) * 100, 0, 100);
+      return '<div class="mm-p-row">' +
+        '<div class="mm-p-lbl"><span>' + lbl + '</span><span style="font-variant-numeric:tabular-nums;">' + vStr + ' / ' + max + '</span></div>' +
+        '<div class="mm-p-bg"><div class="mm-p-fg" style="width:' + w + '%;background:' + col + ';"></div></div>' +
+      '</div>';
     }
 
-    var kingChips = rep.kings.slice(0, 8).map(function (k) {
-      var isOff = rep.dropped.has(k.id);
-      return '<span class="mm-k-chip' + (isOff ? ' off' : '') + '" data-kid="' + k.id + '" title="Toggle SPOF What-If drop on ' + k.label + '">\uD83D\uDC51 ' + k.label + ' (' + k.sharePct + '%)</span>';
-    }).join("");
+    var kingLbl = rep.dropped.size > 0 && rep.activeKingCount !== rep.totalKings
+      ? (rep.activeKingCount + '/' + rep.totalKings + ' Kings')
+      : (rep.totalKings + ' King' + (rep.totalKings === 1 ? '' : 's'));
 
-    drawer.innerHTML =
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
-        '<div><div style="font-size:14px;font-weight:700;color:' + rep.color + ';">' + rep.score + ' / 100 \u00B7 ' + rep.tier + '</div>' +
-        '<div style="font-size:11px;color:#94a3b8;">Live Reachable: ' + rep.giant + '/' + rep.nodeCount + ' \u00B7 ' + rep.losLinks + ' LOS \u00B7 ' + rep.grazeLinks + ' Graze</div></div>' +
-        '<button id="mm-c-x" style="background:none;border:none;color:#94a3b8;font-size:16px;cursor:pointer;">\u2715</button>' +
-      '</div>' +
-      bar("Giant Component Reachability", rep.pillars.reach, 30, "#38bdf8") +
-      bar("Clear LOS vs. Fresnel Graze Quality", rep.pillars.qual, 20, "#34d399") +
-      bar("SPOF Fault Tolerance & Redundancy", rep.pillars.spof, 25, "#a78bfa") +
-      bar("Multi-Hop Budget Efficiency", rep.pillars.hops, 15, "#22d3ee") +
-      bar("King Relay Backbone Redundancy", rep.pillars.king, 10, "#fbbf24") +
-      '<div style="margin-top:9px;padding-top:8px;border-top:1px solid #1e293b;display:flex;justify-content:space-between;align-items:center;">' +
-        '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:11.5px;"><input type="checkbox" id="mm-c-graze"' + (uiState.allowGraze ? ' checked' : '') + ' /> Count Fresnel Graze Links</label>' +
-        (rep.dropped.size ? '<span class="mm-k-chip" id="mm-c-reset" style="border-color:#38bdf8;color:#38bdf8;margin:0;">Restore All</span>' : '') +
-      '</div>' +
-      (kingChips ? '<div style="margin-top:8px;padding-top:8px;border-top:1px solid #1e293b;"><div style="font-size:11px;color:#94a3b8;margin-bottom:3px;">Simulate Proven KING Drop:</div>' + kingChips + '</div>' : '');
+    var metaParts = [
+      '<span style="color:#fde68a;font-weight:600;">\uD83D\uDC51 ' + kingLbl + '</span>',
+      '<span style="color:#c084fc;font-weight:600;">\u2713 ' + rep.tracedNodes + ' Traced</span>',
+      '<span>' + rep.provenHops + ' Hop' + (rep.provenHops === 1 ? '' : 's') + '</span>'
+    ];
+    if (rep.severedRoutes > 0) {
+      metaParts.push('<span style="color:#fb923c;font-weight:700;">\u26A0 ' + rep.severedRoutes + ' Severed</span>');
+    }
 
-    document.getElementById("mm-c-x").onclick = function () { uiState.open = false; drawer.classList.remove("open"); };
-    document.getElementById("mm-c-graze").onchange = function (e) { uiState.allowGraze = e.target.checked; render(); };
-    var rst = document.getElementById("mm-c-reset");
-    if (rst) rst.onclick = function () { window.MeshMapsTopologyAPI.clearSpoF(); render(); };
-    var chips = drawer.querySelectorAll("[data-kid]");
-    for (var i = 0; i < chips.length; i++) {
-      chips[i].onclick = function () {
-        window.MeshMapsTopologyAPI.toggleSpoF(this.getAttribute("data-kid"));
-        setTimeout(render, 50);
+    var snrHopStr = (rep.avgSnr != null ? (rep.avgSnr + ' dB') : 'n/a') + ' \u00B7 ' + rep.meanHops + ' hops';
+    var sweepStr = rep.probedNodes + ' / ' + rep.liveNodes + ' live probed';
+
+    var kingRowsHtml = "";
+    if (rep.kings.length > 0) {
+      kingRowsHtml = '<div class="mm-k-list">' + rep.kings.map(function (k, idx) {
+        var isOff = Boolean(k.id && rep.dropped.has(k.id));
+        var cntVal = k.count != null ? k.count : 0;
+        var pctVal = k.sharePct != null ? k.sharePct : 0;
+        return '<div class="mm-k-row' + (isOff ? ' off' : '') + '">' +
+          '<span class="mm-k-jump" data-mm-fly="' + esc(k.id) + '" title="Fly to ' + esc(k.fullName || k.label) + ' on map"><b>#' + (idx + 1) + ' ' + esc(k.label) + '</b></span>' +
+          '<span class="mm-k-meta">' + pctVal + '% (' + cntVal + ')</span>' +
+          '<button type="button" class="mm-k-sim' + (isOff ? ' active' : '') + '" data-mm-drop="' + esc(k.id) + '" title="Simulate taking this KING relay offline">' + (isOff ? 'Restore' : 'Sim Drop') + '</button>' +
+        '</div>';
+      }).join("") + '</div>';
+    } else {
+      kingRowsHtml = '<div style="font-size:10.5px;color:#94a3b8;">' +
+        (rep.unverified
+          ? 'Run <b>\u25B6 Auto-Trace</b> below to score live mesh &amp; identify KING relays.'
+          : 'No multi-hop KING relays in current Auto-Trace routes.') +
+      '</div>';
+    }
+
+    card.innerHTML =
+      '<div class="mm-conn-hdr" id="mmConnHdr" title="Click to expand/collapse Auto-Trace Connectedness &amp; KING Relays">' +
+        '<div class="mm-conn-lhs">' +
+          '<span class="mm-conn-dot" style="background:' + rep.color + ';box-shadow:0 0 8px ' + rep.color + ';"></span>' +
+          '<span class="mm-conn-title">Mesh Connectedness</span>' +
+        '</div>' +
+        '<div class="mm-conn-rhs">' +
+          (rep.spofDelta < 0 ? ('<span class="mm-conn-delta" title="SPOF What-If score impact">' + rep.spofDelta + '</span>') : '') +
+          '<span class="mm-conn-score" style="color:' + rep.color + ';">' + rep.score + '/100</span>' +
+          '<span class="mm-conn-tier" style="color:' + rep.color + ';background:' + rep.tierBg + ';border-color:' + rep.color + '55;">' + esc(rep.tier) + '</span>' +
+          '<span class="mm-conn-chev">&#9662;</span>' +
+        '</div>' +
+      '</div>' +
+      '<div class="mm-conn-bar-wrap"><div class="mm-conn-bar-fill" style="width:' + clamp(rep.score, 0, 100) + '%;background:' + rep.color + ';"></div></div>' +
+      '<div class="mm-conn-meta">' + metaParts.join('<span>&middot;</span>') + '</div>' +
+      '<div class="mm-conn-body">' +
+        '<div class="mm-conn-grid">' +
+          '<div class="mm-conn-stat"><span>Auto-Trace Proven</span><b style="color:#c084fc;">' + rep.tracedNodes + ' nodes &middot; ' + rep.provenHops + ' hops</b></div>' +
+          '<div class="mm-conn-stat"><span>Sweep Coverage</span><b>' + esc(sweepStr) + '</b></div>' +
+          '<div class="mm-conn-stat"><span>Avg SNR &amp; Hops</span><b>' + esc(snrHopStr) + '</b></div>' +
+          '<div class="mm-conn-stat"><span>Active Radio</span><b style="color:#38bdf8;">' + esc(rep.activeRadio) + '</b></div>' +
+        '</div>' +
+        '<div>' +
+          pBar("Auto-Trace Reachability", rep.pillars.reach, 30, "#38bdf8") +
+          pBar("Proven Link SNR &amp; Quality", rep.pillars.qual, 20, "#34d399") +
+          pBar("Relay SPOF Fault Tolerance", rep.pillars.spof, 25, "#a78bfa") +
+          pBar("Multi-Hop Efficiency", rep.pillars.hops, 15, "#22d3ee") +
+          pBar("King Relay Backbone", rep.pillars.king, 10, "#fbbf24") +
+        '</div>' +
+        '<div class="mm-k-sec">' +
+          '<div class="mm-k-sec-hdr">' +
+            '<span>\uD83D\uDC51 KING Backbone Relays (' + rep.totalKings + ')</span>' +
+            (rep.dropped.size > 0 ? '<button type="button" class="mm-k-rst" id="mmConnResetSpof">Restore All (' + rep.dropped.size + ')</button>' : '') +
+          '</div>' +
+          kingRowsHtml +
+        '</div>' +
+      '</div>';
+
+    var hdr = document.getElementById("mmConnHdr");
+    if (hdr) {
+      hdr.onclick = function () {
+        uiState.open = !uiState.open;
+        localStorage.setItem(STORAGE_OPEN_KEY, uiState.open ? "1" : "0");
+        card.classList.toggle("collapsed", !uiState.open);
+      };
+    }
+
+    var rst = document.getElementById("mmConnResetSpof");
+    if (rst) {
+      rst.onclick = function (ev) {
+        ev.stopPropagation();
+        if (window.MeshMapsTopologyAPI && typeof window.MeshMapsTopologyAPI.clearSpoF === "function") {
+          window.MeshMapsTopologyAPI.clearSpoF();
+        }
+        setTimeout(render, 30);
+      };
+    }
+
+    var flyEls = card.querySelectorAll("[data-mm-fly]");
+    for (var i = 0; i < flyEls.length; i++) {
+      flyEls[i].onclick = function (ev) {
+        ev.stopPropagation();
+        var kid = this.getAttribute("data-mm-fly");
+        if (kid && window.MeshMapsTopologyAPI && typeof window.MeshMapsTopologyAPI.flyToNode === "function") {
+          window.MeshMapsTopologyAPI.flyToNode(kid);
+        }
+      };
+    }
+
+    var dropBtns = card.querySelectorAll("[data-mm-drop]");
+    for (var j = 0; j < dropBtns.length; j++) {
+      dropBtns[j].onclick = function (ev) {
+        ev.stopPropagation();
+        var kid = this.getAttribute("data-mm-drop");
+        if (kid && window.MeshMapsTopologyAPI && typeof window.MeshMapsTopologyAPI.toggleSpoF === "function") {
+          window.MeshMapsTopologyAPI.toggleSpoF(kid);
+          setTimeout(render, 40);
+        }
       };
     }
   }
 
-  window.MeshMapsPathing = { onLiveTopologyUpdated: render, getScore: function () { return uiState.lastReport; } };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", render);
-  else render();
-  setInterval(render, 2500);
+  function refreshFromServer(force) {
+    var now = Date.now();
+    if (uiState.fetching) return Promise.resolve(uiState.apiData);
+    if (!force && now - uiState.lastFetchTs < 1200 && uiState.apiData) {
+      render();
+      return Promise.resolve(uiState.apiData);
+    }
+    uiState.fetching = true;
+    uiState.lastFetchTs = now;
+
+    return fetch("/api/v1/connectedness?_=" + now, { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; })
+      .then(function (d) {
+        if (d && d.ok) {
+          uiState.apiData = d;
+          window.__mmLastConnData = d;
+        }
+        render();
+        return uiState.apiData;
+      })
+      .finally(function () {
+        uiState.fetching = false;
+      });
+  }
+
+  document.addEventListener("click", function (ev) {
+    var t = ev && ev.target;
+    if (!t || !t.closest) return;
+    if (t.closest("#btnResetTraces")) {
+      uiState.apiData = null;
+      setTimeout(function () { refreshFromServer(true); }, 200);
+    } else if (t.closest("#btnClearSpof") || t.closest(".btn-sim-drop")) {
+      setTimeout(function () { refreshFromServer(true); }, 150);
+    }
+  });
+
+  window.MeshMapsPathing = {
+    onLiveTopologyUpdated: render,
+    refresh: function () { return refreshFromServer(true); },
+    getScore: function () { return uiState.lastReport; }
+  };
+  window.refreshMeshConnectedness = function () { return refreshFromServer(true); };
+
+  function boot() {
+    render();
+    refreshFromServer(true);
+    setTimeout(function () { refreshFromServer(true); }, 1200);
+    setInterval(render, 2000);
+    setInterval(function () { refreshFromServer(false); }, 6000);
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
 })();

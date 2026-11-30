@@ -662,168 +662,261 @@ def note_status_payload(status_dict: dict):
 
 
 def get_live_connectedness() -> dict:
-    """Merge RF DEM/Fresnel Connectedness (mesh-connectedness.json) with live & historical proven auto-traces."""
-    mc_path = os.path.join(_DATA_DIR, "mesh-connectedness.json")
+    """Compute Connectedness & Kings strictly from the active radio's latest Auto-Trace dataset."""
     mn_path = os.path.join(_DATA_DIR, "mesh-nodes.json")
-    th_path = os.path.join(_DATA_DIR, "trace-history.json")
     mt_path = os.path.join(_DATA_DIR, "mesh-traces.json")
+    lg_path = os.path.join(_DATA_DIR, "local-gps.json")
 
-    raw_mc = {}
-    if os.path.exists(mc_path):
-        try:
-            with open(mc_path, "r", encoding="utf-8") as f:
-                raw_mc = json.load(f) or {}
-        except Exception:
-            raw_mc = {}
+    st = _resolve_active_radio()
+    active_nid = str(st.get("node_id") or "").strip().lower()
+    now_i = int(time.time())
 
-    c_blk = raw_mc.get("connectedness") if isinstance(raw_mc.get("connectedness"), dict) else raw_mc
-    rf_score = float(c_blk.get("score", raw_mc.get("score", 0)) or 0)
-    los_only_score = float(c_blk.get("los_only_score", raw_mc.get("los_only_score", rf_score)) or rf_score)
-    base_tier = str(c_blk.get("tier") or raw_mc.get("tier") or "").strip()
-
-    kings_raw = raw_mc.get("kings") or c_blk.get("kings") or raw_mc.get("king_nodes") or []
-    king_count = int(c_blk.get("king_count", raw_mc.get("king_count", len(kings_raw) if isinstance(kings_raw, list) else 0)) or 0)
-
-    links_raw = raw_mc.get("links") or c_blk.get("links") or []
-    rf_edge_set = set()
-    los_links = 0
-    graze_links = 0
-    if isinstance(links_raw, list) and links_raw:
-        for lk in links_raw:
-            if not isinstance(lk, dict):
-                continue
-            a = str(lk.get("source") or lk.get("from") or lk.get("a") or "").strip().lower()
-            b = str(lk.get("target") or lk.get("to") or lk.get("b") or "").strip().lower()
-            if a and b and a != b:
-                rf_edge_set.add(tuple(sorted((a, b))))
-            kind = str(lk.get("type") or lk.get("status") or lk.get("kind") or "los").lower()
-            if "graze" in kind:
-                graze_links += 1
-            else:
-                los_links += 1
-    else:
-        los_links = int(c_blk.get("los_links", c_blk.get("los_count", raw_mc.get("los_links", 0))) or 0)
-        graze_links = int(c_blk.get("graze_links", c_blk.get("graze_count", raw_mc.get("graze_links", 0))) or 0)
-
-    node_count = int(c_blk.get("node_count", raw_mc.get("node_count", 0)) or 0)
-    if not node_count and os.path.exists(mn_path):
+    nodes_by_id = {}
+    live_remote_ids = set()
+    if os.path.exists(mn_path):
         try:
             mn = json.load(open(mn_path, "r", encoding="utf-8"))
             arr = mn.get("nodes") if isinstance(mn, dict) else mn
             if isinstance(arr, list):
-                node_count = len(arr)
+                for n in arr:
+                    if not isinstance(n, dict):
+                        continue
+                    nid = str(n.get("id") or "").strip().lower()
+                    if not nid and n.get("num") is not None:
+                        try:
+                            nid = f"!{int(n['num']) & 0xFFFFFFFF:08x}"
+                        except Exception:
+                            nid = ""
+                    if not nid:
+                        continue
+                    if not active_nid and n.get("isLocalActive"):
+                        active_nid = nid
+                    lat, lon = n.get("lat"), n.get("lon")
+                    has_gps = (
+                        isinstance(lat, (int, float))
+                        and isinstance(lon, (int, float))
+                        and not (lat == 0 and lon == 0)
+                    )
+                    lh = int(n.get("lastHeard") or 0)
+                    is_live = bool(n.get("isLocalActive") or (lh > 0 and (now_i - lh) <= 7200))
+                    if has_gps:
+                        nodes_by_id[nid] = {
+                            "id": nid,
+                            "short": str(n.get("shortName") or nid[-4:]).strip(),
+                            "name": str(n.get("name") or n.get("shortName") or nid).strip(),
+                            "live": is_live,
+                        }
+                        if is_live and nid != active_nid and not n.get("isLocalActive"):
+                            live_remote_ids.add(nid)
         except Exception:
             pass
 
-    # Gather all proven >=2-hop paths from trace-history.json, mesh-traces.json, and live mesh_talker memory
-    proven_paths = []
-    for tp in (th_path, mt_path):
-        if os.path.exists(tp):
-            try:
-                td = json.load(open(tp, "r", encoding="utf-8"))
-                t_list = td.get("traces") if isinstance(td, dict) else td
-                if isinstance(t_list, dict):
-                    t_list = list(t_list.values())
-                if isinstance(t_list, list):
-                    for tr in t_list:
-                        if isinstance(tr, dict):
-                            p_arr = tr.get("path") or tr.get("route") or tr.get("hops") or []
-                            if isinstance(p_arr, list) and len(p_arr) >= 2:
-                                proven_paths.append([str(x).strip().lower() for x in p_arr if str(x).strip()])
-            except Exception:
-                pass
+    if not active_nid and os.path.exists(lg_path):
+        try:
+            lg = json.load(open(lg_path, "r", encoding="utf-8"))
+            if lg.get("nodeNum"):
+                active_nid = f"!{int(lg['nodeNum']) & 0xFFFFFFFF:08x}"
+        except Exception:
+            pass
 
-    main_mod = sys.modules.get("__main__")
-    if main_mod is not None:
-        for attr_n in ("traceroutes", "trace_results", "proven_traces", "_traceroutes"):
-            tv = getattr(main_mod, attr_n, None)
-            if isinstance(tv, dict):
-                for tr in tv.values():
-                    if isinstance(tr, dict):
-                        p_arr = tr.get("path") or tr.get("route") or []
-                        if isinstance(p_arr, list) and len(p_arr) >= 2:
-                            proven_paths.append([str(x).strip().lower() for x in p_arr if str(x).strip()])
+    raw_traces = {}
+    if os.path.exists(mt_path):
+        try:
+            td = json.load(open(mt_path, "r", encoding="utf-8"))
+            if isinstance(td, dict) and isinstance(td.get("traces"), dict):
+                raw_traces = td["traces"]
+        except Exception:
+            raw_traces = {}
 
-    st = _resolve_active_radio()
-    active_nid = str(st.get("node_id") or "").strip().lower()
+    latest_origin_ts = max(
+        (
+            int(tr.get("updated") or 0)
+            for tr in raw_traces.values()
+            if isinstance(tr, dict) and active_nid and str(tr.get("from") or "").strip().lower() == active_nid
+        ),
+        default=0,
+    )
 
-    traced_nodes = set()
+    traced_routes = {}
+    failed_dests = set()
+    for tr in raw_traces.values():
+        if not isinstance(tr, dict):
+            continue
+        frm = str(tr.get("from") or "").strip().lower()
+        to = str(tr.get("to") or "").strip().lower()
+        if not active_nid or frm != active_nid or not to or to == active_nid:
+            continue
+        upd = int(tr.get("updated") or 0)
+        if upd:
+            if (now_i - upd) > 7200:
+                continue
+            if latest_origin_ts > 0 and (latest_origin_ts - upd) > 7200:
+                continue
+        status = str(tr.get("status") or "").strip().lower()
+        if status == "failed":
+            failed_dests.add(to)
+        elif status == "traced":
+            p_raw = tr.get("path") or []
+            norm_p = [
+                (str(x).strip().lower() if str(x).strip().startswith("!") else f"!{str(x).strip().lower()}")
+                for x in p_raw if str(x).strip()
+            ]
+            if len(norm_p) >= 2 and norm_p[0] == active_nid and to in nodes_by_id and nodes_by_id[to]["live"]:
+                traced_routes[to] = {
+                    "to": to,
+                    "path": norm_p,
+                    "hops": int(tr.get("hops")) if isinstance(tr.get("hops"), int) else max(0, len(norm_p) - 2),
+                    "snrs": [float(s) for s in (tr.get("snrTowards") or []) if isinstance(s, (int, float))],
+                }
+
+    for k_ok in list(traced_routes.keys()):
+        failed_dests.discard(k_ok)
+
     proven_edges = set()
-    for p_arr in proven_paths:
-        norm_p = [(x if x.startswith("!") else f"!{x}") for x in p_arr]
-        for nid in norm_p:
-            if nid != active_nid:
-                traced_nodes.add(nid)
-        for i in range(len(norm_p) - 1):
-            u, v = norm_p[i], norm_p[i + 1]
-            if u != v:
-                proven_edges.add(tuple(sorted((u, v))))
+    all_snrs = []
+    hops_list = []
+    relay_downstream = {}
+    total_multihop = 0
 
-    non_los_proven = len([e for e in proven_edges if rf_edge_set and e not in rf_edge_set])
+    for to, rt in traced_routes.items():
+        p = rt["path"]
+        gps_p = [nid for nid in p if nid == active_nid or nid in nodes_by_id]
+        if len(gps_p) < 2:
+            continue
+        hops_list.append(rt["hops"])
+        all_snrs.extend(rt["snrs"])
+        for i in range(len(gps_p) - 1):
+            a, b = gps_p[i], gps_p[i + 1]
+            if a != b:
+                proven_edges.add(tuple(sorted((a, b))))
+        if len(p) >= 3:
+            total_multihop += 1
+            for mid in p[1:-1]:
+                if mid in (active_nid, to) or mid in failed_dests or mid not in nodes_by_id:
+                    continue
+                relay_downstream.setdefault(mid, set()).add(to)
 
-    # Blend RF Terrain Score with proven live LoRa trace discoveries & verification
-    final_score = rf_score
-    if proven_edges:
-        discovery_boost = min(12.0, non_los_proven * 2.5)
-        verify_boost = min(6.0, (len(traced_nodes) / max(8.0, float(node_count or 25))) * 12.0)
-        if final_score > 0:
-            final_score = min(100.0, round(rf_score + discovery_boost + verify_boost, 1))
-        else:
-            final_score = min(100.0, round(min(75.0, len(traced_nodes) * 4.5 + len(proven_edges) * 3.0), 1))
+    king_nodes = []
+    if total_multihop > 0:
+        for mid, dest_set in relay_downstream.items():
+            cnt = len(dest_set)
+            share_pct = int(round((cnt / float(total_multihop)) * 100.0))
+            if cnt >= 2 or (total_multihop <= 3 and cnt >= 1 and share_pct >= 34):
+                info = nodes_by_id[mid]
+                king_nodes.append({
+                    "id": mid,
+                    "short": info["short"],
+                    "name": info["name"],
+                    "count": cnt,
+                    "share_pct": share_pct,
+                })
+        king_nodes.sort(key=lambda x: (-x["count"], -x["share_pct"], x["short"]))
 
-    score_int = int(round(final_score))
-    if not base_tier or score_int != int(round(rf_score)):
-        if score_int >= 80:
-            tier = "Excellent"
-        elif score_int >= 65:
-            tier = "Strong"
-        elif score_int >= 45:
-            tier = "Moderate"
-        elif score_int >= 25:
-            tier = "Sparse"
-        else:
-            tier = "Isolated" if node_count > 0 else "No Nodes"
+    n_traced = len(traced_routes)
+    n_failed = len([d for d in failed_dests if d in nodes_by_id and nodes_by_id[d]["live"]])
+    n_probed = n_traced + n_failed
+    n_live = max(len(live_remote_ids), n_probed)
+    n_edges = len(proven_edges)
+    king_count = len(king_nodes)
+    avg_snr = round(sum(all_snrs) / len(all_snrs), 1) if all_snrs else None
+    mean_hops = round(sum(hops_list) / len(hops_list), 2) if hops_list else 0.0
+
+    if n_traced == 0 and n_failed == 0:
+        pillars = {"reachability": 0.0, "link_quality": 0.0, "spof_resilience": 0.0, "hop_efficiency": 0.0, "king_backbone": 0.0}
+        score_int = 0
+        tier = "Unverified"
+    elif n_traced == 0:
+        pillars = {"reachability": 0.0, "link_quality": 0.0, "spof_resilience": 0.0, "hop_efficiency": 0.0, "king_backbone": 0.0}
+        score_int = 0
+        tier = "Isolated"
     else:
-        tier = base_tier
+        conf = max(0.30, min(1.0, n_probed / float(min(8, max(1, n_live)))))
+        sweep_rate = n_traced / float(max(1, n_probed))
+        mesh_cov = min(1.0, n_traced / float(max(1, n_live)))
+        p_reach = round(30.0 * (0.55 * sweep_rate * conf + 0.45 * (mesh_cov ** 0.85)), 1)
 
-    king_labels = []
-    if isinstance(kings_raw, list):
-        for k in kings_raw[:6]:
-            if isinstance(k, dict):
-                king_labels.append(str(k.get("shortName") or k.get("name") or k.get("id") or "").strip())
-            elif k:
-                king_labels.append(str(k).strip())
+        snr_norm = max(0.2, min(1.0, ((avg_snr if avg_snr is not None else -6.5) + 18.0) / 22.0))
+        edge_rel = min(1.0, n_edges / float(max(1, n_traced)))
+        p_qual = round(20.0 * conf * (0.65 * snr_norm + 0.35 * edge_rel), 1)
 
-    clean_kings = list(dict.fromkeys(x for x in king_labels if x))
-    if clean_kings:
-        king_count = len(clean_kings)
+        if king_nodes and n_traced >= 2:
+            survs = [max(0.0, (n_traced - k["count"]) / float(n_traced)) for k in king_nodes]
+            survs.sort()
+            s_worst = survs[0]
+            s_avg = sum(survs[:3]) / float(min(3, len(survs)))
+        else:
+            s_worst, s_avg = 1.0, 1.0
+        p_spof = round(25.0 * conf * (0.65 * s_worst + 0.35 * s_avg), 1)
+
+        le3 = len([h for h in hops_list if h <= 3]) / float(max(1, len(hops_list)))
+        hop_eff = max(0.0, min(1.0, (4.5 - mean_hops) / 3.5))
+        p_hops = round(15.0 * conf * (0.65 * le3 + 0.35 * hop_eff), 1)
+
+        if total_multihop == 0:
+            p_king = round(5.0 * conf, 1)
+        else:
+            target_k = max(2, min(4, int(round(max(2, total_multihop) / 4.0))))
+            k_ratio = min(1.0, king_count / float(target_k))
+            p_king = round(10.0 * conf * ((0.6 * k_ratio + 0.4) if king_count >= 2 else (0.55 * k_ratio)), 1)
+
+        raw_sum = p_reach + p_qual + p_spof + p_hops + p_king
+        score_int = max(0, min(100, int(round(raw_sum))))
+        resid = round(score_int - round(raw_sum, 1), 1)
+        if abs(resid) >= 0.1 and 0 <= p_reach + resid <= 30:
+            p_reach = round(p_reach + resid, 1)
+        pillars = {
+            "reachability": p_reach,
+            "link_quality": p_qual,
+            "spof_resilience": p_spof,
+            "hop_efficiency": p_hops,
+            "king_backbone": p_king,
+        }
+        tier = (
+            "Fortress Mesh" if score_int >= 85 else
+            "Robust" if score_int >= 70 else
+            "Moderate" if score_int >= 50 else
+            "Fragile" if score_int >= 30 else
+            "Fragmented"
+        )
+
+    clean_kings = [k["short"] for k in king_nodes]
     return {
         "ok": True,
+        "source": "autotrace-only",
         "score": score_int,
-        "rf_score": int(round(rf_score)),
-        "los_only_score": int(round(los_only_score)),
+        "rf_score": score_int,
+        "los_only_score": score_int,
         "tier": tier,
         "king_count": king_count,
         "kings": clean_kings,
-        "los_links": los_links,
-        "graze_links": graze_links,
-        "traced_nodes": len(traced_nodes),
-        "proven_hops": len(proven_edges),
-        "non_los_proven_hops": non_los_proven,
-        "total_traces": len(proven_paths),
-        "node_count": node_count,
+        "king_nodes": king_nodes,
+        "los_links": n_edges,
+        "graze_links": 0,
+        "traced_nodes": n_traced,
+        "failed_nodes": n_failed,
+        "probed_nodes": n_probed,
+        "live_nodes": n_live,
+        "proven_hops": n_edges,
+        "non_los_proven_hops": 0,
+        "total_traces": n_traced,
+        "node_count": len(nodes_by_id),
+        "avg_snr": avg_snr,
+        "mean_hops": mean_hops,
+        "pillars": pillars,
         "active_radio": st.get("name") or st.get("addr") or "",
-        "updated_at": int(time.time()),
+        "active_node_id": active_nid,
+        "updated_at": now_i,
         "connectedness": {
             "score": score_int,
-            "rf_score": int(round(rf_score)),
-            "los_only_score": int(round(los_only_score)),
+            "rf_score": score_int,
+            "los_only_score": score_int,
             "tier": tier,
             "king_count": king_count,
-            "los_links": los_links,
-            "graze_links": graze_links,
-            "traced_nodes": len(traced_nodes),
-            "proven_hops": len(proven_edges),
+            "los_links": n_edges,
+            "graze_links": 0,
+            "traced_nodes": n_traced,
+            "proven_hops": n_edges,
+            "pillars": pillars,
         },
     }
 
