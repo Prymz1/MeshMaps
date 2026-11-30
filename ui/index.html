@@ -1023,7 +1023,7 @@
             document.querySelectorAll('iframe').forEach(ifr => {
               try {
                 const src = String(ifr.getAttribute('src') || '');
-                if (src.indexOf('8650') !== -1 || src.indexOf('meshtastic') !== -1) {
+                if (ifr.id === 'mmFrameMeshWeb' || src.indexOf('8450') !== -1 || src.indexOf('8650') !== -1 || src.indexOf('meshtastic') !== -1) {
                   ifr.contentWindow.postMessage({ type: 'meshmaps-radio-switched', key: nextKey }, '*');
                 }
               } catch (e) {}

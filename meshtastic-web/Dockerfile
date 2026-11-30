@@ -10,5 +10,5 @@ FROM ghcr.io/meshtastic/web:latest
 USER root
 RUN rm -rf /usr/share/nginx/html/*
 COPY --from=patcher /webroot/ /usr/share/nginx/html/
-RUN sed -i 's/public, immutable/no-cache/g; s/expires 3M;/expires -1;/g' /etc/nginx/conf.d/default.conf
-RUN sed -i 's/worker_processes[[:space:]]\+auto;/worker_processes 2;/g' /etc/nginx/nginx.conf
+RUN sed -i 's/public, immutable/no-cache/g; s/expires 3M;/expires -1;/g; s/woff|woff2|map)\$/woff|woff2|map|json|wasm|webmanifest)\$/g' /etc/nginx/conf.d/default.conf && \
+    sed -i 's/worker_processes[[:space:]]\+auto;/worker_processes 2;/g' /etc/nginx/nginx.conf

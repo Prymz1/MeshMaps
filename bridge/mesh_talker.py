@@ -571,6 +571,8 @@ class RadioCacheStore:
                                 and len(e.get("nodes") or {}) >= 50
                             )
                         self.data[ad] = e
+                        if e.get("complete") and len(e.get("nodes") or {}) >= 5 and e.get("updated"):
+                            _LAST_NODEDB_SYNC[norm_addr(ad)] = float(e["updated"])
         except Exception:
             self.data = {}
 
@@ -2029,6 +2031,13 @@ class CleanBLE(mb.BLEInterface):
             self._wake_rx.set()
         except Exception as e:
             if not getattr(self, "_closing", False):
+                err_low = str(e).lower()
+                if "insufficient authentication" in err_low or "insufficient encryption" in err_low:
+                    try:
+                        import ble_pin_pair as _bpp_af
+                        _bpp_af.mark_auth_failed(self._addr)
+                    except Exception:
+                        pass
                 print(f"[{ts()}] [BLE] Write dropped on {self._label}: {e}", flush=True)
                 self._on_ble_disconnect()
 
@@ -2186,6 +2195,9 @@ class CleanBLE(mb.BLEInterface):
                 c = mb.BLEClient(addr, disconnected_callback=self._on_ble_disconnect)
                 with CleanBLE._gatt_io_lock:
                     c.connect()
+                self._fast_until = time.time() + 25.0
+                self._gatt_ready.set()
+                self._wake_rx.set()
                 with lock:
                     syncing["phase"] = "Syncing"
                     _refresh_status_locked()
@@ -3132,7 +3144,7 @@ async function discAll(){await fetch('api/disconnect',{method:'POST',headers:{'C
 async function syncHist(addr){await fetch('api/history/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});setTimeout(poll,1000);}
 async function discOne(addr){await fetch('api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});poll();}
 poll();pollLogs();setInterval(poll,1500);setInterval(pollLogs,1000);
-</script><script src="api/pin-ui.js?v=20261129_162228"></script>
+</script><script src="api/pin-ui.js?v=20261129_193111"></script>
 </body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -3148,7 +3160,7 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self, "_quiet_log", False):
             return
         code = str(a[1]) if len(a) > 1 else ""
-        if self.path.startswith(("/api/status", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_162228", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
+        if self.path.startswith(("/api/status", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_193111", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
             return
         if self.path.startswith("/api/v1/toradio") and code == "503":
             now = time.time()

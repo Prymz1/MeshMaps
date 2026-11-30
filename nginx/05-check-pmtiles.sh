@@ -16,6 +16,7 @@ open_file_cache off;
 map \$uri \$has_offline_pmtiles { default ${PMTILES_FLAG}; }
 upstream bridge_backend {
     server ${HOST_GW_IPV4}:8651 max_fails=0;
+    server ${HOST_GW_IPV4}:8651 max_fails=0;
     keepalive 16;
     keepalive_requests 5000;
     keepalive_timeout 20s;

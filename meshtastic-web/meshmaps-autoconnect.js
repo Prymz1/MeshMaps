@@ -3,6 +3,14 @@
   if (window.__meshmapsAutoConnectV9) return;
   window.__meshmapsAutoConnectV9 = true;
 
+  // 0. Heal cached regional English i18nextLng ('en-US' -> 'en') BEFORE index-*.js initializes i18next
+  try {
+    var curLng = localStorage.getItem("i18nextLng") || "";
+    if (/^en[-_]/i.test(curLng) || !curLng) {
+      localStorage.setItem("i18nextLng", "en");
+    }
+  } catch (e) {}
+
   // 1. Synchronous pre-boot heal: remove ONLY V6's corrupted device-store key BEFORE index-*.js executes
   try {
     if (localStorage.getItem("mm_heal_v7") !== "1") {
@@ -28,6 +36,11 @@
       navigator.serviceWorker.getRegistrations().then(function (regs) {
         (regs || []).forEach(function (reg) { reg.unregister(); });
       }).catch(function () {});
+      if (window.caches && window.caches.keys) {
+        window.caches.keys().then(function (ks) {
+          (ks || []).forEach(function (k) { window.caches.delete(k); });
+        }).catch(function () {});
+      }
     }
   } catch (e) {}
 
@@ -157,6 +170,9 @@
   var clickedExistingThisLoad = false;
   var wizard = { opened: false, tested: false, saved: false, startedAt: 0 };
 
+  var hasOpfsPersistence = Boolean(window.crossOriginIsolated) ? "1" : "0";
+  var bootedOnStandby = null;
+
   function appendCid(u) {
     if (typeof u !== "string") return u;
     if (u.indexOf("/api/v1/fromradio") !== -1) {
@@ -164,11 +180,12 @@
     }
     if (u.indexOf("/api/v1/fromradio") === -1 && u.indexOf("/api/v1/toradio") === -1) return u;
     if (u.indexOf("cid=") !== -1) return u;
-    return u + (u.indexOf("?") === -1 ? "?" : "&") + "cid=" + encodeURIComponent(cid);
+    return u + (u.indexOf("?") === -1 ? "?" : "&") + "cid=" + encodeURIComponent(cid) + "&opfs=" + hasOpfsPersistence;
   }
 
-  var origFetch = window.fetch;
-  if (typeof origFetch === "function") {
+  var rawWinFetch = window.fetch;
+  var origFetch = typeof rawWinFetch === "function" ? rawWinFetch.bind(window) : null;
+  if (origFetch) {
     window.fetch = function (input, init) {
       if (typeof input === "string") {
         input = appendCid(input);
@@ -176,7 +193,7 @@
         var nu = appendCid(input.url);
         if (nu !== input.url) input = new Request(nu, input);
       }
-      return origFetch.call(this, input, init);
+      return origFetch(input, init);
     };
   }
 
@@ -455,9 +472,12 @@
       }
 
       var cacheKey = String(s.switcher_cache_key || "").trim();
-      var pureAddr = String(s.active_addr || "").trim().toUpperCase();
+      var pureAddr = String(s.active_addr || s.cached_addr || "").trim().toUpperCase();
+      if (bootedOnStandby === null) {
+        bootedOnStandby = Boolean(!s.has_cached_radio && !pureAddr);
+      }
 
-      if (!s.has_cached_radio || !cacheKey || !pureAddr) {
+      if (!s.has_cached_radio || !cacheKey) {
         sessionStorage.removeItem("mm_bound_cache_key");
         try {
           localStorage.removeItem("mm_prompted_cache_key");
@@ -465,14 +485,17 @@
         } catch (e) {}
         return;
       }
+      if (!pureAddr) return;
 
       var prevAddr = "";
       try { prevAddr = localStorage.getItem("mm_bound_radio_addr") || ""; } catch (e) {}
 
-      // Clean reload when switching radios OR when first radio pairs after Meshtastic Web booted on standby
-      var wasStandbyMounted = (!prevAddr && Boolean(document.querySelector("aside, [data-sidebar='sidebar']")));
-      if (s.connected && pureAddr && ((prevAddr && prevAddr !== pureAddr) || wasStandbyMounted)) {
+      // Reload ONLY when user genuinely switches to a DIFFERENT radio MAC, or first radio pairs after empty boot
+      var switchedRadioMac = Boolean(prevAddr && prevAddr !== pureAddr);
+      var firstRadioAfterEmptyBoot = Boolean(!prevAddr && bootedOnStandby && s.connected);
+      if (s.connected && (switchedRadioMac || firstRadioAfterEmptyBoot)) {
         switchingNow = true;
+        bootedOnStandby = false;
         sessionStorage.removeItem("mm_user_paused");
         try { localStorage.setItem("mm_bound_radio_addr", pureAddr); } catch (e) {}
         window.location.replace("/");

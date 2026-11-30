@@ -225,6 +225,7 @@ def _extract_chat_dict(raw_it: dict, inferred_ch: int = None, inferred_scope: st
         "ts": ts_sec,
         "scope": scope,
         "sender_name": sender_name,
+        "from_web": bool(raw_it.get("from_web")),
         "_ord": idx_order,
     }
 
@@ -905,7 +906,7 @@ def _chat_dict_to_fromradio_bytes(c: dict, my_num: int, seq_id: int) -> bytes:
     pkt.decoded.payload = str(c["text"]).encode("utf-8")
     return fr_p.SerializeToString()
 
-def _build_virtual_config_stream(want_cfg_id: int, st: dict):
+def _build_virtual_config_stream(want_cfg_id: int, st: dict, already_delivered=None, skip_web_sent: bool = False, start_seq: int = 0):
     """Synthesize complete FromRadio config + NodeDB + [CHAT-LOG] packets 100% in RAM (0 BLE GATT traffic!)."""
     from meshtastic.protobuf import mesh_pb2, channel_pb2
 
@@ -1172,7 +1173,22 @@ def _enforce_single_ble_before_connect(target_addr: str):
 
     time.sleep(0.85)
 
-def _handle_toradio_bytes(cid: str, raw_body: bytes):
+def _make_queuestatus_fromradio_bytes(seq_id: int) -> bytes:
+    from meshtastic.protobuf import mesh_pb2
+    fr_qs = mesh_pb2.FromRadio()
+    fr_qs.id = int(seq_id) & 0xFFFFFFFF
+    qs_attr = "queueStatus" if hasattr(fr_qs, "queueStatus") else ("queue_status" if hasattr(fr_qs, "queue_status") else None)
+    if qs_attr:
+        qs_obj = getattr(fr_qs, qs_attr)
+        for k_q, v_q in (("res", 0), ("free", 16), ("maxlen", 16), ("mesh_packet_id", 0)):
+            if hasattr(qs_obj, k_q):
+                try:
+                    setattr(qs_obj, k_q, v_q)
+                except Exception:
+                    pass
+    return fr_qs.SerializeToString()
+
+def _handle_toradio_bytes(cid: str, raw_body: bytes, has_opfs: bool = False):
     global _ble_writes_triggered, _last_ble_tx_ts
     if not raw_body:
         return
@@ -1186,46 +1202,85 @@ def _handle_toradio_bytes(cid: str, raw_body: bytes):
 
     st = _resolve_active_radio()
 
-    # A. Virtual want_config_id -> 100% RAM response + immediate [CHAT-LOG] replay (ZERO BLE GATT airtime!)
+    # A. Virtual want_config_id -> KMP Stage 1 (69420) & Stage 2 (69421) aware + deduplicated chat replay!
     if tr.HasField("want_config_id"):
-        all_pkts, delivered_ids, my_num = _build_virtual_config_stream(tr.want_config_id, st)
+        w_id = int(tr.want_config_id) & 0xFFFFFFFF
+        with _lock:
+            c_prev = _clients.get(cid) or {}
+            prev_rkey = c_prev.get("radio_key")
+            already_delivered = set(c_prev.get("delivered_chat_ids") or ()) if prev_rkey == st["radio_key"] else set()
+            prev_opfs = bool(has_opfs or c_prev.get("has_opfs", False))
+            base_seq = int(c_prev.get("seq", 0)) if prev_rkey == st["radio_key"] else 0
+
+        all_pkts, new_delivered_ids, my_num = _build_virtual_config_stream(
+            w_id,
+            st,
+            already_delivered=already_delivered,
+            skip_web_sent=prev_opfs,
+            start_seq=base_seq,
+        )
+        now_w = time.time()
         with _lock:
             c = _clients.setdefault(cid, {})
+            if c.get("radio_key") == st["radio_key"] and w_id == 69421 and c.get("q"):
+                c["q"].extend(all_pkts)
+            else:
+                c["q"] = list(all_pkts)
             c["radio_key"] = st["radio_key"]
             c["my_num"] = my_num
-            c["ts"] = time.time()
-            c["q"] = list(all_pkts)
-            c["config_done"] = True
-            c["seq"] = len(all_pkts) + 1
-            c["delivered_chat_ids"] = set(delivered_ids)
+            c["has_opfs"] = prev_opfs
+            c["ts"] = now_w
+            c["last_rx_pkt_ts"] = now_w
+            c["config_done"] = (w_id != 69420)
+            c["seq"] = base_seq + len(all_pkts) + 1
+            c["delivered_chat_ids"] = already_delivered | set(new_delivered_ids)
         return
 
-    # B. Swallow HTTP heartbeats & disconnect notifications locally (ZERO BLE GATT airtime!)
-    if tr.HasField("heartbeat") or tr.HasField("disconnect"):
+    # B. Answer post-handshake HTTP heartbeats with RAM-only FromRadio(queueStatus) (leaves Stage 1->2 inter-stage heartbeat clean!)
+    if tr.HasField("heartbeat"):
+        now_hb = time.time()
+        with _lock:
+            c = _clients.get(cid)
+            if c is not None:
+                c["ts"] = now_hb
+                if c.get("config_done"):
+                    c["seq"] = int(c.get("seq", 100)) + 1
+                    c["q"].append(_make_queuestatus_fromradio_bytes(c["seq"]))
         return
 
-    # C. Real outbound packet -> record outgoing chat + pace & transmit to ACTIVE radio ONLY
+    if tr.HasField("disconnect"):
+        with _lock:
+            if cid in _clients:
+                _clients[cid]["q"] = []
+        return
+
+    # C. Real outbound packet -> record outgoing chat (marked from_web=True) + pace & transmit to ACTIVE radio ONLY
     if tr.HasField("packet"):
         pkt = tr.packet
         if pkt.HasField("decoded") and pkt.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
             try:
                 txt = pkt.decoded.payload.decode("utf-8", errors="ignore").strip()
                 my_num = st.get("node_num") or getattr(pkt, "from", 0) or 0x15BD0C0B
-                scope_k = st.get("node_id") or st.get("addr") or "GLOBAL"
+                scope_k = st.get("addr") or st.get("node_id") or "GLOBAL"
                 if txt:
+                    raw_pid = int(pkt.id) & 0xFFFFFFFF if pkt.id else 0
                     saved = _append_chat_entry(scope_k, {
-                        "id": pkt.id or None,
+                        "id": raw_pid or None,
                         "from": f"!{my_num:08x}",
                         "to": "^all" if (pkt.to in (0, 0xFFFFFFFF)) else f"!{pkt.to:08x}",
                         "ch": pkt.channel,
                         "text": txt,
                         "ts": time.time(),
                         "radio": scope_k,
+                        "from_web": True,
                     }, save_disk=True)
-                    if saved:
-                        with _lock:
-                            if cid in _clients:
-                                _clients[cid].setdefault("delivered_chat_ids", set()).add(int(saved["id"]) & 0xFFFFFFFF)
+                    with _lock:
+                        for c_any in _clients.values():
+                            dset = c_any.setdefault("delivered_chat_ids", set())
+                            if raw_pid:
+                                dset.add(raw_pid)
+                            if saved and saved.get("id"):
+                                dset.add(int(saved["id"]) & 0xFFFFFFFF)
             except Exception:
                 pass
 
@@ -1249,10 +1304,10 @@ def _handle_toradio_bytes(cid: str, raw_body: bytes):
                         pass
                 _last_ble_tx_ts = time.time()
 
-def _pop_fromradio_for_client(cid: str) -> bytes:
+def _pop_fromradio_for_client(cid: str, has_opfs: bool = False) -> bytes:
     now = time.time()
     with _lock:
-        for old_k in [k for k, v in _clients.items() if now - v.get("ts", 0) > 120.0]:
+        for old_k in [k for k, v in _clients.items() if now - v.get("ts", 0) > 300.0]:
             _clients.pop(old_k, None)
 
         c = _clients.get(cid)
@@ -1260,16 +1315,20 @@ def _pop_fromradio_for_client(cid: str) -> bytes:
             st = _resolve_active_radio()
             _clients[cid] = {
                 "q": [], "radio_key": st["radio_key"], "my_num": st.get("node_num") or 0x15BD0C0B,
-                "ts": now, "config_done": False, "seq": 1, "delivered_chat_ids": set()
+                "ts": now, "last_rx_pkt_ts": now, "config_done": False, "seq": 1,
+                "delivered_chat_ids": set(), "has_opfs": bool(has_opfs),
             }
             return b""
 
         c["ts"] = now
+        if has_opfs:
+            c["has_opfs"] = True
         if c["q"]:
+            c["last_rx_pkt_ts"] = now
             return c["q"].pop(0)
 
-    # Incremental catch-up: if any new chats flushed from the node after want_config_id, stream them automatically!
-    if c.get("config_done") and now - c.get("last_sync_check", 0) > 1.2:
+    # Incremental catch-up: stream ONLY new external incoming chats (never re-echo own sent messages!)
+    if c.get("config_done") and now - c.get("last_sync_check", 0) > 1.5:
         st = _resolve_active_radio()
         chats = _collect_chats_for_radio(st)
         with _lock:
@@ -1281,12 +1340,24 @@ def _pop_fromradio_for_client(cid: str) -> bytes:
             my_num = st.get("node_num") or c.get("my_num") or 0x15BD0C0B
             for ch_msg in chats:
                 pid = int(ch_msg["id"]) & 0xFFFFFFFF
-                if pid not in seen:
-                    seen.add(pid)
-                    c["seq"] = int(c.get("seq", 100)) + 1
-                    c["q"].append(_chat_dict_to_fromradio_bytes(ch_msg, my_num, c["seq"]))
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                if ch_msg.get("from_web") or int(ch_msg.get("from_num") or 0) == int(my_num):
+                    continue
+                c["seq"] = int(c.get("seq", 100)) + 1
+                c["q"].append(_chat_dict_to_fromradio_bytes(ch_msg, my_num, c["seq"]))
             if c["q"]:
+                c["last_rx_pkt_ts"] = now
                 return c["q"].pop(0)
+
+    # Proactive 25s RX keepalive so KMP's 60s RX watchdog stays alive with zero BLE airtime
+    with _lock:
+        c = _clients.get(cid)
+        if c and c.get("config_done") and (now - float(c.get("last_rx_pkt_ts") or 0)) >= 25.0:
+            c["last_rx_pkt_ts"] = now
+            c["seq"] = int(c.get("seq", 100)) + 1
+            return _make_queuestatus_fromradio_bytes(c["seq"])
 
     return b""
 
@@ -1528,8 +1599,9 @@ def wrap_http_handler(cls):
             return
         if p == "/api/v1/fromradio":
             try:
-                pkt = _pop_fromradio_for_client(_cid_of(self))
-            except Exception:
+                pkt = _pop_fromradio_for_client(_cid_of(self), has_opfs=(urllib.parse.parse_qs(sp.query).get("opfs") == ["1"]))
+            except Exception as fr_err:
+                print(f"[WEB-HUB] fromradio error: {fr_err}", flush=True)
                 pkt = b""
             self.send_response(200)
             self.send_header("Content-Type", "application/x-protobuf")
@@ -1596,7 +1668,7 @@ def wrap_http_handler(cls):
         ln = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(ln) if ln > 0 else b""
         try:
-            _handle_toradio_bytes(_cid_of(self), raw)
+            _handle_toradio_bytes(_cid_of(self), raw, has_opfs=(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("opfs") == ["1"]))
         except Exception as e:
             print(f"[WEB-HUB] toradio warning: {e}", flush=True)
         self.send_response(200)
@@ -2124,6 +2196,10 @@ def _collect_chats_for_radio(st: dict):
                 continue
 
         if pid in seen_ids:
+            if c.get("from_web"):
+                for prev_f in filtered:
+                    if prev_f["id"] == pid:
+                        prev_f["from_web"] = True
             continue
         if any(
             p_s == s_num and p_t == t_num and p_c == ch and p_txt == txt and abs(p_ts - ts_v) <= 300
@@ -2171,7 +2247,7 @@ def get_session_meta() -> dict:
         "cfg_schema": "v6",
     }
 
-def _build_virtual_config_stream(want_cfg_id: int, st: dict):
+def _build_virtual_config_stream(want_cfg_id: int, st: dict, already_delivered=None, skip_web_sent: bool = False, start_seq: int = 0):
     from meshtastic.protobuf import mesh_pb2, config_pb2, module_config_pb2, channel_pb2
 
     st = _resolve_active_radio() if not st.get("iface") else st
@@ -2354,7 +2430,12 @@ def _build_virtual_config_stream(want_cfg_id: int, st: dict):
     if not own_fr.node_info.user.short_name:
         own_fr.node_info.user.short_name = own_hex[-4:].upper()
 
-    seq_id = 0
+    w_id_norm = int(want_cfg_id) & 0xFFFFFFFF
+    is_kmp_stage1 = (w_id_norm == 69420)
+    is_kmp_stage2 = (w_id_norm == 69421)
+    already_set = set(already_delivered or ())
+
+    seq_id = int(start_seq or 0)
     final_bytes = []
     def _emit_fr(fr_msg):
         nonlocal seq_id
@@ -2363,47 +2444,67 @@ def _build_virtual_config_stream(want_cfg_id: int, st: dict):
         final_bytes.append(fr_msg.SerializeToString())
 
     _emit_fr(my_info_fr)
-    _emit_fr(metadata_fr)
+    if not is_kmp_stage2:
+        _emit_fr(metadata_fr)
     _emit_fr(pre_nodes[true_my_num])
 
-    for ch_i in range(8):
-        _emit_fr(pre_channels[ch_i])
-    for cf_name in all_cfg_fields:
-        _emit_fr(pre_configs[cf_name])
-    if "sessionkey" not in all_cfg_fields and not extra_raw_cfg:
-        seq_id += 1
-        fr_sk = mesh_pb2.FromRadio()
-        fr_sk.id = seq_id
-        final_bytes.append(fr_sk.SerializeToString() + b"\x2a\x02\x4a\x00")
-    for mf_name in all_mod_fields:
-        _emit_fr(pre_modules[mf_name])
-    for extra_fr in extra_raw_cfg:
-        _emit_fr(extra_fr)
-    for n_num, fn_msg in pre_nodes.items():
-        if n_num != true_my_num:
-            _emit_fr(fn_msg)
+    if not is_kmp_stage2:
+        for ch_i in range(8):
+            _emit_fr(pre_channels[ch_i])
+        for cf_name in all_cfg_fields:
+            _emit_fr(pre_configs[cf_name])
+        if "sessionkey" not in all_cfg_fields and not extra_raw_cfg:
+            seq_id += 1
+            fr_sk = mesh_pb2.FromRadio()
+            fr_sk.id = seq_id
+            final_bytes.append(fr_sk.SerializeToString() + b"\x2a\x02\x4a\x00")
+        for mf_name in all_mod_fields:
+            _emit_fr(pre_modules[mf_name])
+        for extra_fr in extra_raw_cfg:
+            _emit_fr(extra_fr)
+
+    if not is_kmp_stage1:
+        for n_num, fn_msg in pre_nodes.items():
+            if n_num != true_my_num:
+                _emit_fr(fn_msg)
 
     fr_done = mesh_pb2.FromRadio()
-    fr_done.config_complete_id = int(want_cfg_id) & 0xFFFFFFFF
+    fr_done.config_complete_id = w_id_norm
     _emit_fr(fr_done)
 
-    delivered_ids = set()
-    for c in chats:
-        seq_id += 1
-        final_bytes.append(_chat_dict_to_fromradio_bytes(c, true_my_num, seq_id))
-        delivered_ids.add(int(c["id"]) & 0xFFFFFFFF)
+    delivered_ids = set(already_set)
+    if not is_kmp_stage1:
+        for c in chats:
+            cid_num = int(c["id"]) & 0xFFFFFFFF
+            if cid_num in delivered_ids:
+                continue
+            delivered_ids.add(cid_num)
+            # If browser OPFS SQLite already persisted outgoing sent messages (or re-handshaking), skip echoing own sent bubbles
+            if (skip_web_sent or already_set) and (c.get("from_web") or int(c.get("from_num") or 0) == int(true_my_num)):
+                continue
+            seq_id += 1
+            final_bytes.append(_chat_dict_to_fromradio_bytes(c, true_my_num, seq_id))
 
     return final_bytes, delivered_ids, true_my_num
 
-def _handle_toradio_bytes(cid: str, raw_body: bytes):
-    st = _resolve_active_radio()
-    iface = st.get("iface")
-    if iface is not None:
-        if hasattr(iface, "_fast_until"):
-            iface._fast_until = time.time() + 15.0
-        if hasattr(iface, "_wake_rx"):
-            iface._wake_rx.set()
-    return _orig_handle_toradio_bytes_v6(cid, raw_body)
+def _handle_toradio_bytes(cid: str, raw_body: bytes, has_opfs: bool = False):
+    # Only wake BLE GATT fast-polling when transmitting a real LoRa MeshPacket (never on 30s HTTP heartbeats!)
+    if raw_body:
+        try:
+            from meshtastic.protobuf import mesh_pb2 as _mpb_chk
+            tr_chk = _mpb_chk.ToRadio()
+            tr_chk.ParseFromString(raw_body)
+            if tr_chk.HasField("packet"):
+                st = _resolve_active_radio()
+                iface = st.get("iface")
+                if iface is not None:
+                    if hasattr(iface, "_fast_until"):
+                        iface._fast_until = time.time() + 15.0
+                    if hasattr(iface, "_wake_rx"):
+                        iface._wake_rx.set()
+        except Exception:
+            pass
+    return _orig_handle_toradio_bytes_v6(cid, raw_body, has_opfs=has_opfs)
 
 def _on_iface_fromradio(iface, raw_bytes: bytes):
     ad = getattr(iface, "_addr", None)

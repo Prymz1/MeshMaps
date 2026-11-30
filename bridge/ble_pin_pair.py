@@ -971,6 +971,7 @@ PIN_UI_JS = r"""(function () {
   async function finishConnectAfterPair(addr) {
     setStatus("\u2705 Paired! Opening Meshtastic GATT link...", "ready");
     pairedMap[addr] = true;
+    statusKnownMap[addr] = true;
     delete authFailedSet[addr];
     try {
       await origFetch("api/connect", {
@@ -1160,46 +1161,55 @@ PIN_UI_JS = r"""(function () {
     return best;
   }
 
+  var statusKnownMap = {};
+  var decoratingRows = false;
+
   function decorateBleRows() {
-    if (!document.body) return;
-    injectStyles();
-    var bs = document.querySelectorAll("button");
-    for (var i = 0; i < bs.length; i++) {
-      var btn = bs[i], t = (btn.textContent || "").trim();
-      if (t !== "Connect" && t !== "Reconnect") continue;
-      var row = findRadioRow(btn);
-      if (!row) continue;
-      var rt = row.textContent || "";
-      var nonBle = /\b(USB|TCP|Serial)\s*[\u00B7|:-]/i.test(rt) || /\bCOM\d+\b/i.test(rt);
-      if (nonBle || !/\bBLE\b/i.test(rt)) continue;
-      var m = rt.match(MAC_RE);
-      if (!m) continue;
-      var mac = m[0].toUpperCase();
-      var isPaired = Boolean(pairedMap[mac]) && !authFailedSet[mac];
-      var existing = row.querySelector('[data-pin-btn="1"]');
-      if (!existing) {
-        existing = document.createElement("button");
-        existing.type = "button";
-        existing.setAttribute("data-pin-btn", "1");
-        existing.className = "pin-pair-btn";
-        var lbl = (rt.split("\n").map(function (s) { return s.trim(); }).filter(Boolean)[0]) || mac;
-        (function (mAddr, mLbl) {
-          existing.onclick = function (ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            var pNow = Boolean(pairedMap[mAddr]) && !authFailedSet[mAddr];
-            window.openMeshMapsPinModal(mAddr, mLbl, pNow || Boolean(authFailedSet[mAddr]), null);
-          };
-        })(mac, lbl);
-        btn.insertAdjacentElement("beforebegin", existing);
+    if (!document.body || decoratingRows) return;
+    decoratingRows = true;
+    try {
+      injectStyles();
+      var bs = document.querySelectorAll("button");
+      for (var i = 0; i < bs.length; i++) {
+        var btn = bs[i], t = (btn.textContent || "").trim();
+        if (t !== "Connect" && t !== "Reconnect") continue;
+        var row = findRadioRow(btn);
+        if (!row) continue;
+        var rt = row.textContent || "";
+        var nonBle = /\b(USB|TCP|Serial)\s*[\u00B7|:-]/i.test(rt) || /\bCOM\d+\b/i.test(rt);
+        if (nonBle || !/\bBLE\b/i.test(rt)) continue;
+        var m = rt.match(MAC_RE);
+        if (!m) continue;
+        var mac = m[0].toUpperCase();
+        var needsPinBtn = Boolean(statusKnownMap[mac]) && (!pairedMap[mac] || Boolean(authFailedSet[mac]));
+        var existing = row.querySelector('[data-pin-btn="1"]');
+        if (!needsPinBtn) {
+          if (existing) existing.remove();
+          continue;
+        }
+        if (!existing) {
+          existing = document.createElement("button");
+          existing.type = "button";
+          existing.setAttribute("data-pin-btn", "1");
+          existing.className = "pin-pair-btn";
+          existing.textContent = "\uD83D\uDD11 Pair PIN";
+          var lbl = (rt.split("\n").map(function (s) { return s.trim(); }).filter(Boolean)[0]) || mac;
+          (function (mAddr, mLbl) {
+            existing.onclick = function (ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              window.openMeshMapsPinModal(mAddr, mLbl, Boolean(authFailedSet[mAddr]), null);
+            };
+          })(mac, lbl);
+          btn.insertAdjacentElement("beforebegin", existing);
+        }
       }
-      existing.classList.toggle("mm-paired", isPaired);
-      existing.textContent = isPaired ? "\uD83D\uDD11 Re-Pair" : "\uD83D\uDD11 PIN";
+    } finally {
+      decoratingRows = false;
     }
   }
 
   async function refreshPairedBadges() {
-    decorateBleRows();
     if (modalState.open) return;
     var textNodes = document.body ? document.body.innerText : "";
     var matches = textNodes.match(/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/g) || [];
@@ -1213,15 +1223,41 @@ PIN_UI_JS = r"""(function () {
       var r = await origFetch("api/pair-status?addresses=" + encodeURIComponent(uniq.join(",")) + "&_=" + Date.now(), { cache: "no-store" });
       if (!r.ok) return;
       var d = await r.json();
-      if (d && d.paired) pairedMap = d.paired;
+      if (d && d.paired) {
+        Object.keys(d.paired).forEach(function (k) {
+          var ku = k.toUpperCase();
+          pairedMap[ku] = Boolean(d.paired[k]);
+          statusKnownMap[ku] = true;
+        });
+      }
       authFailedSet = {};
-      (d.auth_failed || []).forEach(function (a) { authFailedSet[a] = true; });
+      (d.auth_failed || []).forEach(function (a) {
+        var au = a.toUpperCase();
+        authFailedSet[au] = true;
+        statusKnownMap[au] = true;
+      });
       decorateBleRows();
     } catch (e) {}
   }
 
-  setInterval(decorateBleRows, 900);
+  function bindPinRowObserver() {
+    if (!document.body || window.__mmPinRowObsBound) return;
+    window.__mmPinRowObsBound = true;
+    var obs = new MutationObserver(function () {
+      if (!decoratingRows) decorateBleRows();
+    });
+    ["savedBox", "ls"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) obs.observe(el, { childList: true });
+    });
+    refreshPairedBadges();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bindPinRowObserver);
+  } else {
+    bindPinRowObserver();
+  }
   setInterval(refreshPairedBadges, 5000);
-  setTimeout(refreshPairedBadges, 400);
 })();
 """
