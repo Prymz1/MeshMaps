@@ -296,16 +296,19 @@ def trigger_self_update(target_tag: str = "") -> dict:
         json.dump(init_prog, f)
 
     try:
+        upd_log_path = os.path.join(_DATA_DIR, "self_update.log")
         if sys.platform.startswith("win"):
             ps1 = os.path.join(_REPO_ROOT, "scripts", "self_update.ps1")
             if not os.path.exists(ps1):
                 return {"ok": False, "error": "scripts/self_update.ps1 not found."}
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            ps_exe = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+            if not os.path.exists(ps_exe):
+                ps_exe = "powershell.exe"
             cmd = [
-                "powershell.exe",
+                ps_exe,
                 "-NoProfile",
                 "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
@@ -313,16 +316,18 @@ def trigger_self_update(target_tag: str = "") -> dict:
             ]
             if clean_tag:
                 cmd.extend(["-TargetTag", clean_tag])
-            flags = 0x00000008 | 0x00000200 | 0x08000000
+            # Win32: NEVER combine DETACHED_PROCESS (0x8) with CREATE_NO_WINDOW (0x08000000);
+            # use CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB Fallback
+            log_fh = open(upd_log_path, "w", encoding="utf-8", errors="replace")
             subprocess.Popen(
                 cmd,
                 cwd=_REPO_ROOT,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=flags,
-                close_fds=True,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                creationflags=0x00000200 | 0x08000000,
+                close_fds=False,
             )
         else:
             sh = os.path.join(_REPO_ROOT, "scripts", "self_update.sh")

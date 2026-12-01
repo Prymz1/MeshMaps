@@ -8,14 +8,16 @@ PROG_FILE="$DATA_UI/update-progress.json"
 
 write_prog() {
   python3 - "$PROG_FILE" "$1" "$2" "${TARGET_TAG:-latest}" "$3" <<'PY'
-import json, sys, time
+import json, os, sys, time
 path, state, step, target, msg = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
-with open(path, "w", encoding="utf-8") as f:
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump({"state": state, "step": step, "totalSteps": 3, "targetVersion": target, "message": msg, "updatedAt": int(time.time())}, f)
+os.replace(tmp, path)
 PY
 }
 
-trap 'write_prog "error" 2 "Update command failed — check git status / docker logs."' ERR
+trap 'write_prog "error" 2 "Update command failed - check git status / docker logs."' ERR
 
 cd "$ROOT"
 sleep 1
@@ -26,6 +28,6 @@ git pull --rebase --autostash origin main
 
 NEW_VER="v$(tr -d '[:space:]v' < VERSION 2>/dev/null || echo "${TARGET_TAG#v}")"
 write_prog "running" 2 "Rebuilding Docker containers for ${NEW_VER}..."
-docker compose up -d --build
+docker compose up -d --build --force-recreate meshmaps-ui meshmaps-bridge meshmaps-rf
 
 write_prog "complete" 3 "Updated to ${NEW_VER}! Reloading MeshMaps..."

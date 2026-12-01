@@ -4864,7 +4864,8 @@
           const poll = setInterval(async () => {
             ticks++;
             try {
-              const pr = await fetch('./update-progress.json?_=' + Date.now(), { cache: 'no-store' });
+              let pr = await fetch('./api/update-progress?_=' + Date.now(), { cache: 'no-store' }).catch(() => null);
+              if (!pr || !pr.ok) pr = await fetch('./update-progress.json?_=' + Date.now(), { cache: 'no-store' });
               if (pr.ok) {
                 const pd = await pr.json();
                 const isCurrentRun = !pd.updatedAt || pd.updatedAt >= startedEpoch;
@@ -4891,7 +4892,7 @@
                 }
               }
             } catch (_) {}
-            if (ticks > 90) {
+            if (ticks > 160) {
               clearInterval(poll);
               pMsg.textContent = 'Update taking longer than expected — refresh page once Docker finishes.';
               document.getElementById('mmUpCloseX').style.display = '';

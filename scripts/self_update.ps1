@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$env:Path = "$env:Path;C:\Program Files\Docker\Docker\resources\bin"
+$env:Path = "$env:Path;C:\Program Files\Docker\Docker\resources\bin;C:\Program Files\Git\cmd"
 $Root = Split-Path -Parent $PSScriptRoot
 $DataUi = Join-Path $Root "data\ui"
 New-Item -ItemType Directory -Force -Path $DataUi | Out-Null
@@ -22,22 +22,46 @@ function Write-UpdateProgress([string]$State, [int]$Step, [string]$Msg) {
         updatedAt     = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     }
     $json = $obj | ConvertTo-Json -Compress
-    [System.IO.File]::WriteAllText($ProgFile, $json, $Utf8NoBom)
+    $tmp = "$ProgFile.tmp"
+    [System.IO.File]::WriteAllText($tmp, $json, $Utf8NoBom)
+    Move-Item -Path $tmp -Destination $ProgFile -Force
 }
 
+function Invoke-NativeChecked([string]$Exe, [string[]]$ArgList, [string]$FailMsg) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $Exe @ArgList 2>&1
+        $code = $LASTEXITCODE
+        if ($out) {
+            ($out | Out-String).Trim() | Write-Host
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        $tail = if ($out) { (($out | Select-Object -Last 4) -join " | ") } else { "exit code $code" }
+        throw "$FailMsg ($tail)"
+    }
+}
+
+Write-Host ("[SELF-UPDATE] Starting self-update in " + $Root + " -> " + $(if ($TargetTag) { $TargetTag } else { "origin/main" }))
 [System.IO.File]::WriteAllText($UpdLock, "1", $Utf8NoBom)
 Push-Location $Root
 try {
-    Start-Sleep -Milliseconds 500
     Write-UpdateProgress "running" 1 "Fetching latest release & tags from GitHub..."
-
-    git fetch --tags --force origin
-    if ($LASTEXITCODE -ne 0) { throw "git fetch failed." }
+    Invoke-NativeChecked "git" @("fetch", "--tags", "--force", "origin") "git fetch failed"
 
     $OldReqHash = if (Test-Path "bridge\requirements.txt") { (Get-FileHash "bridge\requirements.txt" -Algorithm SHA256).Hash } else { "" }
 
-    git pull --rebase --autostash origin main
-    if ($LASTEXITCODE -ne 0) { throw "git pull --rebase failed. Check local uncommitted changes." }
+    Write-UpdateProgress "running" 1 "Applying latest code from origin/main..."
+    # Ensure we are on branch 'main' even if user was previously on a detached tag
+    $curBranch = ((& git rev-parse --abbrev-ref HEAD 2>$null) -join "").Trim()
+    if ($curBranch -eq "HEAD" -or [string]::IsNullOrWhiteSpace($curBranch)) {
+        Invoke-NativeChecked "git" @("checkout", "-B", "main", "origin/main") "git checkout main failed"
+    } else {
+        Invoke-NativeChecked "git" @("pull", "--rebase", "--autostash", "origin", "main") "git pull --rebase failed"
+    }
 
     if ((Test-Path "VERSION") -and (Test-Path "bridge")) {
         Copy-Item -Path "VERSION" -Destination "bridge\VERSION" -Force
@@ -47,19 +71,20 @@ try {
     $NewReqHash = if (Test-Path "bridge\requirements.txt") { (Get-FileHash "bridge\requirements.txt" -Algorithm SHA256).Hash } else { "" }
     if (($OldReqHash -ne $NewReqHash) -and (Test-Path $VenvPy)) {
         Write-UpdateProgress "running" 1 "Updating Python host dependencies..."
-        & $VenvPy -m pip install -q -r "bridge\requirements.txt"
+        Invoke-NativeChecked $VenvPy @("-m", "pip", "install", "-q", "-r", "bridge\requirements.txt") "pip install failed"
     }
 
-    $NewVer = if (Test-Path "VERSION") { "v" + ((Get-Content "VERSION" -Raw).Trim().TrimStart("v")) } else { $TargetTag }
-    Write-UpdateProgress "running" 2 "Rebuilding Docker containers for $NewVer..."
+    $NewVer = if (Test-Path "VERSION") { "v" + (((Get-Content "VERSION" -Raw) -join "").Trim().TrimStart("v")) } else { $TargetTag }
+    Write-UpdateProgress "running" 2 "Rebuilding Docker containers for $NewVer (30-60s)..."
 
-    docker compose up -d --build
-    if ($LASTEXITCODE -ne 0) { throw "docker compose up -d --build failed." }
+    Invoke-NativeChecked "docker" @("compose", "up", "-d", "--build", "--force-recreate", "meshmaps-ui", "meshmaps-bridge", "meshmaps-rf") "docker compose up failed"
 
-    # Update .last_opened_boot BEFORE releasing .updating_lock so meshmaps-daemon never opens a 2nd browser tab
-    $UiInspect = docker inspect -f "{{.State.StartedAt}}" meshmaps-ui 2>$null
+    $prevEap2 = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $UiInspect = ((& docker inspect -f "{{.State.StartedAt}}" meshmaps-ui 2>$null) -join "").Trim()
+    $ErrorActionPreference = $prevEap2
     if ($UiInspect) {
-        [System.IO.File]::WriteAllText($BootMarker, $UiInspect.Trim(), $Utf8NoBom)
+        [System.IO.File]::WriteAllText($BootMarker, $UiInspect, $Utf8NoBom)
     }
 
     Write-UpdateProgress "running" 3 "Restarting Windows Host BLE bridge (:8651)..."
@@ -67,25 +92,29 @@ try {
         Where-Object { $_.OwningProcess -gt 4 } |
         Select-Object -ExpandProperty OwningProcess -Unique)
     foreach ($p in $PortPids) {
-        taskkill.exe /F /T /PID $p 2>$null | Out-Null
+        cmd.exe /c "taskkill /F /T /PID $p >NUL 2>&1" | Out-Null
     }
 } catch {
+    Write-Host ("[SELF-UPDATE ERROR] " + $_.Exception.Message)
     Write-UpdateProgress "error" 2 ("Update failed: " + $_.Exception.Message)
     Remove-Item $UpdLock -Force -ErrorAction SilentlyContinue
     Pop-Location
     exit 1
 }
 
-# Release .updating_lock so meshmaps-daemon.ps1 immediately respawns :8651 with updated Python code
 Remove-Item $UpdLock -Force -ErrorAction SilentlyContinue
 
 try {
     $VenvPy = Join-Path $Root ".venv\Scripts\python.exe"
-    for ($i = 0; $i -lt 18; $i++) {
+    for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Seconds 1
-        $code = curl.exe -s -o NUL -w "%{http_code}" -m 2 "http://127.0.0.1:8651/api/status"
-        if ($code -eq "200") { break }
-        if ($i -eq 6 -and (Test-Path $VenvPy)) {
+        $ok = $false
+        try {
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8651/api/status" -UseBasicParsing -TimeoutSec 2 -ErrorAction SilentlyContinue
+            if ($resp -and $resp.StatusCode -eq 200) { $ok = $true }
+        } catch {}
+        if ($ok) { break }
+        if ($i -eq 5 -and (Test-Path $VenvPy)) {
             $env:PYTHONIOENCODING = "utf-8"
             $env:MESHMAPS_DATA_DIR = $DataUi
             $env:MESHMAPS_BRIDGE_PORT = "8651"
@@ -96,8 +125,9 @@ try {
             Start-Process -FilePath $VenvPy -ArgumentList "-u `"$BridgePy`"" -WorkingDirectory $Root -WindowStyle Hidden -RedirectStandardOutput $DaemonLog -RedirectStandardError "$DaemonLog.err" | Out-Null
         }
     }
-    $DoneVer = if (Test-Path "VERSION") { "v" + ((Get-Content "VERSION" -Raw).Trim().TrimStart("v")) } else { $TargetTag }
+    $DoneVer = if (Test-Path "VERSION") { "v" + (((Get-Content "VERSION" -Raw) -join "").Trim().TrimStart("v")) } else { $TargetTag }
     Write-UpdateProgress "complete" 3 "Updated to $DoneVer! Reloading MeshMaps..."
+    Write-Host "[SELF-UPDATE] Complete -> $DoneVer"
 } finally {
     Pop-Location
 }
