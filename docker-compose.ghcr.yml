@@ -1,5 +1,5 @@
 # MeshMaps — Standalone Prebuilt GHCR Stack (No Repo Clone Required)
-# Supports linux/amd64 & linux/arm64 (Linux, Portainer, CasaOS, Unraid, Synology, Raspberry Pi)
+# Supports linux/amd64 & linux/arm64 (Linux, Portainer, CasaOS, ZimaOS, Unraid, Synology, Raspberry Pi)
 #
 # Radio Connection Modes:
 #   1. Wi-Fi / TCP Node (:4403): Works out of the box. Open Radio Switcher in the UI
@@ -16,18 +16,20 @@ name: meshmaps
 
 services:
   meshmaps-ui:
-    image: ghcr.io/prymz1/meshmaps-ui:${MESHMAPS_IMAGE_TAG:-latest}
+    image: ghcr.io/prymz1/meshmaps-ui:latest
     container_name: meshmaps-ui
+    hostname: meshmaps-ui
     restart: unless-stopped
     ports:
-      - "${MESHMAPS_PORT:-8513}:80"
-      - "${MESHTASTIC_WEB_PORT:-8450}:8080"
+      - "8513:80"
+      - "8450:8080"
     environment:
-      - MESHTASTIC_WEB_PORT=${MESHTASTIC_WEB_PORT:-8450}
-      - NGINX_ENVSUBST_FILTER=^MESHTASTIC_WEB_PORT$$
-      - MESHMAPS_BRIDGE_MODE=${MESHMAPS_BRIDGE_MODE:-docker}
+      MESHTASTIC_WEB_PORT: "8450"
+      MESHMAPS_BRIDGE_MODE: "docker"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    labels:
+      icon: https://raw.githubusercontent.com/Prymz1/MeshMaps/main/ui/assets/meshmaps-icon.png
     volumes:
       - meshmaps_data:/data/ui:ro
       - meshmaps_pmtiles:/pmtiles_check:ro
@@ -35,11 +37,24 @@ services:
     depends_on:
       - meshmaps-bridge
       - meshmaps-meshtastic-web
+    x-casaos:
+      ports:
+        - container: "80"
+          description:
+            en_us: MeshMaps Main Web UI
+            en_US: MeshMaps Main Web UI
+        - container: "8080"
+          description:
+            en_us: Embedded Meshtastic Web Client
+            en_US: Embedded Meshtastic Web Client
 
   meshmaps-bridge:
-    image: ghcr.io/prymz1/meshmaps-bridge:${MESHMAPS_IMAGE_TAG:-latest}
+    image: ghcr.io/prymz1/meshmaps-bridge:latest
     container_name: meshmaps-bridge
+    hostname: meshmaps-bridge
     restart: unless-stopped
+    labels:
+      icon: https://raw.githubusercontent.com/Prymz1/MeshMaps/main/ui/assets/meshmaps-icon.png
     volumes:
       - meshmaps_data:/data/ui
       # Optional Linux BLE (BlueZ D-Bus socket):
@@ -50,18 +65,24 @@ services:
     #   - /dev/ttyUSB0:/dev/ttyUSB0
 
   meshmaps-rf:
-    image: ghcr.io/prymz1/meshmaps-rf:${MESHMAPS_IMAGE_TAG:-latest}
+    image: ghcr.io/prymz1/meshmaps-rf:latest
     container_name: meshmaps-rf
+    hostname: meshmaps-rf
     restart: unless-stopped
+    labels:
+      icon: https://raw.githubusercontent.com/Prymz1/MeshMaps/main/ui/assets/meshmaps-icon.png
     volumes:
       - meshmaps_data:/data
     depends_on:
       - meshmaps-ui
 
   meshmaps-meshtastic-web:
-    image: ghcr.io/prymz1/meshmaps-meshtastic-web:${MESHMAPS_IMAGE_TAG:-latest}
+    image: ghcr.io/prymz1/meshmaps-meshtastic-web:latest
     container_name: meshmaps-meshtastic-web
+    hostname: meshmaps-meshtastic-web
     restart: unless-stopped
+    labels:
+      icon: https://raw.githubusercontent.com/Prymz1/MeshMaps/main/ui/assets/meshmaps-icon.png
 
   # Optional Offline Vector Basemaps (.pmtiles):
   # Mount a host directory containing *.pmtiles to both `meshmaps-ui` (/pmtiles_check:ro)
@@ -79,3 +100,26 @@ volumes:
   meshmaps_data:
   meshmaps_pmtiles:
   meshmaps_tile_cache:
+
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  author: Prymz1
+  category: Network
+  description:
+    en_us: Local-first Meshtastic LoRa mapping, automated traceroute topology, 906.875 MHz RF propagation, and Optimal KING relay site-planning suite.
+    en_US: Local-first Meshtastic LoRa mapping, automated traceroute topology, 906.875 MHz RF propagation, and Optimal KING relay site-planning suite.
+  developer: Prymz1
+  icon: https://raw.githubusercontent.com/Prymz1/MeshMaps/main/ui/assets/meshmaps-icon.png
+  index: /
+  main: meshmaps-ui
+  port_map: "8513"
+  scheme: http
+  tagline:
+    en_us: Off-Grid LoRa Mesh & RF Coverage Mapper
+    en_US: Off-Grid LoRa Mesh & RF Coverage Mapper
+  title:
+    custom: MeshMaps
+    en_us: MeshMaps
+    en_US: MeshMaps
