@@ -3192,10 +3192,9 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[{ts()}] [HTTP] {self.command} {self.path} -> {code}", flush=True)
 
     def _cors(self):
-        req_hdrs = self.headers.get("Access-Control-Request-Headers") or "*"
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, HEAD, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", req_hdrs)
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization, X-Requested-With, Cache-Control, Pragma, *")
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Max-Age", "86400")
 
