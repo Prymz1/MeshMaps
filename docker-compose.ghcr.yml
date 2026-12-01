@@ -1,0 +1,81 @@
+# MeshMaps — Standalone Prebuilt GHCR Stack (No Repo Clone Required)
+# Supports linux/amd64 & linux/arm64 (Linux, Portainer, CasaOS, Unraid, Synology, Raspberry Pi)
+#
+# Radio Connection Modes:
+#   1. Wi-Fi / TCP Node (:4403): Works out of the box. Open Radio Switcher in the UI
+#      (http://<HOST_IP>:8513) and enter <RADIO_IP>:4403.
+#   2. Linux USB Serial (/dev/ttyACM0 or /dev/ttyUSB0): Uncomment `devices:` under
+#      `meshmaps-bridge` below to pass your USB Meshtastic node into the container.
+#   3. Linux Bluetooth LE (BlueZ / D-Bus, e.g. Raspberry Pi): Uncomment the `/var/run/dbus`
+#      volume under `meshmaps-bridge` so Bleak can talk to the host BlueZ daemon.
+#   4. Windows Bluetooth LE: Docker Desktop (WSL2) cannot pass through Windows BLE adapters
+#      directly. Clone the repo and run `Start-MeshMaps.bat` for native Windows BLE + PIN
+#      pairing (or set MESHMAPS_BRIDGE_MODE=host if running the Windows host daemon on :8651).
+
+name: meshmaps
+
+services:
+  meshmaps-ui:
+    image: ghcr.io/prymz1/meshmaps-ui:${MESHMAPS_IMAGE_TAG:-latest}
+    container_name: meshmaps-ui
+    restart: unless-stopped
+    ports:
+      - "${MESHMAPS_PORT:-8513}:80"
+      - "${MESHTASTIC_WEB_PORT:-8450}:8080"
+    environment:
+      - MESHTASTIC_WEB_PORT=${MESHTASTIC_WEB_PORT:-8450}
+      - NGINX_ENVSUBST_FILTER=^MESHTASTIC_WEB_PORT$$
+      - MESHMAPS_BRIDGE_MODE=${MESHMAPS_BRIDGE_MODE:-docker}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - meshmaps_data:/data/ui:ro
+      - meshmaps_pmtiles:/pmtiles_check:ro
+      - meshmaps_tile_cache:/var/cache/nginx/tiles
+    depends_on:
+      - meshmaps-bridge
+      - meshmaps-meshtastic-web
+
+  meshmaps-bridge:
+    image: ghcr.io/prymz1/meshmaps-bridge:${MESHMAPS_IMAGE_TAG:-latest}
+    container_name: meshmaps-bridge
+    restart: unless-stopped
+    volumes:
+      - meshmaps_data:/data/ui
+      # Optional Linux BLE (BlueZ D-Bus socket):
+      # - /var/run/dbus:/var/run/dbus:ro
+    # Optional Linux USB Serial passthrough (adjust port to match your radio):
+    # devices:
+    #   - /dev/ttyACM0:/dev/ttyACM0
+    #   - /dev/ttyUSB0:/dev/ttyUSB0
+
+  meshmaps-rf:
+    image: ghcr.io/prymz1/meshmaps-rf:${MESHMAPS_IMAGE_TAG:-latest}
+    container_name: meshmaps-rf
+    restart: unless-stopped
+    volumes:
+      - meshmaps_data:/data
+    depends_on:
+      - meshmaps-ui
+
+  meshmaps-meshtastic-web:
+    image: ghcr.io/prymz1/meshmaps-meshtastic-web:${MESHMAPS_IMAGE_TAG:-latest}
+    container_name: meshmaps-meshtastic-web
+    restart: unless-stopped
+
+  # Optional Offline Vector Basemaps (.pmtiles):
+  # Mount a host directory containing *.pmtiles to both `meshmaps-ui` (/pmtiles_check:ro)
+  # and `meshmaps-tiles` (/tiles:ro), then run: docker compose -f docker-compose.ghcr.yml --profile offline-tiles up -d
+  meshmaps-tiles:
+    image: ghcr.io/maplibre/martin:latest
+    container_name: meshmaps-tiles
+    profiles: ["offline-tiles"]
+    restart: unless-stopped
+    volumes:
+      - meshmaps_pmtiles:/tiles:ro
+    command: ["/tiles"]
+
+volumes:
+  meshmaps_data:
+  meshmaps_pmtiles:
+  meshmaps_tile_cache:

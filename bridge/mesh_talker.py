@@ -33,13 +33,15 @@ try:
             self.bluetooth_address_type = addr_type
             self.raw_signal_strength_in_dbm = -60
             self.advertisement = None
+            self.adv = self
+            self.scan = None
 
     def _make_winrt_ble_device(mac_str, name_str, addr_u64, addr_type):
         mock_args = _MockWinRTAdvArgs(addr_u64, addr_type)
         details_obj = mock_args
         try:
             from bleak.backends.winrt import scanner as _wsc
-            raw_cls = getattr(_wsc, "_RawAdvData", None)
+            raw_cls = getattr(_wsc, "RawAdvData", None) or getattr(_wsc, "_RawAdvData", None)
             if raw_cls is not None:
                 details_obj = raw_cls(mock_args, None)
         except Exception:
@@ -2192,7 +2194,7 @@ class CleanBLE(mb.BLEInterface):
         for attempt in (1, 2):
             if self._cancelled():
                 raise InterruptedError("Switched")
-            _open_ble_window(20.0)
+            _open_ble_window(35.0)
             with lock:
                 syncing.update({"addr": addr, "name": self._label, "packets": 0, "phase": "Opening GATT", "cached": self._use_fast_cache})
                 _refresh_status_locked()

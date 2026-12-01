@@ -44,7 +44,21 @@ You only need **Docker Desktop** installed before running MeshMaps:
 
 ---
 
-### Linux & macOS
+### Quick Deploy via Prebuilt `ghcr.io` Image (Docker / Portainer / CasaOS)
+
+Prebuilt multi-arch images (`linux/amd64` and `linux/arm64` / Raspberry Pi) are published to GitHub Container Registry—no repo clone or local build required:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Prymz1/MeshMaps/main/docker-compose.ghcr.yml -o docker-compose.yml
+docker compose up -d
+```
+
+* **Portainer / CasaOS / Unraid:** Paste the contents of [`docker-compose.ghcr.yml`](docker-compose.ghcr.yml) directly into a new Stack and deploy, then open **`http://<HOST_IP>:8513`**.
+* **Radio Support in Standalone Docker:** **Wi-Fi / TCP (`:4403`)** works out of the box; for **Linux USB Serial**, uncomment `devices:` (`/dev/ttyACM0` or `/dev/ttyUSB0`) in `docker-compose.ghcr.yml`; for **Windows Bluetooth LE**, use the `Start-MeshMaps.bat` setup above (Docker Desktop WSL2 lacks native Windows BLE passthrough).
+
+---
+
+### Linux & macOS (Build from Source)
 
 1. Clone the repository and enter the folder:
    ```bash
@@ -124,7 +138,8 @@ MeshMaps/
 ├── Start-MeshMaps.bat        # 1-click Windows launcher (Host BLE + Docker stack)
 ├── Stop-MeshMaps.bat         # Cleanly stops Docker containers & Windows host bridge
 ├── start-meshmaps.sh         # Linux / macOS launcher
-├── docker-compose.yml        # Multi-container stack definition
+├── docker-compose.yml        # Local build stack definition
+├── docker-compose.ghcr.yml   # Standalone prebuilt GHCR stack (Portainer / CasaOS / Pi)
 ├── bridge/                   # BLE/USB/TCP radio switcher, PIN pairing & RAM cache
 ├── rf-engine/                # 906.875 MHz DEM terrain & Fresnel LOS solver
 ├── ui/                       # MapLibre RF map, Connectedness HUD & workspace shell

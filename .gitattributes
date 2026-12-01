@@ -1,7 +1,9 @@
 .gitattributes text eol=lf
 .gitignore text eol=lf
+.dockerignore text eol=lf
 .env.example text eol=lf
 Dockerfile text eol=lf
+Dockerfile* text eol=lf
 *.template text eol=lf
 *.sh text eol=lf
 *.py text eol=lf

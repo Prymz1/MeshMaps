@@ -2,7 +2,10 @@ name: meshmaps
 
 services:
   meshmaps-ui:
-    image: nginx:alpine
+    build:
+      context: .
+      dockerfile: nginx/Dockerfile
+    image: meshmaps-ui:local
     container_name: meshmaps-ui
     restart: unless-stopped
     ports:
