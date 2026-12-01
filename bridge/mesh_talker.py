@@ -2504,6 +2504,21 @@ class AutoTraceRunner:
                     continue
                 with self._lock:
                     self.cur_target = None
+                # If this was the final target of an Auto-Trace sweep, mark complete immediately (skip 34s post-sweep cooldown!)
+                if en and not has_manual and self.mode != "continuous":
+                    with lock:
+                        _s_fin = sessions.get(active_addr)
+                        _if_fin = _s_fin["iface"] if _s_fin else None
+                    _my_fin = (_if_fin.getMyNodeInfo() or {}).get("num") if (_if_fin and hasattr(_if_fin, "getMyNodeInfo")) else None
+                    if _my_fin:
+                        _nxt_cand, _tot_lv = self._pick_next_auto(_my_fin)
+                        if _nxt_cand is None:
+                            with self._lock:
+                                self.enabled = False
+                                self.state = "complete"
+                            _st_fin = self.status()
+                            print(f"[{ts()}] [AUTO-TRACE] Sweep complete! Reachable={_st_fin['tracedOk']} | No Connection={_st_fin['failedCount']} (of {_tot_lv} live nodes)", flush=True)
+                            continue
 
             if not en and not has_manual:
                 with self._lock:

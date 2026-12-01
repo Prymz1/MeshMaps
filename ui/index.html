@@ -855,8 +855,9 @@
 
 
   <script src="./lib/maplibre-gl.js"></script>
-  <script src="/meshmaps-pathing.js?v=20261129_205807"></script>
-  <script src="/trace-history.js?v=20261129_123747"></script>
+  <script src="/meshmaps-pathing.js?v=20261130_220208"></script>
+  <script src="/trace-history.js?v=20261130_220208"></script>
+  <script src="/relay-planner.js?v=20261130_222849"></script>
   <script>
     let map, srcKey, profile = 'car', startPt = null, endPt = null, startMk = null, endMk = null;
     let terrainKey = null, satKey = null, nyHiKey = null, nauticalKeys = [], baseFillIds = [];
@@ -1045,6 +1046,17 @@
         window.__mmPastTraceIsolated = Boolean(iso);
         const showLivePaths = Boolean(pathsOn && !window.__mmPastTraceIsolated);
         PATH_LAYER_IDS.forEach(id => setVis(id, showLivePaths));
+        if (typeof renderNodeBars === 'function') renderNodeBars();
+      },
+      setPastTraceContext: function (ctx) {
+        window.__mmPastTraceCtx = ctx || null;
+        if (typeof renderNodeBars === 'function') renderNodeBars();
+        if (window.MeshMapsPathing && typeof window.MeshMapsPathing.onLiveTopologyUpdated === 'function') {
+          window.MeshMapsPathing.onLiveTopologyUpdated();
+        }
+      },
+      getPastTraceContext: function () {
+        return window.__mmPastTraceCtx || null;
       },
       shortLabel: function (id, m) { return typeof shortLabelFor === 'function' ? shortLabelFor(id, m) : id; },
       getSnapshot: function () {
@@ -1100,17 +1112,21 @@
       }
     };
 
-    // Fast 2s live traceroute watcher whenever a probe or Auto-Trace sweep is active
+    // Fast 2s live traceroute watcher whenever a probe or Auto-Trace sweep is active (+ trailing refresh on finish)
+    let _wasSweepOrProbeActive = false;
     setInterval(() => {
       let hasActiveProbe = false;
       for (const rt of computedRoutes.values()) {
-        if (rt && rt.mode === 'probing') { hasActiveProbe = true; break; }
+        if (rt && (rt.mode === 'pending' || rt.mode === 'probing')) { hasActiveProbe = true; break; }
       }
+      if (window.__mmActiveProbingNodeIds && window.__mmActiveProbingNodeIds.size > 0) hasActiveProbe = true;
       const atBtn = document.getElementById('btnAutoTrace');
       const sweepRunning = Boolean(atBtn && /stop/i.test(atBtn.textContent || ''));
-      if ((hasActiveProbe || sweepRunning) && typeof loadMeshTraces === 'function') {
+      const nowActive = Boolean(hasActiveProbe || sweepRunning);
+      if ((nowActive || _wasSweepOrProbeActive) && typeof loadMeshTraces === 'function') {
         loadMeshTraces();
       }
+      _wasSweepOrProbeActive = nowActive;
     }, 2000);
 /* MESHMAPS_LOS_KING_V3_END */
 /* MESHMAPS_RADIO_SWITCH_SYNC_START */
@@ -1370,22 +1386,19 @@
     }
 
     function _mmGetActiveProbeTarget() {
-      const domLbl = _mmDetectDomProbingLabel();
-      if (domLbl) {
-        if (window.__mmInFlightHttpProbe && (Date.now() - window.__mmInFlightHttpProbe.ts < 65000)) {
-          const byHttp = _mmResolveNodeRef(window.__mmInFlightHttpProbe.ref);
-          if (byHttp) return byHttp;
+      // Strictly check live backend autoTraceState & in-flight HTTP manual probes first; never trust stale DOM text when idle/complete!
+      if (typeof autoTraceState !== 'undefined' && autoTraceState) {
+        if (autoTraceState.state === 'probing' && (autoTraceState.currentTargetId || autoTraceState.currentTargetName)) {
+          const byAt = _mmResolveNodeRef(autoTraceState.currentTargetId || autoTraceState.currentTargetName);
+          if (byAt) return byAt;
         }
-        const byDom = _mmResolveNodeRef(domLbl);
-        if (byDom) return byDom;
+        if (autoTraceState.state !== 'probing' && !window.__mmInFlightHttpProbe) {
+          return null;
+        }
       }
       if (window.__mmInFlightHttpProbe && (Date.now() - window.__mmInFlightHttpProbe.ts < 45000)) {
         const byHttp = _mmResolveNodeRef(window.__mmInFlightHttpProbe.ref);
         if (byHttp) return byHttp;
-      }
-      if (window.__mmApiReportedProbe && _mmIsStopButtonActive()) {
-        const byApi = _mmResolveNodeRef(window.__mmApiReportedProbe);
-        if (byApi) return byApi;
       }
       return null;
     }
@@ -2471,10 +2484,15 @@
         }
         if (chain.length < 2) return [];
 
-        // Never draw routes through hidden nodes when viewing all visible routes
+        // For confirmed traced routes, bridge cleanly across visible GPS hops; for assumed/failed routes, require all hops visible
         if (!isSel) {
-          const allVis = chain.every(id => id === originId || visibleRenderedNodeIds.has(id));
-          if (!allVis) return [];
+          if (mode === 'traced' || mode === 'severed') {
+            chain = chain.filter(id => id === originId || visibleRenderedNodeIds.has(id));
+            if (chain.length < 2) return [];
+          } else {
+            const allVis = chain.every(id => id === originId || visibleRenderedNodeIds.has(id));
+            if (!allVis) return [];
+          }
         }
 
         let pType = 'assumed';
@@ -2710,6 +2728,19 @@
         if (t0 && t0.from === originNode._id && typeof t0.updated === 'number' && t0.updated > _latestOriginTraceTs) {
           _latestOriginTraceTs = t0.updated;
         }
+      });
+      // Mark any node that actively answered or relayed a recent confirmed traceroute as RF-live so silent routers never break multi-hop paths!
+      Object.values(latestTraces || {}).forEach(t0 => {
+        if (!t0 || t0.from !== originNode._id || t0.status !== 'traced' || !Array.isArray(t0.path) || t0.path.length < 2) return;
+        if (t0.updated && ((nowSec - t0.updated) > _finiteWin || (_latestOriginTraceTs > 0 && (_latestOriginTraceTs - t0.updated) > 7200))) return;
+        t0.path.forEach(pid => {
+          const hopNd = byId.get(pid);
+          if (hopNd && !hopNd._live) {
+            hopNd._live = true;
+            hopNd._rfProvenLive = true;
+            if (!liveNodes.includes(hopNd)) liveNodes.push(hopNd);
+          }
+        });
       });
 
       Object.values(latestTraces || {}).forEach(tr => {
@@ -3453,24 +3484,56 @@
       const hideOff = document.getElementById('chkHideOff').checked;
       const seen = new Set();
 
-      latestNodes.forEach(n => {
+      const _ptCtx = window.__mmPastTraceCtx || null;
+      const _ptNodeIds = (_ptCtx && _ptCtx.nodeIds instanceof Set) ? _ptCtx.nodeIds : null;
+      const _ptKingIds = (_ptCtx && _ptCtx.kingIds instanceof Set) ? _ptCtx.kingIds : null;
+      const _ptIsolated = Boolean(_ptNodeIds && window.__mmPastTraceIsolated);
+
+      // Merge live latestNodes with any historical trace/sweep nodes missing from the current radio's DB
+      const _nodesToRender = Array.isArray(latestNodes) ? latestNodes.slice() : [];
+      if (_ptCtx && Array.isArray(_ptCtx.fallbackNodes) && _ptCtx.fallbackNodes.length > 0) {
+        const _haveLower = new Set();
+        _nodesToRender.forEach(ln => {
+          if (ln && ln.id && typeof ln.lat === 'number' && typeof ln.lon === 'number' && !(ln.lat === 0 && ln.lon === 0)) {
+            _haveLower.add(String(ln.id).toLowerCase());
+          }
+        });
+        _ptCtx.fallbackNodes.forEach(fn => {
+          if (fn && fn.id && !_haveLower.has(String(fn.id).toLowerCase())) {
+            _haveLower.add(String(fn.id).toLowerCase());
+            _nodesToRender.push(fn);
+          }
+        });
+      }
+
+      _nodesToRender.forEach(n => {
         if (typeof n.lat !== 'number' || typeof n.lon !== 'number' || (n.lat === 0 && n.lon === 0)) return;
         const key = n.id || `${n.lat.toFixed(5)},${n.lon.toFixed(5)}`;
+        const keyLow = String(key).toLowerCase();
         n._id = key;
-        n._live = isNodeLive(n, nowSec, winSec);
+        const _inPastTrace = Boolean(_ptNodeIds && (_ptNodeIds.has(key) || _ptNodeIds.has(keyLow)));
+        const _inPastKing = Boolean(_ptKingIds && (_ptKingIds.has(key) || _ptKingIds.has(keyLow)));
+        n._live = isNodeLive(n, nowSec, winSec) || _inPastTrace || Boolean(n._rfProvenLive && window.__mmActiveTracedNodeIds && window.__mmActiveTracedNodeIds.has(key));
+
+        // When Isolate is checked on an active Past Trace / Sweep, show ONLY the nodes participating in that trace/sweep
+        if (_ptIsolated && !_inPastTrace) return;
+
         const _kingStrict = (typeof kingOnly !== 'undefined' && kingOnly);
-        if (_kingStrict && !kingNodesMap.has(key)) return;
-        if (!_kingStrict && hideOff && !n._live) return;
+        const _effectiveKing = Boolean(_ptNodeIds ? _inPastKing : kingNodesMap.has(key));
+        if (_kingStrict && !_effectiveKing) return;
+        if (!_kingStrict && hideOff && !n._live && !_inPastTrace) return;
         const rtCheck = computedRoutes.get(key);
         const _selRtChain = (typeof selectedRouteOnly !== 'undefined' && selectedRouteOnly && typeof selectedNodeId !== 'undefined' && selectedNodeId && computedRoutes.has(selectedNodeId))
           ? new Set(((computedRoutes.get(selectedNodeId).pathIds) || []).concat((computedRoutes.get(selectedNodeId).gpsPathIds) || [selectedNodeId]))
           : null;
-        const isTracedNode = _selRtChain
-          ? Boolean(n.isLocalActive || _selRtChain.has(key))
-          : Boolean(n.isLocalActive || (window.__mmActiveTracedNodeIds && window.__mmHasTracedOrProbing(key)));
+        const isTracedNode = _ptNodeIds
+          ? _inPastTrace
+          : (_selRtChain
+              ? Boolean(n.isLocalActive || _selRtChain.has(key))
+              : Boolean(n.isLocalActive || (window.__mmActiveTracedNodeIds && window.__mmHasTracedOrProbing(key))));
         const losRec = estLosMap.get(key);
-        const isLosReachable = Boolean(n.isLocalActive || !estLosReady || (losRec && (losRec.status === 'clear' || losRec.status === 'graze')));
-        if (estLosOn && estLosReady && !n.isLocalActive && losRec && losRec.status === 'blocked') {
+        const isLosReachable = Boolean(n.isLocalActive || _inPastTrace || !estLosReady || (losRec && (losRec.status === 'clear' || losRec.status === 'graze')));
+        if (estLosOn && estLosReady && !n.isLocalActive && !_inPastTrace && losRec && losRec.status === 'blocked') {
           _losRenderStats.blocked++;
         }
         if (!_kingStrict) {
@@ -3481,9 +3544,9 @@
           } else if (tracedOnly) {
             if (!isTracedNode) return;
           }
-          if (_nomadIsLiveOnly() && !n._live && !n.isLocalActive) return;
+          if (_nomadIsLiveOnly() && !n._live && !n.isLocalActive && !_inPastTrace) return;
         }
-        if (!_kingStrict && _isClusterMode) {
+        if (!_kingStrict && _isClusterMode && !_inPastTrace) {
           if (Number.isFinite(n.lat) && Number.isFinite(n.lon)) {
             _clusterCandidates.push({
               node: n,
@@ -3502,7 +3565,7 @@
         seen.add(key);
         const isSel = (selectedNodeId === key);
         const rt = computedRoutes.get(key);
-        const isKing = Boolean(kingsOn && kingNodesMap.has(key));
+        const isKing = Boolean(kingsOn && (_ptNodeIds ? _inPastKing : kingNodesMap.has(key)));
         const isFailed = Boolean(n._live && rt && rt.mode === 'failed');
         const isPending = Boolean(n._live && rt && rt.mode === 'pending');
         const rCls = roleClass(n, n._live);
@@ -3642,8 +3705,17 @@
         pmTxt.innerHTML = `Monitoring ${at.done}/${at.total} &middot; ${tally}`;
       } else if (at.state === 'complete' || (at.done > 0 && !at.enabled)) {
         stEl.innerHTML = `Verified ${at.done}/${at.total} live &middot; ${tally}`;
+        pmTxt.innerHTML = `Verified ${at.done}/${at.total} &middot; ${tally}`;
       } else {
-        stEl.textContent = `Idle — ${at.total || 0} live nodes ready to test`;
+        stEl.textContent = `Idle \u2014 ${at.total || 0} live nodes ready to test`;
+        pmTxt.textContent = '';
+      }
+      if (at.state !== 'probing') {
+        window.__mmApiReportedProbe = '';
+        if (window.__mmActiveProbingTargetId || (window.__mmActiveProbingNodeIds && window.__mmActiveProbingNodeIds.size > 0)) {
+          if (typeof window.__mmSyncActiveProbingRoute === 'function') window.__mmSyncActiveProbingRoute(true);
+          if (typeof loadMeshTraces === 'function') loadMeshTraces();
+        }
       }
     }
 
@@ -3982,6 +4054,16 @@
       document.getElementById('summary').style.display = 'none';
       document.getElementById('steps').innerHTML = '';
     }
+
+    window.__mmRouteToPlannerSite = function (destLat, destLon, labelTxt) {
+      const navCard = document.getElementById('mmSecNav');
+      if (navCard) navCard.classList.remove('collapsed');
+      const refOrig = myGpsPt || (localRadioGps && { lat: localRadioGps.lat, lng: localRadioGps.lon }) || (typeof getReferenceOrigin === 'function' && getReferenceOrigin() ? { lat: getReferenceOrigin().lat, lng: getReferenceOrigin().lon } : null);
+      if (!startPt && refOrig && typeof refOrig.lat === 'number' && typeof refOrig.lng === 'number') {
+        setPoint('start', { lat: refOrig.lat, lng: refOrig.lng }, 'Active Radio / My GPS');
+      }
+      setPoint('end', { lat: destLat, lng: destLon }, labelTxt || `${destLat.toFixed(5)}, ${destLon.toFixed(5)}`);
+    };
 
     async function calcRoute() {
       const navCard = document.getElementById('mmSecNav');

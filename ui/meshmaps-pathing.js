@@ -172,6 +172,72 @@
     var snap = (topoApi && typeof topoApi.getSnapshot === "function") ? topoApi.getSnapshot() : null;
     var api = uiState.apiData;
     var tracesReady = Boolean(uiState.bootSettled || (snap && snap.hasTraceStore));
+    var pastCtx = (topoApi && typeof topoApi.getPastTraceContext === "function") ? topoApi.getPastTraceContext() : (window.__mmPastTraceCtx || null);
+    if (pastCtx && Array.isArray(pastCtx.traces) && pastCtx.traces.length > 0) {
+      var pDropped = (snap && snap.dropped) ? snap.dropped : new Set();
+      var dedupByDest = new Map();
+      pastCtx.traces.forEach(function (tr) {
+        var pIds = (tr.path || []).map(function (x) { return String(x); });
+        if (pIds.length < 2) return;
+        var dst = pIds[pIds.length - 1];
+        dedupByDest.set(dst, {
+          to: dst,
+          mode: "traced",
+          pathIds: pIds,
+          gpsPathIds: pIds,
+          hops: typeof tr.hops === "number" ? tr.hops : Math.max(0, pIds.length - 2),
+          snrs: Array.isArray(tr.snrs) ? tr.snrs : []
+        });
+      });
+      var histRoutes = Array.from(dedupByDest.values());
+      var swMeta = pastCtx.sweep || null;
+      var swConn = (swMeta && swMeta.connectedness) ? swMeta.connectedness : null;
+      var histProbed = swMeta ? Math.max(Number(swMeta.probed_count || 0), histRoutes.length) : histRoutes.length;
+      var histFailed = Math.max(0, histProbed - histRoutes.length);
+      var histLive = swMeta ? Math.max(Number(swMeta.total_targets || 0), histProbed, histRoutes.length) : histRoutes.length;
+      var histKings = Array.isArray(pastCtx.kingsList) ? pastCtx.kingsList : [];
+
+      var pCurEval = scoreFromRoutes(histRoutes, histFailed, histLive, histKings, pDropped);
+      var pBaseEval = pDropped.size > 0 ? scoreFromRoutes(histRoutes, histFailed, histLive, histKings, new Set()) : pCurEval;
+
+      var finalScore = (pDropped.size === 0 && swConn && typeof swConn.score === "number") ? swConn.score : pCurEval.score;
+      var pPal = paletteFor(finalScore, pCurEval.unverified);
+      var pPillars = (pDropped.size === 0 && swConn && swConn.pillars) ? {
+        reach: Number(swConn.pillars.reachability || pCurEval.pillars.reach),
+        qual: Number(swConn.pillars.link_quality || pCurEval.pillars.qual),
+        spof: Number(swConn.pillars.spof_resilience || pCurEval.pillars.spof),
+        hops: Number(swConn.pillars.hop_efficiency || pCurEval.pillars.hops),
+        king: Number(swConn.pillars.king_backbone || pCurEval.pillars.king)
+      } : pCurEval.pillars;
+
+      var pActiveKings = histKings.filter(function (k) { return !pDropped.has(k.id); }).length;
+      var radioTag = pastCtx.radio || (swConn && swConn.radio) || (pastCtx.originId ? String(pastCtx.originId).slice(-4) : "Saved Radio");
+      return {
+        isHistorical: true,
+        historicalLabel: pastCtx.isSweep ? "Sweep Connectedness" : "Trace Connectedness",
+        unverified: pCurEval.unverified,
+        score: finalScore,
+        spofDelta: pDropped.size > 0 ? (pCurEval.score - pBaseEval.score) : 0,
+        tier: pPal.tier,
+        color: pPal.color,
+        tierBg: pPal.bg,
+        kings: histKings,
+        totalKings: histKings.length,
+        activeKingCount: pActiveKings,
+        tracedNodes: pCurEval.activeTraced,
+        totalTracedNodes: pCurEval.tracedNodes,
+        severedRoutes: pCurEval.severedRoutes,
+        probedNodes: pCurEval.probedNodes,
+        liveNodes: pCurEval.liveNodes,
+        provenHops: pCurEval.provenHops,
+        avgSnr: pCurEval.avgSnr,
+        meanHops: pCurEval.meanHops,
+        activeRadio: radioTag + (pastCtx.isSweep ? " (Sweep)" : " (Trace)"),
+        dropped: pDropped,
+        pillars: pPillars
+      };
+    }
+
 
     if (snap && snap.originId && snap.routes && snap.routes.size > 0 && (tracesReady || !api || Number(api.probed_nodes || 0) === 0)) {
       var dropped = snap.dropped || new Set();
@@ -381,7 +447,7 @@
     }
 
     var snrHopStr = (rep.avgSnr != null ? (rep.avgSnr + ' dB') : 'n/a') + ' \u00B7 ' + rep.meanHops + ' hops';
-    var sweepStr = rep.probedNodes + ' / ' + rep.liveNodes + ' live probed';
+    var sweepStr = rep.probedNodes + ' / ' + rep.liveNodes + (rep.isHistorical ? ' sweep probed' : ' live probed');
 
     var kingRowsHtml = "";
     if (rep.kings.length > 0) {
@@ -407,7 +473,7 @@
       '<div class="mm-conn-hdr" id="mmConnHdr" title="Click to expand/collapse Auto-Trace Connectedness &amp; KING Relays">' +
         '<div class="mm-conn-lhs">' +
           '<span class="mm-conn-dot" style="background:' + rep.color + ';box-shadow:0 0 8px ' + rep.color + ';"></span>' +
-          '<span class="mm-conn-title">Mesh Connectedness</span>' +
+          '<span class="mm-conn-title">' + (rep.isHistorical ? esc(rep.historicalLabel) : 'Mesh Connectedness') + '</span>' +
         '</div>' +
         '<div class="mm-conn-rhs">' +
           (rep.spofDelta < 0 ? ('<span class="mm-conn-delta" title="SPOF What-If score impact">' + rep.spofDelta + '</span>') : '') +

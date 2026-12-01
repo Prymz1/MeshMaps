@@ -676,6 +676,10 @@ def run_once(last_hash):
     print(f"[RF] Solved {len(valid)} nodes (DEM={dem_ok}, 3D_Bldg_Tiles={total_bldg_tiles}) in {time.time() - t0:.1f}s", flush=True)
     return cur_hash
 
+
+import sys as _mm_sys, relay_planner as _mm_relay_planner
+_mm_relay_planner.start_background_server(_mm_sys.modules[__name__])
+
 def main():
     print("[RF] Starting MeshMaps Topo + 3D Building Street-Level RF Engine (906.875 MHz)...", flush=True)
     if os.path.exists(OUT_PATH):

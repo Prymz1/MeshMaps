@@ -14,6 +14,7 @@
     activeMapKey: null,     // id of currently mapped trace or sweep
     activeMapTraces: [],    // traces currently rendered on map
     activeMapTitle: "",
+    activeSweepMeta: null,
     isolateRoute: true,
     hoveredDest: null
   };
@@ -61,6 +62,106 @@
       } catch (e) {}
     }
     return fallbackShort || String(nodeId || "").slice(-4);
+  }
+
+  function scoreColor(sc) {
+    if (sc >= 85) return "#10b981";
+    if (sc >= 70) return "#22d3ee";
+    if (sc >= 50) return "#f59e0b";
+    if (sc >= 30) return "#f97316";
+    return "#ef4444";
+  }
+
+  function buildPastTraceContext(key, tracesList, sweepMeta, titleText) {
+    if (!key || !Array.isArray(tracesList) || !tracesList.length) return null;
+    var nodeIds = new Set();
+    var fallbackMap = new Map();
+    var relayDownstream = new Map();
+    var totalMulti = 0;
+    var originId = "";
+
+    tracesList.forEach(function (tr) {
+      var ids = tr.path || [];
+      var lbls = tr.path_labels || [];
+      var coords = tr.path_coords || [];
+      if (ids.length >= 2 && !originId) originId = String(ids[0]);
+      var destId = ids.length >= 2 ? String(ids[ids.length - 1]) : "";
+      if (ids.length >= 3) totalMulti++;
+
+      for (var i = 0; i < ids.length; i++) {
+        var rawId = String(ids[i] || "").trim();
+        if (!rawId) continue;
+        nodeIds.add(rawId);
+        nodeIds.add(rawId.toLowerCase());
+        if (ids.length >= 3 && i > 0 && i < ids.length - 1 && rawId !== originId && rawId !== destId) {
+          var lowM = rawId.toLowerCase();
+          if (!relayDownstream.has(lowM)) relayDownstream.set(lowM, { id: rawId, label: lbls[i] || rawId.slice(-4), dests: new Set() });
+          relayDownstream.get(lowM).dests.add(destId.toLowerCase());
+        }
+        var pt = Array.isArray(coords[i]) && coords[i].length >= 2 ? coords[i] : null;
+        if (pt && typeof pt[0] === "number" && typeof pt[1] === "number" && !fallbackMap.has(rawId.toLowerCase())) {
+          var sh = lbls[i] || rawId.slice(-4);
+          var fullNm = sh;
+          if (i === 0 && tr.origin_name) fullNm = tr.origin_name;
+          else if (i === ids.length - 1 && tr.dest_name) fullNm = tr.dest_name;
+          fallbackMap.set(rawId.toLowerCase(), {
+            id: rawId,
+            shortName: sh,
+            name: fullNm,
+            lon: pt[0],
+            lat: pt[1],
+            role: i === 0 ? "CLIENT" : (i < ids.length - 1 ? "ROUTER" : "CLIENT"),
+            lastHeard: tr.ts || Math.floor(Date.now() / 1000),
+            hopsAway: i === 0 ? 0 : Math.max(0, i - 1),
+            snr: Array.isArray(tr.snrs) && tr.snrs.length ? tr.snrs[Math.min(i - 1, tr.snrs.length - 1)] : null,
+            isPastTraceFallback: true
+          });
+        }
+      }
+    });
+
+    var kingIds = new Set();
+    var kingsList = [];
+    if (sweepMeta && sweepMeta.connectedness && Array.isArray(sweepMeta.connectedness.king_nodes)) {
+      sweepMeta.connectedness.king_nodes.forEach(function (k) {
+        if (k && k.id) {
+          kingIds.add(String(k.id));
+          kingIds.add(String(k.id).toLowerCase());
+          kingsList.push({
+            id: k.id,
+            label: k.short || k.name || String(k.id).slice(-4),
+            fullName: k.name || k.short || k.id,
+            count: k.count || 0,
+            sharePct: k.share_pct || 0
+          });
+        }
+      });
+    } else if (totalMulti > 0) {
+      relayDownstream.forEach(function (entry, lowId) {
+        var cnt = entry.dests.size;
+        var pct = Math.round((cnt / totalMulti) * 100);
+        if (cnt >= 2 || (totalMulti <= 3 && cnt >= 1 && pct >= 34)) {
+          kingIds.add(entry.id);
+          kingIds.add(lowId);
+          kingsList.push({ id: entry.id, label: entry.label, fullName: entry.label, count: cnt, sharePct: pct });
+        }
+      });
+      kingsList.sort(function (a, b) { return (b.count - a.count) || (b.sharePct - a.sharePct); });
+    }
+
+    return {
+      key: key,
+      isSweep: String(key).indexOf("sw:") === 0,
+      title: titleText || "Past Trace",
+      originId: originId,
+      radio: (sweepMeta && sweepMeta.radio) || (tracesList[0] && tracesList[0].radio) || "",
+      traces: tracesList,
+      sweep: sweepMeta || null,
+      nodeIds: nodeIds,
+      kingIds: kingIds,
+      kingsList: kingsList,
+      fallbackNodes: Array.from(fallbackMap.values())
+    };
   }
 
   function buildTraceGeometryFeatures(tracesList) {
@@ -191,7 +292,7 @@
     }
   }
 
-  function highlightTracesOnMap(key, tracesList, titleText) {
+  function highlightTracesOnMap(key, tracesList, titleText, sweepMeta) {
     // Clicking the same active trace/sweep toggles it OFF
     if (state.activeMapKey === key) {
       clearMapHighlight();
@@ -209,12 +310,26 @@
       chk.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
+    if (!sweepMeta && String(key).indexOf("sw:") === 0) {
+      var swIdLookup = String(key).slice(3);
+      sweepMeta = (state.data.sweeps || []).find(function (s) { return s.id === swIdLookup; }) || null;
+    }
+
     var built = buildTraceGeometryFeatures(tracesList);
     map.getSource("mm-past-trace-src").setData({ type: "FeatureCollection", features: built.features });
 
     state.activeMapKey = key;
     state.activeMapTraces = tracesList || [];
-    state.activeMapTitle = titleText || "Past Trace";
+    state.activeSweepMeta = sweepMeta || null;
+    var scoreSuffix = (sweepMeta && typeof sweepMeta.score === "number")
+      ? (" \u00B7 Score " + sweepMeta.score + "/100 (" + (sweepMeta.tier || "") + ")")
+      : "";
+    state.activeMapTitle = (titleText || "Past Trace") + scoreSuffix;
+
+    var api = window.MeshMapsTopologyAPI;
+    if (api && typeof api.setPastTraceContext === "function") {
+      api.setPastTraceContext(buildPastTraceContext(key, state.activeMapTraces, state.activeSweepMeta, titleText));
+    }
 
     if (built.boundsPts.length >= 2 && window.maplibregl && window.maplibregl.LngLatBounds) {
       var b = new window.maplibregl.LngLatBounds(built.boundsPts[0], built.boundsPts[0]);
@@ -235,6 +350,11 @@
     state.activeMapKey = null;
     state.activeMapTraces = [];
     state.activeMapTitle = "";
+    state.activeSweepMeta = null;
+    var api = window.MeshMapsTopologyAPI;
+    if (api && typeof api.setPastTraceContext === "function") {
+      api.setPastTraceContext(null);
+    }
     var map = getMapInstance();
     if (map && map.getSource && map.getSource("mm-past-trace-src")) {
       map.getSource("mm-past-trace-src").setData({ type: "FeatureCollection", features: [] });
@@ -693,12 +813,19 @@
       listEl.innerHTML = sweeps.map(function (sw) {
         var mins = Math.max(1, Math.round((sw.duration_sec || 60) / 60));
         var isSwMapped = state.activeMapKey === ("sw:" + sw.id);
+        var conn = sw.connectedness || null;
+        var scBadge = "";
+        if (conn && typeof conn.score === "number") {
+          var sCol = scoreColor(conn.score);
+          var kBadge = conn.king_count > 0 ? (' \u00B7 <span style="color:#fde68a;">\uD83D\uDC51 ' + conn.king_count + ' King' + (conn.king_count === 1 ? '' : 's') + '</span>') : '';
+          scBadge = ' \u00B7 <span style="display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:800;border:1px solid ' + sCol + '66;color:' + sCol + ';background:rgba(15,23,42,0.7);">' + conn.score + '/100 ' + (conn.tier || '') + '</span>' + kBadge;
+        }
         return '<div class="mm-pt-row' + (isSwMapped ? ' mapped' : '') + '" data-open-sw="' + sw.id + '">' +
           '<div>' +
-            '<div style="font-weight:700;color:#f8fafc;">\uD83E\uDDED Completed Auto-Trace Sweep \u00B7 <span style="color:#34d399;">' + sw.success_count + ' Successful Route' + (sw.success_count === 1 ? '' : 's') + '</span></div>' +
-            '<div style="font-size:11px;color:#94a3b8;margin-top:2px;">' + fmtDateTime(sw.started_at) + ' (' + mins + 'm) \u00B7 Mode: ' + (sw.mode || 'untraced') + (sw.radio ? (' \u00B7 Radio: ' + sw.radio) : '') + '</div>' +
+            '<div style="font-weight:700;color:#f8fafc;display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>\uD83E\uDDED Completed Auto-Trace Sweep \u00B7 <span style="color:#34d399;">' + sw.success_count + ' Successful Route' + (sw.success_count === 1 ? '' : 's') + '</span></span>' + scBadge + '</div>' +
+            '<div style="font-size:11px;color:#94a3b8;margin-top:2px;">' + fmtDateTime(sw.started_at) + ' (' + mins + 'm) \u00B7 Mode: ' + (sw.mode || 'untraced') + (sw.radio ? (' \u00B7 Radio: ' + sw.radio) : '') + (sw.probed_count ? (' \u00B7 Probed: ' + sw.probed_count) : '') + (conn && conn.avg_snr != null ? (' \u00B7 Avg SNR: ' + conn.avg_snr + ' dB') : '') + '</div>' +
           '</div>' +
-          '<div style="display:flex;gap:6px;">' +
+          '<div style="display:flex;gap:6px;align-items:center;">' +
             '<button class="mm-pt-btn-sm" data-map-sw="' + sw.id + '">' + (isSwMapped ? '\u2715 Hide Sweep' : '\uD83D\uDDFA\uFE0F Map Sweep') + '</button>' +
             '<button class="mm-pt-btn-sm">Inspect \u2192</button>' +
           '</div>' +
@@ -710,8 +837,9 @@
         mapSwBtns[m].onclick = function (ev) {
           ev.stopPropagation();
           var swid = this.getAttribute("data-map-sw");
+          var swObj = (state.data.sweeps || []).find(function (s) { return s.id === swid; }) || null;
           var swTraces = (state.data.traces || []).filter(function (t) { return t.sweep_id === swid; });
-          highlightTracesOnMap("sw:" + swid, swTraces, "Auto-Trace Sweep (" + swTraces.length + " routes)");
+          highlightTracesOnMap("sw:" + swid, swTraces, "Auto-Trace Sweep (" + swTraces.length + " routes)", swObj);
         };
       }
       var openSwRows = listEl.querySelectorAll("[data-open-sw]");
@@ -762,7 +890,8 @@
     if (backBtn) backBtn.onclick = function () { state.selectedSweepId = null; renderModalContent(); };
     var mapAllBtn = document.getElementById("mm-pt-sw-mapall");
     if (mapAllBtn) mapAllBtn.onclick = function () {
-      highlightTracesOnMap("sw:" + state.selectedSweepId, traces, "Auto-Trace Sweep (" + traces.length + " routes)");
+      var swObj2 = (state.data.sweeps || []).find(function (s) { return s.id === state.selectedSweepId; }) || null;
+      highlightTracesOnMap("sw:" + state.selectedSweepId, traces, "Auto-Trace Sweep (" + traces.length + " routes)", swObj2);
     };
 
     var rowEls = listEl.querySelectorAll("[data-row-tr]");

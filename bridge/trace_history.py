@@ -220,6 +220,160 @@ def _enrich_path_metrics(path_ids, cat):
         dist_km += _haversine_km(gps_pts[i][0], gps_pts[i][1], gps_pts[i + 1][0], gps_pts[i + 1][1])
     return labels, names, coords, round(dist_km, 2)
 
+def _compute_sweep_connectedness(sw: dict, traces_by_id: dict, cat: dict) -> dict:
+    sw_traces = []
+    sw_id = sw.get("id")
+    for tid in (sw.get("trace_ids") or []):
+        if tid in traces_by_id:
+            sw_traces.append(traces_by_id[tid])
+    if not sw_traces and sw_id:
+        sw_traces = [t for t in traces_by_id.values() if t.get("sweep_id") == sw_id]
+
+    dedup = {}
+    origin_id = ""
+    for tr in sw_traces:
+        p_raw = tr.get("path") or []
+        norm_p = [str(x).strip().lower() for x in p_raw if str(x).strip()]
+        if len(norm_p) < 2:
+            continue
+        if not origin_id:
+            origin_id = norm_p[0]
+        dest = norm_p[-1]
+        if dest == origin_id:
+            continue
+        dedup[dest] = {
+            "to": dest,
+            "path": norm_p,
+            "hops": int(tr.get("hops")) if isinstance(tr.get("hops"), int) else max(0, len(norm_p) - 2),
+            "snrs": [float(s) for s in (tr.get("snrs") or []) if isinstance(s, (int, float))],
+            "labels": list(tr.get("path_labels") or []),
+        }
+
+    n_traced = len(dedup)
+    probed_raw = int(sw.get("probed_count") or 0)
+    targets_raw = int(sw.get("total_targets") or 0)
+    n_probed = max(probed_raw, n_traced)
+    n_failed = max(0, n_probed - n_traced)
+    n_live = max(targets_raw, n_probed, n_traced)
+
+    proven_edges = set()
+    all_snrs = []
+    hops_list = []
+    relay_downstream = {}
+    relay_labels = {}
+    total_multihop = 0
+
+    for to, rt in dedup.items():
+        p = rt["path"]
+        lbls = rt["labels"]
+        hops_list.append(rt["hops"])
+        all_snrs.extend(rt["snrs"])
+        for i in range(len(p) - 1):
+            a, b = p[i], p[i + 1]
+            if a != b:
+                proven_edges.add(tuple(sorted((a, b))))
+        if len(p) >= 3:
+            total_multihop += 1
+            for idx_m, mid in enumerate(p[1:-1], start=1):
+                if mid in (origin_id, to):
+                    continue
+                relay_downstream.setdefault(mid, set()).add(to)
+                if mid not in relay_labels and idx_m < len(lbls) and lbls[idx_m]:
+                    relay_labels[mid] = lbls[idx_m]
+
+    king_nodes = []
+    if total_multihop > 0:
+        for mid, dest_set in relay_downstream.items():
+            cnt = len(dest_set)
+            share_pct = int(round((cnt / float(total_multihop)) * 100.0))
+            if cnt >= 2 or (total_multihop <= 3 and cnt >= 1 and share_pct >= 34):
+                c_info = cat.get(mid) or {}
+                sh = c_info.get("short") or relay_labels.get(mid) or mid[-4:]
+                nm = c_info.get("name") or sh
+                king_nodes.append({
+                    "id": c_info.get("id") or mid,
+                    "short": sh,
+                    "name": nm,
+                    "count": cnt,
+                    "share_pct": share_pct,
+                })
+        king_nodes.sort(key=lambda x: (-x["count"], -x["share_pct"], x["short"]))
+
+    n_edges = len(proven_edges)
+    king_count = len(king_nodes)
+    avg_snr = round(sum(all_snrs) / len(all_snrs), 1) if all_snrs else None
+    mean_hops = round(sum(hops_list) / len(hops_list), 2) if hops_list else 0.0
+
+    if n_traced == 0:
+        pillars = {"reachability": 0.0, "link_quality": 0.0, "spof_resilience": 0.0, "hop_efficiency": 0.0, "king_backbone": 0.0}
+        score_int = 0
+        tier = "Unverified" if n_probed == 0 else "Isolated"
+    else:
+        conf = max(0.30, min(1.0, n_probed / float(min(8, max(1, n_live)))))
+        sweep_rate = n_traced / float(max(1, n_probed))
+        mesh_cov = min(1.0, n_traced / float(max(1, n_live)))
+        p_reach = round(30.0 * (0.55 * sweep_rate * conf + 0.45 * (mesh_cov ** 0.85)), 1)
+
+        snr_norm = max(0.2, min(1.0, ((avg_snr if avg_snr is not None else -6.5) + 18.0) / 22.0))
+        edge_rel = min(1.0, n_edges / float(max(1, n_traced)))
+        p_qual = round(20.0 * conf * (0.65 * snr_norm + 0.35 * edge_rel), 1)
+
+        if king_nodes and n_traced >= 2:
+            survs = sorted(max(0.0, (n_traced - k["count"]) / float(n_traced)) for k in king_nodes)
+            s_worst = survs[0]
+            s_avg = sum(survs[:3]) / float(min(3, len(survs)))
+        else:
+            s_worst, s_avg = 1.0, 1.0
+        p_spof = round(25.0 * conf * (0.65 * s_worst + 0.35 * s_avg), 1)
+
+        le3 = len([h for h in hops_list if h <= 3]) / float(max(1, len(hops_list)))
+        hop_eff = max(0.0, min(1.0, (4.5 - mean_hops) / 3.5))
+        p_hops = round(15.0 * conf * (0.65 * le3 + 0.35 * hop_eff), 1)
+
+        if total_multihop == 0:
+            p_king = round(5.0 * conf, 1)
+        else:
+            target_k = max(2, min(4, int(round(max(2, total_multihop) / 4.0))))
+            k_ratio = min(1.0, king_count / float(target_k))
+            p_king = round(10.0 * conf * ((0.6 * k_ratio + 0.4) if king_count >= 2 else (0.55 * k_ratio)), 1)
+
+        raw_sum = p_reach + p_qual + p_spof + p_hops + p_king
+        score_int = max(0, min(100, int(round(raw_sum))))
+        resid = round(score_int - round(raw_sum, 1), 1)
+        if abs(resid) >= 0.1 and 0 <= p_reach + resid <= 30:
+            p_reach = round(p_reach + resid, 1)
+        pillars = {
+            "reachability": p_reach,
+            "link_quality": p_qual,
+            "spof_resilience": p_spof,
+            "hop_efficiency": p_hops,
+            "king_backbone": p_king,
+        }
+        tier = (
+            "Fortress Mesh" if score_int >= 85 else
+            "Robust" if score_int >= 70 else
+            "Moderate" if score_int >= 50 else
+            "Fragile" if score_int >= 30 else
+            "Fragmented"
+        )
+
+    return {
+        "score": score_int,
+        "tier": tier,
+        "king_count": king_count,
+        "king_nodes": king_nodes,
+        "traced_nodes": n_traced,
+        "failed_nodes": n_failed,
+        "probed_nodes": n_probed,
+        "live_nodes": n_live,
+        "proven_hops": n_edges,
+        "avg_snr": avg_snr,
+        "mean_hops": mean_hops,
+        "pillars": pillars,
+        "radio": sw.get("radio") or "",
+    }
+
+
 def _finalize_active_sweep_unlocked(reason="completed", ended_ts=None):
     global _active_sweep
     if not _active_sweep:
@@ -244,6 +398,13 @@ def _finalize_active_sweep_unlocked(reason="completed", ended_ts=None):
         "completion_state": reason,
         "trace_ids": list(sw["trace_ids"]),
     }
+    try:
+        t_lookup = {t.get("id"): t for t in _history["traces"] if isinstance(t, dict) and t.get("id")}
+        summary["connectedness"] = _compute_sweep_connectedness(summary, t_lookup, _load_node_catalog())
+        summary["score"] = summary["connectedness"]["score"]
+        summary["tier"] = summary["connectedness"]["tier"]
+    except Exception:
+        pass
     # Replace if same id already saved, else append
     existing_idx = next((i for i, x in enumerate(_history["sweeps"]) if x.get("id") == sw["id"]), None)
     if existing_idx is not None:
@@ -494,7 +655,15 @@ def build_api_payload():
                     rec["dist_km"] = dist_km
             traces_out.append(rec)
 
-        sweeps_out = list(reversed(_history["sweeps"]))
+        traces_by_id = {t["id"]: t for t in traces_out if t.get("id")}
+        sweeps_out = []
+        for sw in reversed(_history["sweeps"]):
+            sw_copy = dict(sw)
+            conn = _compute_sweep_connectedness(sw_copy, traces_by_id, cat)
+            sw_copy["connectedness"] = conn
+            sw_copy["score"] = conn["score"]
+            sw_copy["tier"] = conn["tier"]
+            sweeps_out.append(sw_copy)
         unique_dests = len({t.get("dest") for t in traces_out if t.get("dest")})
         single_cnt = sum(1 for t in traces_out if t.get("kind") == "single")
         auto_cnt = sum(1 for t in traces_out if t.get("kind") == "auto")
