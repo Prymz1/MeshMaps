@@ -62,6 +62,15 @@ function Test-BridgeHttpHealth {
 
 while ($true) {
     [GC]::KeepAlive($mutex)
+    $updLock = Join-Path $dataUi ".updating_lock"
+    if (Test-Path $updLock) {
+        $ageMin = ((Get-Date) - (Get-Item $updLock).LastWriteTime).TotalMinutes
+        if ($ageMin -lt 10) {
+            Start-Sleep -Seconds 3
+            continue
+        }
+        Remove-Item $updLock -Force -ErrorAction SilentlyContinue
+    }
     $uiInsp = docker inspect -f "{{.State.Running}}|{{.State.StartedAt}}" meshmaps-ui 2>$null
     $uiRunning = ($uiInsp -match '^true\|(.+)$')
     $uiStartedAt = if ($uiRunning) { $Matches[1].Trim() } else { "" }

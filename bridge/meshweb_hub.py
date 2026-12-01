@@ -1,3 +1,4 @@
+import updater as _mm_updater
 # --- Multi-Threaded Keep-Alive Server Boost (Winsock backlog=256) ---
 import http.server as _hs, socketserver as _ss, threading as _th_srv
 _ss.TCPServer.request_queue_size = 256
@@ -1638,9 +1639,117 @@ def _install_ble_resilience_hooks():
         print(f"[BLE-HOOK] Note: {e}", flush=True)
 # --- MESHMAPS_BLE_PAIR_V5_HOOKS_END ---
 
+
+def _format_osrm_step(step: dict) -> str:
+    man = step.get("maneuver") or {}
+    mtype = str(man.get("type") or "").strip().lower()
+    mod = str(man.get("modifier") or "").strip().lower()
+    name = str(step.get("name") or "").strip()
+    ref = str(step.get("ref") or "").strip()
+    road = f"{name} ({ref})" if (name and ref and ref not in name) else (name or ref)
+    onto = f" onto {road}" if road else ""
+
+    if mtype == "depart":
+        return f"Head {mod}{onto}".strip() if mod else (f"Start on {road}" if road else "Depart start")
+    if mtype == "arrive":
+        return "Arrive at destination"
+    if mtype in ("roundabout", "rotary", "exit roundabout", "exit rotary"):
+        ex = man.get("exit")
+        ex_s = f" (exit {ex})" if ex else ""
+        return f"Take roundabout{ex_s}{onto}"
+    if mtype in ("on ramp", "off ramp"):
+        dir_s = f" {mod}" if mod else ""
+        return f"Take ramp{dir_s}{onto}"
+    if mtype == "merge":
+        dir_s = f" {mod}" if mod else ""
+        return f"Merge{dir_s}{onto}"
+    if mtype == "fork":
+        dir_s = mod or "ahead"
+        return f"Keep {dir_s} at fork{onto}"
+    if mtype == "end of road":
+        dir_s = mod or "ahead"
+        return f"At end of road, turn {dir_s}{onto}"
+    if mtype in ("new name", "continue", "notification"):
+        if mod and mod != "straight":
+            return f"Continue {mod}{onto}"
+        return f"Continue{onto}" if road else "Continue straight"
+    if mod == "uturn":
+        return f"Make a U-turn{onto}"
+    if mod:
+        return f"Turn {mod}{onto}"
+    return f"Continue{onto}" if road else "Continue"
+
+
+def compute_turn_by_turn_route(points: list, profile: str = "car") -> dict:
+    if len(points) < 2:
+        return {"ok": False, "message": "Start and End coordinates required."}
+    try:
+        lat1, lon1 = [float(x) for x in str(points[0]).split(",", 1)]
+        lat2, lon2 = [float(x) for x in str(points[1]).split(",", 1)]
+    except Exception:
+        return {"ok": False, "message": "Invalid waypoint coordinates."}
+
+    prof = str(profile or "car").strip().lower()
+    osm_de_svc = "routed-bike" if prof == "bike" else ("routed-foot" if prof == "foot" else "routed-car")
+    osrm_org_prof = "cycling" if prof == "bike" else ("walking" if prof == "foot" else "driving")
+    coords_q = f"{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}"
+
+    upstreams = [
+        f"https://routing.openstreetmap.de/{osm_de_svc}/route/v1/driving/{coords_q}?overview=full&geometries=geojson&steps=true",
+        f"https://router.project-osrm.org/route/v1/{osrm_org_prof}/{coords_q}?overview=full&geometries=geojson&steps=true",
+    ]
+
+    last_err = "Routing service unavailable"
+    for url in upstreams:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "MeshMaps-Router/3.6"})
+            with urllib.request.urlopen(req, timeout=7.5) as r:
+                if r.status != 200:
+                    last_err = f"HTTP {r.status}"
+                    continue
+                payload = json.loads(r.read().decode("utf-8", errors="replace"))
+            routes = payload.get("routes") or []
+            if payload.get("code") != "Ok" or not routes:
+                last_err = str(payload.get("message") or "No route found between points.")
+                continue
+
+            rt = routes[0]
+            geom = rt.get("geometry") or {"type": "LineString", "coordinates": []}
+            dist_m = float(rt.get("distance") or 0.0)
+            dur_s = float(rt.get("duration") or 0.0)
+            instructions = []
+            for leg in (rt.get("legs") or []):
+                for st in (leg.get("steps") or []):
+                    sd = float(st.get("distance") or 0.0)
+                    mtype = str((st.get("maneuver") or {}).get("type") or "")
+                    if sd < 1.5 and mtype not in ("depart", "arrive"):
+                        continue
+                    instructions.append({
+                        "text": _format_osrm_step(st),
+                        "distance": round(sd, 1),
+                        "time": int(round(float(st.get("duration") or 0.0) * 1000)),
+                    })
+            return {
+                "ok": True,
+                "profile": prof,
+                "paths": [{
+                    "distance": dist_m,
+                    "time": int(round(dur_s * 1000)),
+                    "points": geom,
+                    "instructions": instructions,
+                }],
+            }
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+    return {"ok": False, "message": f"No route available ({last_err})."}
+
+
 def wrap_http_handler(cls):
     if getattr(cls, "_meshweb_hub_v5", False):
         return cls
+    _mm_updater.warm_startup_check_async()
     import ble_pin_pair
 
     orig_get = getattr(cls, "do_GET", None)
@@ -1672,6 +1781,41 @@ def wrap_http_handler(cls):
     def do_GET(self):
         sp = urllib.parse.urlsplit(self.path)
         p = sp.path
+        if p in ("/api/route", "/routing/route"):
+            qs = urllib.parse.parse_qs(sp.query)
+            pts = qs.get("point") or []
+            if len(pts) < 2 and qs.get("start") and qs.get("end"):
+                pts = [qs["start"][0], qs["end"][0]]
+            prof_q = (qs.get("profile") or ["car"])[0]
+            res_rt = compute_turn_by_turn_route(pts, prof_q)
+            out = json.dumps(res_rt).encode("utf-8")
+            self.send_response(200 if res_rt.get("ok") else 400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            _cors(self)
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if p == "/api/update-status":
+            qs = urllib.parse.parse_qs(sp.query)
+            force_chk = (qs.get("force") == ["1"])
+            out = json.dumps(_mm_updater.check_startup_update(force=force_chk)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            _cors(self)
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if p == "/api/update-progress":
+            out = json.dumps(_mm_updater.get_update_progress()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            _cors(self)
+            self.end_headers()
+            self.wfile.write(out)
+            return
         if p in ("/api/v1/connectedness", "/api/connectedness"):
             out = json.dumps(get_live_connectedness()).encode("utf-8")
             self.send_response(200)
@@ -1777,6 +1921,19 @@ def wrap_http_handler(cls):
 
     def do_POST(self):
         p = urllib.parse.urlsplit(self.path).path
+        if p == "/api/apply-update":
+            ln = int(self.headers.get("Content-Length") or 0)
+            req = json.loads((self.rfile.read(ln) if ln > 0 else b"{}").decode("utf-8"))
+            res_u = _mm_updater.trigger_self_update(str(req.get("targetTag") or ""))
+            code_u = 200 if res_u.get("ok") else 400
+            out = json.dumps(res_u).encode("utf-8")
+            self.send_response(code_u)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            _cors(self)
+            self.end_headers()
+            self.wfile.write(out)
+            return
         if p == "/api/v1/toradio":
             return _handle_toradio_http(self)
         if p == "/api/v1/purge-test-chat":

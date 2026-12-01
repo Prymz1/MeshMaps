@@ -2,6 +2,8 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
+COPY VERSION /app/VERSION
+COPY updater.py /app/updater.py
 COPY ble_pin_pair.py /app/ble_pin_pair.py
 COPY trace_history.py /app/trace_history.py
 COPY meshweb_hub.py /app/meshweb_hub.py

@@ -52,6 +52,11 @@ server {
         add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
         try_files /local-gps.json @empty_obj;
     }
+    location = /update-progress.json {
+        root /data/ui;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /update-progress.json @empty_obj;
+    }
 
     location @empty_arr { default_type application/json; return 200 "[]\n"; }
     location @empty_fc  { default_type application/json; return 200 "{\"type\":\"FeatureCollection\",\"features\":[]}\n"; }

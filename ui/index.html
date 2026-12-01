@@ -560,6 +560,56 @@
     .mm-subcard.collapsed .mm-sc-body { display: none !important; }
     #mmSecTrace .at-box { background: transparent !important; border: none !important; padding: 0 !important; }
     #mmSecLayers .layers { background: transparent !important; padding: 2px 0 0 !important; }
+  
+    /* Startup Version Update Suggestion Modal */
+    #mmUpdateBackdrop {
+      position: fixed; inset: 0; z-index: 9500;
+      background: rgba(6, 10, 18, 0.76); backdrop-filter: blur(6px);
+      display: none; align-items: center; justify-content: center; padding: 16px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    #mmUpdateBackdrop.open { display: flex; }
+    #mmUpdateCard {
+      width: 430px; max-width: 95vw; background: #0f141e; color: #e2e8f0;
+      border: 1px solid #334155; border-radius: 13px; padding: 18px 18px 16px;
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.78); display: flex; flex-direction: column; gap: 12px;
+    }
+    .mm-up-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .mm-up-pill {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700;
+      padding: 3px 9px; border-radius: 999px; background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.45); color: #7dd3fc;
+    }
+    .mm-up-title { font-size: 16px; font-weight: 800; color: #f8fafc; margin-top: 6px; }
+    .mm-up-vers {
+      display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: #94a3b8;
+      background: #141b29; border: 1px solid #243247; border-radius: 8px; padding: 8px 11px;
+    }
+    .mm-up-notes {
+      background: #131926; border: 1px solid #233044; border-radius: 8px; padding: 10px 12px;
+      font-size: 12px; line-height: 1.48; color: #cbd5e1; max-height: 160px; overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .mm-up-prog-box { display: none; flex-direction: column; gap: 6px; background: #131b2b; border: 1px solid #283852; border-radius: 8px; padding: 10px 12px; }
+    .mm-up-prog-box.active { display: flex; }
+    .mm-up-bar-bg { height: 6px; background: #0b101b; border-radius: 999px; overflow: hidden; border: 1px solid #1e293b; }
+    .mm-up-bar-fg { height: 100%; width: 12%; background: linear-gradient(90deg, #38bdf8, #10b981); transition: width 0.35s ease; }
+    .mm-up-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-top: 2px; }
+    .mm-up-btn-primary {
+      background: #0284c7; border: 1px solid #38bdf8; color: #fff; font-weight: 700;
+      padding: 7px 14px; border-radius: 7px; cursor: pointer; font-size: 12.5px;
+    }
+    .mm-up-btn-primary:hover { background: #0369a1; }
+    .mm-up-btn-sec {
+      background: #182030; border: 1px solid #334155; color: #cbd5e1; font-weight: 600;
+      padding: 7px 11px; border-radius: 7px; cursor: pointer; font-size: 12px;
+    }
+    .mm-up-btn-sec:hover { border-color: #64748b; color: #fff; }
+    .mm-up-btn-skip {
+      background: transparent; border: none; color: #64748b; font-size: 11.5px;
+      cursor: pointer; padding: 4px 6px; text-decoration: underline;
+    }
+    .mm-up-btn-skip:hover { color: #94a3b8; }
   </style>
 </head>
 <body>
@@ -574,7 +624,7 @@
     </button>
     <div id="mmNavDropdown">
       <div class="mm-dd-hdr">
-        <span class="mm-dd-title">MeshMaps Pages</span>
+        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.6.0</span></span>
         <span id="mmMenuRadioLbl" class="mm-dd-sub">Standby</span>
       </div>
       <button type="button" class="mm-nav-item active" data-mm-view="map">
@@ -3881,11 +3931,16 @@
           }
         });
 
-        map.addSource('route', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+        map.addSource("route", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
         map.addLayer({
-          id: 'route-line', type: 'line', source: 'route',
-          layout: { 'line-join': 'round', 'line-cap': 'round' },
-          paint: { 'line-color': '#2563eb', 'line-width': 5, 'line-opacity': 0.9 }
+          id: "route-casing", type: "line", source: "route",
+          layout: { "line-join": "round", "line-cap": "round" },
+          paint: { "line-color": "#174ea6", "line-width": 9, "line-opacity": 0.92 }
+        });
+        map.addLayer({
+          id: "route-line", type: "line", source: "route",
+          layout: { "line-join": "round", "line-cap": "round" },
+          paint: { "line-color": "#4285F4", "line-width": 5.5, "line-opacity": 0.98 }
         });
 
         syncAllMeshData();
@@ -3929,28 +3984,105 @@
     }
 
     async function calcRoute() {
+      const navCard = document.getElementById('mmSecNav');
+      if (navCard) navCard.classList.remove('collapsed');
       const sum = document.getElementById('summary');
-      sum.style.display = 'block'; sum.textContent = 'Calculating route...';
+      const stepsEl = document.getElementById('steps');
+      sum.style.display = 'block';
+      sum.textContent = 'Calculating route...';
       try {
-        const url = `./routing/route?point=${startPt.lat},${startPt.lng}&point=${endPt.lat},${endPt.lng}&profile=${profile}&points_encoded=false&elevation=true&instructions=true`;
-        const data = await (await fetch(url)).json();
-        if (!data.paths || !data.paths.length) { sum.textContent = data.message || 'No route found.'; return; }
+        const url = `./api/route?point=${encodeURIComponent(startPt.lat + ',' + startPt.lng)}&point=${encodeURIComponent(endPt.lat + ',' + endPt.lng)}&profile=${encodeURIComponent(profile)}`;
+        const resp = await fetch(url, { cache: 'no-store' });
+        const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!ctype.includes('json')) {
+          throw new Error(`Routing endpoint returned HTTP ${resp.status}`);
+        }
+        const data = await resp.json();
+        if (!data.paths || !data.paths.length) {
+          sum.textContent = data.message || 'No route found.';
+          stepsEl.innerHTML = '';
+          return;
+        }
         const p = data.paths[0];
-        map.getSource('route').setData({ type: 'Feature', geometry: p.points });
-        const coords = p.points.coordinates;
-        const b = coords.reduce((acc, c) => acc.extend([c[0], c[1]]), new maplibregl.LngLatBounds([coords[0][0], coords[0][1]], [coords[0][0], coords[0][1]]));
-        map.fitBounds(b, { padding: 60 });
-        const mi = (p.distance / 1609.344).toFixed(1), mins = Math.round(p.time / 60000), hrs = Math.floor(mins / 60);
+        if (!map.getSource('route')) {
+          map.addSource('route', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+        }
+        if (!map.getLayer("route-casing")) {
+          const beforeId = map.getLayer("route-line") ? "route-line" : undefined;
+          map.addLayer({
+            id: "route-casing", type: "line", source: "route",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: { "line-color": "#174ea6", "line-width": 9, "line-opacity": 0.92 }
+          }, beforeId);
+        } else {
+          map.setPaintProperty("route-casing", "line-color", "#174ea6");
+          map.setPaintProperty("route-casing", "line-width", 9);
+        }
+        if (!map.getLayer("route-line")) {
+          map.addLayer({
+            id: "route-line", type: "line", source: "route",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: { "line-color": "#4285F4", "line-width": 5.5, "line-opacity": 0.98 }
+          });
+        } else {
+          map.setPaintProperty("route-line", "line-color", "#4285F4");
+          map.setPaintProperty("route-line", "line-width", 5.5);
+        }
+        map.getSource("route").setData({ type: 'Feature', geometry: p.points });
+
+        const coords = (p.points && p.points.coordinates) || [];
+        if (coords.length >= 2) {
+          const b = coords.reduce(
+            (acc, c) => acc.extend([c[0], c[1]]),
+            new maplibregl.LngLatBounds([coords[0][0], coords[0][1]], [coords[0][0], coords[0][1]])
+          );
+          map.fitBounds(b, { padding: 65 });
+        }
+
+        // Compute elevation ascent/descent from local DEM tiles if not returned by upstream
+        let ascM = typeof p.ascend === 'number' ? p.ascend : null;
+        let descM = typeof p.descend === 'number' ? p.descend : null;
+        if ((ascM === null || descM === null) && typeof sampleDemSync === 'function' && coords.length >= 2) {
+          let gain = 0, loss = 0, prevEl = null, hits = 0;
+          const stride = Math.max(1, Math.floor(coords.length / 80));
+          for (let i = 0; i < coords.length; i += stride) {
+            const el = sampleDemSync(coords[i][1], coords[i][0]);
+            if (el !== null) {
+              hits++;
+              if (prevEl !== null) {
+                const diff = el - prevEl;
+                if (diff > 1.2) gain += diff;
+                else if (diff < -1.2) loss += (-diff);
+              }
+              prevEl = el;
+            }
+          }
+          if (hits >= 3) { ascM = gain; descM = loss; }
+        }
+
+        const mi = (p.distance / 1609.344).toFixed(1);
+        const mins = Math.max(1, Math.round(p.time / 60000));
+        const hrs = Math.floor(mins / 60);
         const dur = hrs ? `${hrs}h ${mins % 60}m` : `${mins}m`;
-        const asc = Math.round((p.ascend || 0) * 3.28084), desc = Math.round((p.descend || 0) * 3.28084);
-        sum.innerHTML = `<b>${mi} mi</b> &middot; <b>${dur}</b> &middot; &uarr;${asc} ft / &darr;${desc} ft`;
-        const stepsEl = document.getElementById('steps'); stepsEl.innerHTML = '';
+        const elevHtml = (ascM !== null && descM !== null)
+          ? ` &middot; &uarr;${Math.round(ascM * 3.28084)} ft / &darr;${Math.round(descM * 3.28084)} ft`
+          : '';
+        sum.innerHTML = `<b>${mi} mi</b> &middot; <b>${dur}</b> (${profile})${elevHtml}`;
+
+        stepsEl.innerHTML = '';
         (p.instructions || []).forEach(st => {
-          const d = document.createElement('div'); d.className = 'step';
-          const dist = st.distance > 160 ? `${(st.distance / 1609.344).toFixed(2)} mi` : `${Math.round(st.distance * 3.28084)} ft`;
-          d.textContent = `${st.text} (${dist})`; stepsEl.appendChild(d);
+          const d = document.createElement('div');
+          d.className = 'step';
+          const dist = st.distance > 160
+            ? `${(st.distance / 1609.344).toFixed(2)} mi`
+            : `${Math.round(st.distance * 3.28084)} ft`;
+          d.textContent = `${st.text} (${dist})`;
+          stepsEl.appendChild(d);
         });
-      } catch (err) { sum.textContent = 'Routing error: ' + err.message; }
+        if (typeof window.__mmSyncSubcardBadges === 'function') window.__mmSyncSubcardBadges();
+      } catch (err) {
+        sum.textContent = 'Routing error: ' + (err.message || err);
+      }
     }
 
     async function doSearch() {
@@ -4528,6 +4660,194 @@
       document.addEventListener('change', () => setTimeout(() => window.__mmSyncSubcardBadges(), 40));
       setInterval(() => window.__mmSyncSubcardBadges(), 2000);
       setTimeout(() => window.__mmSyncSubcardBadges(), 300);
+    })();
+
+
+    // --- Startup-Only Git Release Version Check & 1-Click Self-Updater ---
+    (function initMeshMapsStartupUpdater() {
+      const SKIP_KEY = 'mm_skipped_release_tag';
+      const SESS_DISMISS_KEY = 'mm_dismissed_update_session';
+
+      function ensureModal() {
+        let bd = document.getElementById('mmUpdateBackdrop');
+        if (bd) return bd;
+        bd = document.createElement('div');
+        bd.id = 'mmUpdateBackdrop';
+        bd.innerHTML = `
+          <div id="mmUpdateCard" role="dialog" aria-modal="true" aria-labelledby="mmUpTitle">
+            <div class="mm-up-top">
+              <div>
+                <span class="mm-up-pill">&#11014; New Release Available</span>
+                <div id="mmUpTitle" class="mm-up-title">Update MeshMaps</div>
+              </div>
+              <button type="button" id="mmUpCloseX" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;padding:0 4px" title="Not Now">&times;</button>
+            </div>
+            <div class="mm-up-vers">
+              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.6.0</b></span>
+              <span style="color:#475569">&rarr;</span>
+              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.6.0</b></span>
+              <span id="mmUpDate" style="margin-left:auto;font-size:11px;color:#64748b"></span>
+            </div>
+            <div id="mmUpNotes" class="mm-up-notes"></div>
+            <div id="mmUpManualBox" style="display:none;background:#0b101b;border:1px solid #283548;border-radius:7px;padding:8px 10px;font-size:11px;color:#94a3b8">
+              <div style="margin-bottom:4px;color:#cbd5e1;font-weight:600">Docker-only host detected &mdash; run in repo folder:</div>
+              <code id="mmUpManualCmd" style="color:#38bdf8;word-break:break-all;user-select:all">git pull --rebase --autostash origin main && docker compose up -d --build</code>
+            </div>
+            <div id="mmUpProgBox" class="mm-up-prog-box">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:600">
+                <span id="mmUpProgMsg" style="color:#e2e8f0">Starting update...</span>
+                <span id="mmUpProgStep" style="color:#38bdf8">Step 1/3</span>
+              </div>
+              <div class="mm-up-bar-bg"><div id="mmUpProgBar" class="mm-up-bar-fg"></div></div>
+            </div>
+            <div id="mmUpActions" class="mm-up-actions">
+              <button type="button" id="mmUpSkipBtn" class="mm-up-btn-skip">Skip this version</button>
+              <div style="display:flex;gap:8px;align-items:center">
+                <button type="button" id="mmUpLaterBtn" class="mm-up-btn-sec">Not Now</button>
+                <button type="button" id="mmUpApplyBtn" class="mm-up-btn-primary">Update &amp; Restart</button>
+              </div>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(bd);
+        return bd;
+      }
+
+      function showUpdateModal(info) {
+        const bd = ensureModal();
+        document.getElementById('mmUpTitle').textContent = `MeshMaps ${info.latestVersion} Available`;
+        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.6.0';
+        document.getElementById('mmUpNewVer').textContent = info.latestVersion;
+        document.getElementById('mmUpDate').textContent = info.publishedAt || '';
+        document.getElementById('mmUpNotes').textContent = info.releaseNotes || `New tagged release ${info.latestVersion} is ready to pull and build.`;
+
+        const pBox = document.getElementById('mmUpProgBox');
+        const pMsg = document.getElementById('mmUpProgMsg');
+        pBox.classList.remove('active');
+        pMsg.style.color = '#e2e8f0';
+        document.getElementById('mmUpActions').style.display = 'flex';
+        document.getElementById('mmUpCloseX').style.display = '';
+
+        const applyBtn = document.getElementById('mmUpApplyBtn');
+        const manualBox = document.getElementById('mmUpManualBox');
+        if (info.canAutoUpdate === false) {
+          applyBtn.style.display = 'none';
+          manualBox.style.display = 'block';
+          if (info.manualCommand) document.getElementById('mmUpManualCmd').textContent = info.manualCommand;
+        } else {
+          applyBtn.style.display = '';
+          manualBox.style.display = 'none';
+        }
+
+        const closeNotNow = () => {
+          sessionStorage.setItem(SESS_DISMISS_KEY, info.latestVersion);
+          bd.classList.remove('open');
+        };
+        document.getElementById('mmUpCloseX').onclick = closeNotNow;
+        document.getElementById('mmUpLaterBtn').onclick = closeNotNow;
+        document.getElementById('mmUpSkipBtn').onclick = () => {
+          localStorage.setItem(SKIP_KEY, info.latestVersion);
+          bd.classList.remove('open');
+        };
+
+        applyBtn.onclick = async () => {
+          document.getElementById('mmUpActions').style.display = 'none';
+          document.getElementById('mmUpCloseX').style.display = 'none';
+          const pStep = document.getElementById('mmUpProgStep');
+          const pBar = document.getElementById('mmUpProgBar');
+          pBox.classList.add('active');
+          pMsg.style.color = '#e2e8f0';
+          pMsg.textContent = `Pulling ${info.latestVersion} from GitHub...`;
+          pStep.textContent = 'Step 1/3';
+          pBar.style.width = '22%';
+
+          const startedEpoch = Math.floor(Date.now() / 1000) - 2;
+          try {
+            const r = await fetch('./api/apply-update', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ targetTag: info.latestVersion })
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) throw new Error(d.error || 'Updater failed to start');
+          } catch (err) {
+            pMsg.style.color = '#fca5a5';
+            pMsg.textContent = 'Error: ' + (err.message || err);
+            document.getElementById('mmUpActions').style.display = 'flex';
+            document.getElementById('mmUpCloseX').style.display = '';
+            return;
+          }
+
+          let ticks = 0;
+          const poll = setInterval(async () => {
+            ticks++;
+            try {
+              const pr = await fetch('./update-progress.json?_=' + Date.now(), { cache: 'no-store' });
+              if (pr.ok) {
+                const pd = await pr.json();
+                const isCurrentRun = !pd.updatedAt || pd.updatedAt >= startedEpoch;
+                if (isCurrentRun && pd && pd.message) pMsg.textContent = pd.message;
+                if (isCurrentRun && pd && pd.step) {
+                  pStep.textContent = `Step ${pd.step}/${pd.totalSteps || 3}`;
+                  pBar.style.width = pd.state === 'complete' ? '100%' : (Math.min(92, pd.step * 30) + '%');
+                }
+                if (isCurrentRun && pd && pd.state === 'error') {
+                  clearInterval(poll);
+                  pMsg.style.color = '#fca5a5';
+                  document.getElementById('mmUpActions').style.display = 'flex';
+                  document.getElementById('mmUpCloseX').style.display = '';
+                  return;
+                }
+                if (isCurrentRun && pd && pd.state === 'complete') {
+                  const stChk = await fetch('./api/status?_=' + Date.now(), { cache: 'no-store' }).catch(() => null);
+                  if (stChk && stChk.ok) {
+                    clearInterval(poll);
+                    sessionStorage.removeItem(SESS_DISMISS_KEY);
+                    location.reload();
+                    return;
+                  }
+                }
+              }
+            } catch (_) {}
+            if (ticks > 90) {
+              clearInterval(poll);
+              pMsg.textContent = 'Update taking longer than expected — refresh page once Docker finishes.';
+              document.getElementById('mmUpCloseX').style.display = '';
+            }
+          }, 1500);
+        };
+
+        bd.classList.add('open');
+      }
+
+      window.openMeshMapsUpdateModal = showUpdateModal;
+
+      // Single startup check (runs once on page load; never polls during session)
+      setTimeout(async () => {
+        try {
+          const r = await fetch('./api/update-status', { cache: 'no-store' });
+          if (!r.ok) return;
+          const info = await r.json();
+          if (!info || !info.ok) return;
+
+          const vBadge = document.getElementById('mmVersionBadge');
+          if (vBadge && info.currentVersion) {
+            if (info.updateAvailable && info.latestVersion) {
+              vBadge.innerHTML = `${info.currentVersion} <span id="mmMenuUpLink" style="color:#fbbf24;cursor:pointer;text-decoration:underline" title="Click to review &amp; install ${info.latestVersion}">(${info.latestVersion} &uarr;)</span>`;
+              const upLnk = document.getElementById('mmMenuUpLink');
+              if (upLnk) upLnk.onclick = (e) => { e.stopPropagation(); showUpdateModal(info); };
+            } else {
+              vBadge.textContent = info.currentVersion;
+            }
+          }
+
+          if (!info.updateAvailable || !info.latestVersion) return;
+          if (localStorage.getItem(SKIP_KEY) === info.latestVersion) return;
+          if (sessionStorage.getItem(SESS_DISMISS_KEY) === info.latestVersion) return;
+
+          showUpdateModal(info);
+        } catch (_) {}
+      }, 1100);
     })();
 
     init();

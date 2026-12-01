@@ -1342,12 +1342,15 @@ _NORDIC_DFU_UUIDS = {
 _MESH_BLE_NAME_RE = _mm_scan_re.compile(
     r"(?:meshtastic|thinknode|t-?beam|t-?echo|t-?deck|heltec|rak4631|wisblock|"
     r"sensecap|t1000|lilygo|xiao|station[-_ ]?g2|nano[-_ ]?g2|canary|muzi|nomad|"
-    r"base\s*station|rocmesh|_[0-9a-fA-F]{4}$)",
+    r"rocmesh|^[^\s_]{1,6}_[0-9a-fA-F]{4}$)",
     _mm_scan_re.I,
 )
 _IGNORE_BLE_NAME_RE = _mm_scan_re.compile(
-    r"(?:buds|airpods|galaxy|z\s*fold|iphone|ipad|watch|\[tv\]|samsung\s*tv|roku|lg\s*webos|"
-    r"bluetti|^el\d+v|mouse|keyboard|xbox|playstation|controller|headphone|speaker|jbl|bose|sonos)",
+    r"(?:bulb|govee|ihoment|led|lamp|strip|light|hue|wiz|lifx|nanoleaf|kasa|tapo|meross|shelly|tuya|"
+    r"switchbot|qingping|thermopro|inkbird|goveelife|oral-?b|fitbit|garmin|whoop|oura|"
+    r"buds|airpods|galaxy|z\s*fold|iphone|ipad|watch|\[tv\]|samsung|roku|lg\s*webos|vizio|bravia|"
+    r"bluetti|^el\d+v|ecoflow|jackery|anker|mouse|keyboard|xbox|playstation|controller|"
+    r"headphone|speaker|jbl|bose|sonos|soundcore|tile|airtag|printer|epson|canon|brother)",
     _mm_scan_re.I,
 )
 _NON_MESH_MFG_IDS = {0x004C, 0x0075, 0x0006, 0x00E0, 0x06A8, 0x4C42}  # Apple, Samsung, Microsoft, Google, Midea, Bluetti
@@ -1555,6 +1558,7 @@ def _ble_discover_map(timeout=6.0, force=False, usb_seed=None, known_map=None, t
                 if ad not in trusted_macs:
                     rec["ignored"] = True
                     rec["is_mesh"] = False
+                    _DISCOVERED_BLE_CACHE.pop(ad, None)
                     return
 
             uuids = {str(u).lower() for u in (getattr(adv, "service_uuids", None) or [])} if adv is not None else set()
@@ -1563,7 +1567,6 @@ def _ble_discover_map(timeout=6.0, force=False, usb_seed=None, known_map=None, t
             if (
                 (_MESH_SERVICE_UUID in uuids)
                 or (_MESH_SERVICE_UUID in srv_keys)
-                or has_dfu
                 or bool(rec["name"] and _MESH_BLE_NAME_RE.search(rec["name"]))
                 or (ad in trusted_macs)
             ):
@@ -1690,9 +1693,13 @@ def scan_all(timeout=6.0, force=False):
 
     out = list(usb_out)
     for ad, info in sorted(
-        _DISCOVERED_BLE_CACHE.items(),
+        list(_DISCOVERED_BLE_CACHE.items()),
         key=lambda kv: (-(kv[1].get("rssi") or -99), kv[0]),
     ):
+        _cnm = str(info.get("name") or "")
+        if (ad not in trusted_macs) and (_IGNORE_BLE_NAME_RE.search(_cnm) or _cnm.startswith("Meshtastic (")):
+            _DISCOVERED_BLE_CACHE.pop(ad, None)
+            continue
         seen_t = float(info.get("seen_ts") or 0)
         out.append({
             "type": "ble",
@@ -3160,7 +3167,7 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self, "_quiet_log", False):
             return
         code = str(a[1]) if len(a) > 1 else ""
-        if self.path.startswith(("/api/status", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_193111", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
+        if self.path.startswith(("/api/status", "/api/update-status", "/api/update-progress", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_193111", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
             return
         if self.path.startswith("/api/v1/toradio") and code == "503":
             now = time.time()
