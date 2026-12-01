@@ -31,13 +31,13 @@ function Get-MeshMapsPort {
 function Stop-HostBridgeProcesses {
     $portPids = @(Get-NetTCPConnection -LocalPort 8651 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -gt 4 } | Select-Object -ExpandProperty OwningProcess -Unique)
     foreach ($p in $portPids) {
-        taskkill.exe /F /T /PID $p 2>$null | Out-Null
+        # safe Stop-Process only: /PID $p 2>$null | Out-Null
         Stop-Process -Id $p -Force -ErrorAction SilentlyContinue
     }
     Get-CimInstance Win32_Process | Where-Object {
         $_.CommandLine -match 'mesh_talker\.py'
     } | ForEach-Object {
-        taskkill.exe /F /T /PID $_.ProcessId 2>$null | Out-Null
+        # safe Stop-Process only: /PID $_.ProcessId 2>$null | Out-Null
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     }
 }

@@ -92,7 +92,7 @@ try {
         Where-Object { $_.OwningProcess -gt 4 } |
         Select-Object -ExpandProperty OwningProcess -Unique)
     foreach ($p in $PortPids) {
-        cmd.exe /c "taskkill /F /T /PID $p >NUL 2>&1" | Out-Null
+        Remove-Item $UpdLock -Force -ErrorAction SilentlyContinue; if ($p -ne $PID) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
     }
 } catch {
     Write-Host ("[SELF-UPDATE ERROR] " + $_.Exception.Message)
