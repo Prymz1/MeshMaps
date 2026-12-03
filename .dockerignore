@@ -22,5 +22,10 @@ README.md
 *.bat
 start-meshmaps.sh
 scripts
+mobile
+*.apk
+*.aab
+*.jks
+*.keystore
 docker-compose*.yml
 bridge/.mesh_talker_base.py

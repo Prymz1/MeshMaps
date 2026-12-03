@@ -163,8 +163,27 @@
     });
   }
 
-  // 4. Client ID tagging on /api/v1/fromradio & /api/v1/toradio
+  // 4. Client ID & Per-Boot Auth Token tagging on /api/v1/*
   var cid = "mm_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36);
+  var bridgeTok = "";
+  try {
+    var initParams = new URLSearchParams(window.location.search || "");
+    var urlTok = initParams.get("mm_token");
+    if (urlTok) {
+      bridgeTok = urlTok;
+      sessionStorage.setItem("meshmaps_bridge_tok", urlTok);
+      initParams.delete("mm_token");
+      initParams.delete("recover");
+      var cleanSearch = initParams.toString();
+      window.history.replaceState(
+        window.history.state,
+        "",
+        (window.location.pathname || "/") + (cleanSearch ? "?" + cleanSearch : "") + (window.location.hash || "")
+      );
+    } else {
+      bridgeTok = sessionStorage.getItem("meshmaps_bridge_tok") || "";
+    }
+  } catch (e) {}
   var switchingNow = false;
   var userPaused = sessionStorage.getItem("mm_user_paused") === "1";
   var clickedExistingThisLoad = false;
@@ -178,9 +197,17 @@
     if (u.indexOf("/api/v1/fromradio") !== -1) {
       window.__mmLiveFromRadioTs = Date.now();
     }
-    if (u.indexOf("/api/v1/fromradio") === -1 && u.indexOf("/api/v1/toradio") === -1) return u;
-    if (u.indexOf("cid=") !== -1) return u;
-    return u + (u.indexOf("?") === -1 ? "?" : "&") + "cid=" + encodeURIComponent(cid) + "&opfs=" + hasOpfsPersistence;
+    var isRadioPipe = u.indexOf("/api/v1/fromradio") !== -1 || u.indexOf("/api/v1/toradio") !== -1;
+    var isApiCall = isRadioPipe || u.indexOf("/api/v1/") !== -1 || u.indexOf("/api/active-session") !== -1;
+    if (!isApiCall) return u;
+    var out = u;
+    if (isRadioPipe && out.indexOf("cid=") === -1) {
+      out += (out.indexOf("?") === -1 ? "?" : "&") + "cid=" + encodeURIComponent(cid) + "&opfs=" + hasOpfsPersistence;
+    }
+    if (bridgeTok && out.indexOf("t=") === -1) {
+      out += (out.indexOf("?") === -1 ? "?" : "&") + "t=" + encodeURIComponent(bridgeTok);
+    }
+    return out;
   }
 
   var rawWinFetch = window.fetch;
@@ -189,6 +216,8 @@
     window.fetch = function (input, init) {
       if (typeof input === "string") {
         input = appendCid(input);
+      } else if (typeof URL !== "undefined" && input instanceof URL) {
+        input = appendCid(input.href);
       } else if (input && typeof input.url === "string") {
         var nu = appendCid(input.url);
         if (nu !== input.url) input = new Request(nu, input);
@@ -262,6 +291,15 @@
     }
   }, true);
 
+  function escHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   // 6. Bottom-Right Status Pill & Chat Drawer
   async function toggleChatDrawer() {
     var dr = document.getElementById("mm-chat-drawer");
@@ -289,12 +327,13 @@
         return;
       }
       body.innerHTML = d.chats.slice(-80).map(function (c) {
-        var dt = new Date((c.ts || 0) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-        var who = c.sender_name || c.from || "Node";
-        var badge = c.to === "^all" ? ("Ch " + (c.ch || 0)) : ("DM \u2192 " + c.to);
-        var esc = String(c.text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        var dt = escHtml(new Date((c.ts || 0) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+        var who = escHtml(c.sender_name || c.from || "Node");
+        var fromSafe = escHtml(c.from || "");
+        var badge = c.to === "^all" ? ("Ch " + escHtml(c.ch || 0)) : ("DM \u2192 " + escHtml(c.to || ""));
+        var esc = escHtml(c.text || "");
         return '<div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:7px 9px;">' +
-          '<div style="display:flex;justify-content:space-between;font-size:10.5px;color:#38bdf8;margin-bottom:3px;"><b>' + who + ' (' + c.from + ')</b><span style="color:#94a3b8;">' + badge + ' \u00B7 ' + dt + '</span></div>' +
+          '<div style="display:flex;justify-content:space-between;font-size:10.5px;color:#38bdf8;margin-bottom:3px;"><b>' + who + ' (' + fromSafe + ')</b><span style="color:#94a3b8;">' + badge + ' \u00B7 ' + dt + '</span></div>' +
           '<div style="color:#f1f5f9;word-break:break-word;line-height:1.35;">' + esc + '</div></div>';
       }).join("");
       body.scrollTop = body.scrollHeight;
@@ -463,9 +502,9 @@
         var pill = ensureRadioBadge();
         if (s.connected && s.active_addr) {
           pill.innerHTML = '<span style="width:7px;height:7px;border-radius:50%;background:#10b981;box-shadow:0 0 6px #10b981;"></span>' +
-            '<span><b>' + (s.active_name || s.active_addr) + '</b>' + (s.active_node_id ? (' (' + s.active_node_id + ')') : '') + ' \u00B7 <u>' + (s.chat_count || 0) + ' chat' + (s.chat_count === 1 ? '' : 's') + '</u></span>';
+            '<span><b>' + escHtml(s.active_name || s.active_addr) + '</b>' + (s.active_node_id ? (' (' + escHtml(s.active_node_id) + ')') : '') + ' \u00B7 <u>' + escHtml(s.chat_count || 0) + ' chat' + (s.chat_count === 1 ? '' : 's') + '</u></span>';
         } else if (s.has_cached_radio && s.cached_addr) {
-          pill.innerHTML = '<span style="width:7px;height:7px;border-radius:50%;background:#38bdf8;"></span><span>Standby Cache: <b>' + (s.active_name || s.cached_addr) + '</b> \u00B7 <u>' + (s.chat_count || 0) + ' chats</u></span>';
+          pill.innerHTML = '<span style="width:7px;height:7px;border-radius:50%;background:#38bdf8;"></span><span>Standby Cache: <b>' + escHtml(s.active_name || s.cached_addr) + '</b> \u00B7 <u>' + escHtml(s.chat_count || 0) + ' chats</u></span>';
         } else {
           pill.innerHTML = '<span style="width:7px;height:7px;border-radius:50%;background:#f59e0b;"></span><span>Waiting for radio in Switcher...</span>';
         }
@@ -511,7 +550,8 @@
   }
 
   window.addEventListener("message", function (ev) {
-    if (ev && ev.data && ev.data.type === "meshmaps-radio-switched") {
+    if (!ev || !(ev.origin === window.location.origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(ev.origin || ""))) return;
+    if (ev.data && ev.data.type === "meshmaps-radio-switched") {
       sessionStorage.removeItem("mm_user_paused");
       userPaused = false;
       clickedExistingThisLoad = false;

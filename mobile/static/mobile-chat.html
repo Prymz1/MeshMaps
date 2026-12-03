@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MeshMaps Meshtastic Chat &amp; NodeDB</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #0b101a; color: #e2e8f0; overflow: hidden; }
+    .top {
+      display: flex; gap: 8px; padding: 9px 12px; background: #111827;
+      border-bottom: 1px solid #283548; align-items: center; justify-content: space-between; flex-shrink: 0;
+    }
+    .tabs { display: flex; gap: 6px; }
+    button {
+      padding: 7px 12px; border-radius: 8px; border: 1px solid #334155;
+      background: #1e293b; color: #e2e8f0; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    }
+    button.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    button.sm { padding: 5px 9px; font-size: 11.5px; }
+
+    /* Horizontal Conversation Thread Strip (Channels + 1-on-1 Node DMs) */
+    #threadBar {
+      display: flex; align-items: center; gap: 6px; padding: 8px 12px;
+      background: #0e1524; border-bottom: 1px solid #1e293b; overflow-x: auto; flex-shrink: 0;
+    }
+    .th-pill {
+      padding: 6px 11px; border-radius: 999px; border: 1px solid #283548;
+      background: #141d2f; color: #cbd5e1; font-size: 12px; font-weight: 600;
+      white-space: nowrap; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .th-pill.active {
+      background: rgba(2, 132, 199, 0.28); border-color: #38bdf8; color: #ffffff;
+    }
+    .th-badge {
+      background: #0284c7; color: #fff; font-size: 10px; font-weight: 800;
+      padding: 1px 5px; border-radius: 999px;
+    }
+
+    #toast {
+      display: none; padding: 7px 12px; background: rgba(16, 185, 129, 0.18);
+      border-bottom: 1px solid #10b981; color: #6ee7b7; font-size: 12px; font-weight: 700;
+      text-align: center; flex-shrink: 0;
+    }
+    #toast.warn { background: rgba(245, 158, 11, 0.18); border-color: #f59e0b; color: #fde68a; }
+
+    .pane { flex: 1; overflow-y: auto; padding: 12px; display: none; flex-direction: column; gap: 8px; min-height: 0; }
+    .pane.active { display: flex; }
+
+    .msg {
+      padding: 9px 12px; border-radius: 12px; background: #141c2c; border: 1px solid #243247;
+      max-width: 86%; align-self: flex-start;
+    }
+    .msg.out { align-self: flex-end; background: rgba(2, 132, 199, 0.24); border-color: #0284c7; }
+    .msg-hdr { font-size: 11px; color: #94a3b8; margin-bottom: 3px; display: flex; justify-content: space-between; gap: 10px; }
+    .msg-txt { font-size: 13.5px; color: #f8fafc; white-space: pre-wrap; word-break: break-word; line-height: 1.4; }
+    .msg-ack { font-size: 10.5px; margin-top: 4px; text-align: right; color: #94a3b8; font-weight: 600; }
+    .msg-ack.ack { color: #34d399; }
+    .msg-ack.nak { color: #fbbf24; }
+
+    .composer {
+      display: flex; gap: 8px; padding: 10px 12px; background: #111827;
+      border-top: 1px solid #283548; align-items: center; flex-shrink: 0;
+    }
+    input[type="text"] {
+      flex: 1; padding: 10px 12px; border-radius: 9px; border: 1px solid #334155;
+      background: #0f172a; color: #f8fafc; font-size: 13.5px; min-width: 0;
+    }
+    .n-search { padding: 0 0 6px; }
+    .n-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 10px 12px; border-radius: 10px; background: #111827; border: 1px solid #1e293b;
+    }
+    .king { color: #fbbf24; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <div class="tabs">
+      <button id="tabChat" class="active">&#128172; Chats</button>
+      <button id="tabNodes">&#128225; NodeDB (<span id="nCnt">0</span>)</button>
+    </div>
+    <div id="radStatus" style="font-size:11.5px;color:#94a3b8;text-align:right">Standby</div>
+  </div>
+
+  <div id="toast"></div>
+  <div id="threadBar"></div>
+
+  <div id="paneChat" class="pane active"></div>
+  <div id="paneNodes" class="pane">
+    <div class="n-search">
+      <input id="nodeFilter" type="text" placeholder="Filter nodes by name or !id — tap DM to chat..." style="width:100%" />
+    </div>
+    <div id="nodeList" style="display:flex;flex-direction:column;gap:7px"></div>
+  </div>
+
+  <div id="composerBar" class="composer">
+    <input id="msgIn" type="text" placeholder="Message LongFast (Ch 0)..." />
+    <button id="btnSend" class="active">Send</button>
+  </div>
+
+  <script>
+    const api = () => (window.parent && window.parent.MeshMapsNative) ? window.parent.MeshMapsNative : window.MeshMapsNative;
+
+    let curTab = "chat";
+    let activeThread = "ch:0"; // "ch:<idx>" or "dm:<!nodeid>"
+    let pinnedDmIds = new Set(); // Keeps newly opened DM threads visible in threadBar even before 1st message!
+    let lastRenderedSig = "";
+    let toastTimer = null;
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function showToast(msg, isWarn) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.className = isWarn ? "warn" : "";
+      el.style.display = "block";
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    function switchMainTab(tab) {
+      curTab = tab;
+      document.getElementById("tabChat").classList.toggle("active", tab === "chat");
+      document.getElementById("tabNodes").classList.toggle("active", tab === "nodes");
+      document.getElementById("paneChat").classList.toggle("active", tab === "chat");
+      document.getElementById("paneNodes").classList.toggle("active", tab === "nodes");
+      document.getElementById("threadBar").style.display = tab === "chat" ? "flex" : "none";
+      document.getElementById("composerBar").style.display = tab === "chat" ? "flex" : "none";
+      lastRenderedSig = "";
+      render(true);
+    }
+
+    document.getElementById("tabChat").onclick = () => switchMainTab("chat");
+    document.getElementById("tabNodes").onclick = () => switchMainTab("nodes");
+    document.getElementById("nodeFilter").oninput = () => render(true);
+
+    function openThread(threadKey) {
+      activeThread = threadKey;
+      if (threadKey.startsWith("dm:")) pinnedDmIds.add(threadKey.slice(3).toLowerCase());
+      lastRenderedSig = "";
+      switchMainTab("chat");
+    }
+
+    function getThreadLabel(tKey, channels, nodeMap) {
+      if (tKey.startsWith("ch:")) {
+        const idx = Number(tKey.slice(3)) || 0;
+        const found = channels.find((c) => c.index === idx);
+        return found ? `📢 ${found.name}` : `📢 Channel ${idx}`;
+      }
+      const nid = tKey.slice(3).toLowerCase();
+      const nd = nodeMap.get(nid);
+      return nd ? `👤 ${nd.shortName || nid.slice(-4)} (${nd.name})` : `👤 DM ${nid}`;
+    }
+
+    function render(force) {
+      const nat = api();
+      if (!nat) return;
+      const st = nat.getStatus();
+      document.getElementById("radStatus").textContent = st.connected && st.node ? `🟢 ${st.node.name}` : (st.status || "Disconnected");
+
+      const nodes = nat.getNodes() || [];
+      const channels = (nat.getChannels ? nat.getChannels() : [{ index: 0, name: "LongFast (Primary)" }]);
+      const allMsgs = nat.getChats() || [];
+      document.getElementById("nCnt").textContent = String(nodes.length);
+
+      const nodeMap = new Map();
+      nodes.forEach((n) => { if (n && n.id) nodeMap.set(n.id.toLowerCase(), n); });
+
+      // Build ordered thread list: configured channels + any DM threads with messages or pinned
+      const threads = channels.map((c) => `ch:${c.index}`);
+      const dmPeers = new Set(pinnedDmIds);
+      allMsgs.forEach((m) => {
+        const tk = m.threadKey || (m.to === "^all" ? `ch:${m.channel || 0}` : `dm:${String(m.outgoing ? m.to : m.from).toLowerCase()}`);
+        if (tk.startsWith("dm:")) dmPeers.add(tk.slice(3).toLowerCase());
+        else if (!threads.includes(tk)) threads.push(tk);
+      });
+      dmPeers.forEach((pid) => {
+        const tk = `dm:${pid}`;
+        if (!threads.includes(tk)) threads.push(tk);
+      });
+      if (!threads.includes(activeThread)) activeThread = threads[0] || "ch:0";
+
+      // Render Thread Switcher Pills + "+ New DM" button
+      const tBar = document.getElementById("threadBar");
+      tBar.innerHTML = "";
+      threads.forEach((tk) => {
+        const cnt = allMsgs.filter((m) => (m.threadKey || "ch:0") === tk).length;
+        const btn = document.createElement("div");
+        btn.className = "th-pill" + (tk === activeThread ? " active" : "");
+        const lbl = tk.startsWith("ch:")
+          ? getThreadLabel(tk, channels, nodeMap)
+          : (() => {
+              const nd = nodeMap.get(tk.slice(3));
+              return nd ? `👤 ${nd.shortName || nd.id.slice(-4)}` : `👤 ${tk.slice(-4)}`;
+            })();
+        btn.innerHTML = `<span>${esc(lbl)}</span>${cnt > 0 ? `<span class="th-badge">${cnt}</span>` : ""}`;
+        btn.onclick = () => openThread(tk);
+        tBar.appendChild(btn);
+      });
+      const newDmBtn = document.createElement("div");
+      newDmBtn.className = "th-pill";
+      newDmBtn.textContent = "+ New DM";
+      newDmBtn.onclick = () => switchMainTab("nodes");
+      tBar.appendChild(newDmBtn);
+
+      // Update composer placeholder to clearly show active target thread!
+      const msgIn = document.getElementById("msgIn");
+      msgIn.placeholder = `Message ${getThreadLabel(activeThread, channels, nodeMap).replace(/^[^\s]+\s/, "")}...`;
+
+      if (curTab === "chat") {
+        const threadMsgs = allMsgs.filter((m) => {
+          const tk = m.threadKey || (m.to === "^all" ? `ch:${m.channel || 0}` : `dm:${String(m.outgoing ? m.to : m.from).toLowerCase()}`);
+          return tk === activeThread;
+        });
+        const sig = `${activeThread}|${threadMsgs.map((m) => `${m.id}:${m.delivery || ""}`).join(",")}`;
+        if (!force && sig === lastRenderedSig) return;
+        lastRenderedSig = sig;
+
+        const pane = document.getElementById("paneChat");
+        if (!threadMsgs.length) {
+          pane.innerHTML = `<div style="color:#64748b;font-size:13px;padding:14px 4px">No messages in <b>${esc(getThreadLabel(activeThread, channels, nodeMap))}</b> yet. Send one below or tap another thread above!</div>`;
+        } else {
+          pane.innerHTML = "";
+          threadMsgs.forEach((m) => {
+            const d = document.createElement("div");
+            d.className = "msg" + (m.outgoing ? " out" : "");
+            const tStr = new Date(m.ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+            let ackHtml = "";
+            if (m.outgoing) {
+              if (m.delivery === "ack") ackHtml = '<div class="msg-ack ack">✓✓ Acknowledged over LoRa</div>';
+              else if (m.delivery === "nak") ackHtml = '<div class="msg-ack nak">⚠ No mesh ACK (max retransmit)</div>';
+              else ackHtml = '<div class="msg-ack">✓ Sent to radio</div>';
+            }
+            d.innerHTML = `<div class="msg-hdr"><b>${esc(m.fromShort)} (${esc(m.fromName)})</b><span>${tStr}</span></div><div class="msg-txt"></div>${ackHtml}`;
+            d.querySelector(".msg-txt").textContent = m.text;
+            pane.appendChild(d);
+          });
+          pane.scrollTop = pane.scrollHeight;
+        }
+      } else {
+        const q = document.getElementById("nodeFilter").value.trim().toLowerCase();
+        const listEl = document.getElementById("nodeList");
+        listEl.innerHTML = "";
+        nodes
+          .slice()
+          .filter((n) => !q || `${n.shortName} ${n.name} ${n.id}`.toLowerCase().includes(q))
+          .sort((a, b) => (b.lastHeard || 0) - (a.lastHeard || 0))
+          .forEach((n) => {
+            const d = document.createElement("div");
+            d.className = "n-row";
+            const ageMin = n.lastHeard ? Math.max(0, Math.round((Date.now() / 1000 - n.lastHeard) / 60)) + "m ago" : "never";
+            const snr = typeof n.snr === "number" ? ` · SNR ${n.snr.toFixed(1)}dB` : "";
+            const hops = typeof n.hopsAway === "number" ? ` · ${n.hopsAway} hop` : "";
+            const bat = typeof n.battery === "number" ? ` · 🔋${n.battery}%` : "";
+            d.innerHTML = `
+              <div style="min-width:0">
+                <div style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${n.isKing ? '<span class="king">👑 KING </span>' : ""}${esc(n.shortName)} — ${esc(n.name)}</div>
+                <div style="font-size:11.5px;color:#94a3b8">${esc(n.id)} · ${esc(n.role)} · ${ageMin}${snr}${hops}${bat}</div>
+              </div>
+              ${n.isLocalActive ? '<span style="font-size:11px;color:#38bdf8;font-weight:700">This Radio</span>' : `<button class="sm active" data-dm="${esc(String(n.id || "").toLowerCase())}">💬 DM</button>`}
+            `;
+            const dmBtn = d.querySelector("[data-dm]");
+            if (dmBtn) {
+              dmBtn.onclick = () => openThread(`dm:${dmBtn.getAttribute("data-dm")}`);
+            }
+            listEl.appendChild(d);
+          });
+      }
+    }
+
+    async function doSend() {
+      const inp = document.getElementById("msgIn");
+      const txt = inp.value.trim();
+      const nat = api();
+      if (!txt || !nat) return;
+      const btn = document.getElementById("btnSend");
+      btn.disabled = true;
+      try {
+        let ch = 0;
+        let dest = "^all";
+        if (activeThread.startsWith("ch:")) {
+          ch = Number(activeThread.slice(3)) || 0;
+          dest = "^all";
+        } else if (activeThread.startsWith("dm:")) {
+          dest = activeThread.slice(3);
+        }
+        const ok = await nat.sendChat(txt, ch, dest);
+        if (ok) {
+          inp.value = "";
+          showToast(dest === "^all" ? `✓ Broadcast sent on Channel ${ch}` : `✓ Direct message sent to ${dest}`, false);
+          render(true);
+        } else {
+          showToast("⚠ Radio not connected — open Radio tab to connect BLE first.", true);
+        }
+      } catch (err) {
+        showToast("⚠ Send failed: " + (err.message || err), true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById("btnSend").onclick = doSend;
+    document.getElementById("msgIn").onkeydown = (e) => { if (e.key === "Enter") doSend(); };
+    window.addEventListener("message", (ev) => {
+      if (ev.data && ev.data.type === "meshmaps-radio-switched") {
+        pinnedDmIds.clear();
+        activeThread = "ch:0";
+        lastRenderedSig = "";
+        render(true);
+      }
+    });
+    setInterval(() => render(false), 1200);
+    render(true);
+  </script>
+</body>
+</html>

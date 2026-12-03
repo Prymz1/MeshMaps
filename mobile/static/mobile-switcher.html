@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>MeshMaps Standalone Radio Switcher</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 14px 52px 24px 14px; background: #0b101a; color: #e2e8f0; }
+    @media (min-width: 720px) {
+      body { padding: 16px 56px 28px 16px; }
+    }
+    .wrap { max-width: 880px; margin: 0 auto; display: flex; flex-direction: column; gap: 13px; }
+    .card {
+      background: #111827; border: 1px solid #283548; border-radius: 12px;
+      padding: 14px 15px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    }
+    .hdr { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    h2 { margin: 0; font-size: 15.5px; color: #f8fafc; display: flex; align-items: center; gap: 8px; }
+    .sub { font-size: 12px; color: #94a3b8; margin-top: 3px; }
+    .pill {
+      font-size: 11.5px; font-weight: 700; padding: 4px 10px; border-radius: 99px;
+      background: #1e293b; border: 1px solid #334155; color: #cbd5e1;
+    }
+    .pill.live { background: rgba(16,185,129,0.16); border-color: #10b981; color: #34d399; }
+    .pill.sync { background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #7dd3fc; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 11px; }
+    button {
+      padding: 8px 13px; border-radius: 8px; border: 1px solid #334155;
+      background: #1e293b; color: #f1f5f9; font-weight: 600; font-size: 12.5px; cursor: pointer;
+    }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    button.danger { background: rgba(239,68,68,0.16); border-color: #ef4444; color: #fca5a5; }
+    button.ghost { background: #0f172a; border-color: #283548; color: #cbd5e1; padding: 5px 10px; font-size: 11.5px; }
+    button:disabled { opacity: 0.55; cursor: default; }
+    input[type="text"] {
+      flex: 1; min-width: 180px; padding: 9px 12px; border-radius: 8px;
+      border: 1px solid #334155; background: #0f172a; color: #f8fafc; font-size: 13px;
+    }
+
+    /* Active Radio Syncing Card & Inline Progress Bar */
+    .sync-card {
+      display: none;
+      background: linear-gradient(135deg, rgba(14,116,144,0.22), rgba(15,23,42,0.95));
+      border: 1px solid rgba(56,189,248,0.55);
+      border-radius: 12px;
+      padding: 13px 15px;
+      box-shadow: 0 8px 24px rgba(2,132,199,0.22);
+    }
+    .sync-card.visible { display: block; }
+    .sync-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 700; color: #f8fafc; }
+    .sync-pct { font-variant-numeric: tabular-nums; color: #38bdf8; font-size: 13px; font-weight: 800; }
+    .sync-phase { font-size: 11.5px; color: #bae6fd; margin-top: 4px; }
+    .pbar-track {
+      width: 100%; height: 8px; border-radius: 999px; background: #090d16;
+      border: 1px solid #1e293b; overflow: hidden; margin-top: 8px;
+    }
+    .pbar-fill {
+      height: 100%; width: 0%; border-radius: 999px;
+      background: linear-gradient(90deg, #0284c7, #38bdf8, #34d399);
+      transition: width 0.28s ease;
+    }
+
+    .r-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+    .r-item {
+      display: flex; flex-direction: column; gap: 8px;
+      padding: 11px 13px; border-radius: 10px; background: #0f172a; border: 1px solid #1e293b;
+    }
+    .r-item-main { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .r-item.connected { border-color: #10b981; background: rgba(16,185,129,0.08); }
+    .r-item.syncing { border-color: #38bdf8; background: rgba(56,189,248,0.09); }
+    .r-name { font-weight: 700; font-size: 14px; color: #f8fafc; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .r-badge {
+      font-size: 10px; font-weight: 800; padding: 2px 7px; border-radius: 999px; letter-spacing: 0.03em;
+    }
+    .r-badge.act { background: rgba(16,185,129,0.2); border: 1px solid #10b981; color: #34d399; }
+    .r-badge.syn { background: rgba(56,189,248,0.2); border: 1px solid #38bdf8; color: #7dd3fc; }
+    .r-meta { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+    .r-inline-sync { width: 100%; padding-top: 4px; border-top: 1px solid rgba(56,189,248,0.22); }
+    .r-inline-lbl { display: flex; justify-content: space-between; font-size: 11px; color: #7dd3fc; font-weight: 600; }
+    .empty { font-size: 12.5px; color: #64748b; padding: 10px 0; }
+
+    /* Bridge CMD Live Log Viewer */
+    .cmd-box {
+      margin-top: 10px;
+      background: #060911;
+      border: 1px solid #1e293b;
+      border-radius: 9px;
+      padding: 9px 11px;
+      height: 230px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.2px;
+      line-height: 1.45;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .ln { padding: 1px 0; }
+    .ln-ok { color: #34d399; font-weight: 600; }
+    .ln-cache { color: #38bdf8; }
+    .ln-chat { color: #c084fc; }
+    .ln-warn { color: #fbbf24; }
+    .ln-err { color: #f87171; font-weight: 600; }
+    .ln-trace { color: #a78bfa; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- Active Syncing Progress Card -->
+    <div id="syncCard" class="sync-card">
+      <div class="sync-top">
+        <span id="syncTitle">&#9889; Syncing Radio...</span>
+        <span id="syncPct" class="sync-pct">0%</span>
+      </div>
+      <div id="syncPhase" class="sync-phase">Preparing GATT protobuf stream...</div>
+      <div class="pbar-track"><div id="syncFill" class="pbar-fill"></div></div>
+    </div>
+
+    <!-- BLE Radio Switcher Card -->
+    <div class="card">
+      <div class="hdr">
+        <div>
+          <h2>&#128225; Standalone Android Radio Switcher</h2>
+          <div id="stText" class="sub">Ready for direct Bluetooth LE or local Wi-Fi TCP connection</div>
+        </div>
+        <span id="stPill" class="pill">Standby</span>
+      </div>
+      <div class="row">
+        <button id="btnScan" class="primary">&#128269; Scan BLE Radios (4.5s)</button>
+        <button id="btnDisc" class="danger" style="display:none">Disconnect Active Radio</button>
+      </div>
+      <div id="radioList" class="r-list">
+        <div class="empty">No radios scanned yet. Wake your Meshtastic node and tap <b>Scan BLE Radios</b>.</div>
+      </div>
+    </div>
+
+    <!-- Wi-Fi / TCP Card + Internal Bridge Info -->
+    <div class="card">
+      <h2>&#127760; Wi-Fi / TCP Meshtastic Node (:4403)</h2>
+      <div class="sub">Connect to a LAN/Hotspot ESP32 radio (e.g. 192.168.4.1:4403). Need local Android app relay? Enable the opt-in 127.0.0.1:4403 listener below.</div>
+      <div class="row">
+        <input id="tcpInput" type="text" placeholder="e.g. 192.168.4.1:4403" />
+        <button id="btnTcp" class="primary">Connect TCP</button>
+      </div>
+      <label style="margin-top:10px;display:flex;align-items:center;gap:7px;font-size:12px;color:#cbd5e1;cursor:pointer">
+        <input type="checkbox" id="chkTcpRelay" />
+        <span>Expose opt-in local <b>127.0.0.1:4403</b> TCP relay for third-party Meshtastic apps</span>
+      </label>
+    </div>
+
+    <!-- CMD Live Log Viewer Card -->
+    <div class="card">
+      <div class="hdr">
+        <div>
+          <h2>&#128187; CMD Bridge Live Log</h2>
+          <div id="logMeta" class="sub">Streaming BLE GATT, NodeDB sync, traceroutes &amp; :8450 Web events...</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <label style="font-size:11.5px;color:#94a3b8;display:flex;align-items:center;gap:4px;cursor:pointer">
+            <input type="checkbox" id="chkFollow" checked /> Auto-scroll
+          </label>
+          <button id="btnCopyLog" class="ghost">Copy</button>
+          <button id="btnClearLog" class="ghost">Clear</button>
+        </div>
+      </div>
+      <div id="cmdLogBox" class="cmd-box"></div>
+    </div>
+  </div>
+
+  <script>
+    const api = () => (window.parent && window.parent.MeshMapsNative) ? window.parent.MeshMapsNative : window.MeshMapsNative;
+    let lastLogSeq = 0;
+    let lastRadioListSig = "";
+
+    function isSwitcherVisible() {
+      if (document.hidden) return false;
+      try {
+        if (window.frameElement && !window.frameElement.classList.contains("active")) return false;
+      } catch (_) {}
+      return true;
+    }
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function clsForLine(t) {
+      if (/\[ERR\]|failed|error/i.test(t)) return "ln ln-err";
+      if (/\[WARN\]|lost|disconnect/i.test(t)) return "ln ln-warn";
+      if (/\[CHAT-LOG\]/.test(t)) return "ln ln-chat";
+      if (/\[TRACEROUTE\]|\[PROBE\]/.test(t)) return "ln ln-trace";
+      if (/\[CACHE\]|\[WEB-CACHE\]/.test(t)) return "ln ln-cache";
+      if (/\[SYNC\]|ACTIVE/.test(t)) return "ln ln-ok";
+      return "ln";
+    }
+
+    function pollLogs() {
+      const nat = api();
+      if (!nat || typeof nat.getLogs !== "function") return;
+      const res = nat.getLogs(lastLogSeq);
+      const box = document.getElementById("cmdLogBox");
+      const lines = (res && res.lines) || [];
+      if (lines.length) {
+        const follow = document.getElementById("chkFollow").checked;
+        const frag = document.createDocumentFragment();
+        for (const item of lines) {
+          const div = document.createElement("div");
+          div.className = clsForLine(item.text);
+          div.innerHTML = esc(item.text);
+          frag.appendChild(div);
+          if (item.seq > lastLogSeq) lastLogSeq = item.seq;
+        }
+        box.appendChild(frag);
+        while (box.childElementCount > 500) {
+          box.removeChild(box.firstElementChild);
+        }
+        if (follow) {
+          box.scrollTop = box.scrollHeight;
+        }
+        document.getElementById("logMeta").textContent = `Showing ${box.childElementCount} events · Seq #${lastLogSeq}`;
+      }
+    }
+
+    document.getElementById("cmdLogBox").addEventListener("scroll", () => {
+      const b = document.getElementById("cmdLogBox");
+      const atBottom = (b.scrollHeight - b.scrollTop - b.clientHeight) < 28;
+      document.getElementById("chkFollow").checked = atBottom;
+    });
+
+    document.getElementById("btnClearLog").onclick = () => {
+      document.getElementById("cmdLogBox").innerHTML = "";
+      document.getElementById("logMeta").textContent = "Log cleared (streaming live events...)";
+    };
+
+    document.getElementById("btnCopyLog").onclick = () => {
+      const txt = document.getElementById("cmdLogBox").innerText || "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).catch(() => {});
+      }
+    };
+
+    async function refreshUI() {
+      const nat = api();
+      if (!nat) return;
+      const st = nat.getStatus();
+      const sync = st.sync || {};
+      document.getElementById("stText").textContent = st.status || "Ready";
+
+      // Update top Syncing Progress Card
+      const syncCard = document.getElementById("syncCard");
+      if (sync.active || st.connecting) {
+        const pct = Math.max(8, Math.min(100, Number(sync.percent || 15)));
+        syncCard.classList.add("visible");
+        document.getElementById("syncTitle").innerHTML = `&#9889; Syncing ${esc(sync.name || (st.node && st.node.name) || "Radio")}...`;
+        document.getElementById("syncPct").textContent = pct + "%";
+        document.getElementById("syncPhase").textContent =
+          `${sync.phase || st.status || "Downloading NodeDB..."} (${sync.nodesLoaded || 0} nodes · ${sync.packetsRx || 0} pkts)`;
+        document.getElementById("syncFill").style.width = pct + "%";
+      } else {
+        syncCard.classList.remove("visible");
+      }
+
+      const pill = document.getElementById("stPill");
+      if (sync.active || st.connecting) {
+        pill.textContent = "Syncing " + (sync.percent || 15) + "%";
+        pill.className = "pill sync";
+        document.getElementById("btnDisc").style.display = "";
+      } else if (st.connected && st.node) {
+        pill.textContent = "Connected: " + st.node.name + " (" + st.node.packets + " pkts)";
+        pill.className = "pill live";
+        document.getElementById("btnDisc").style.display = "";
+      } else {
+        pill.textContent = "Standby";
+        pill.className = "pill";
+        document.getElementById("btnDisc").style.display = "none";
+      }
+
+      const list = document.getElementById("radioList");
+      const radios = st.available_radios || [];
+      const nextSig = JSON.stringify(
+        radios.map((r) => [
+          r.address,
+          r.name,
+          r.type,
+          r.state,
+          r.rssi,
+          r.cachedNodes,
+          Boolean((sync.active && sync.addr === r.address) || r.state === "syncing")
+            ? `${sync.phase || ""}:${sync.nodesLoaded || 0}:${Math.round(Number(sync.percent || 20))}`
+            : "",
+        ])
+      );
+      if (nextSig !== lastRadioListSig) {
+        lastRadioListSig = nextSig;
+        if (!radios.length) {
+          list.innerHTML = '<div class="empty">No radios discovered yet. Wake your radio screen and tap <b>Scan BLE Radios</b>.</div>';
+        } else {
+          list.innerHTML = "";
+          radios.forEach((r) => {
+            const isSyncingThis = Boolean((sync.active && sync.addr === r.address) || r.state === "syncing");
+            const isConn = r.state === "connected";
+            const pct = Math.max(10, Math.min(100, Number(sync.percent || 20)));
+            const div = document.createElement("div");
+            div.className = "r-item" + (isSyncingThis ? " syncing" : isConn ? " connected" : "");
+            const rssiTxt = typeof r.rssi === "number" ? ` · RSSI ${r.rssi} dBm` : "";
+            const cacheTxt = r.cachedNodes ? ` · ${r.cachedNodes} cached nodes` : "";
+            const badgeHtml = isSyncingThis
+              ? `<span class="r-badge syn">SYNCING ${pct}%</span>`
+              : isConn
+              ? `<span class="r-badge act">ACTIVE</span>`
+              : "";
+            const inlineBar = isSyncingThis
+              ? `<div class="r-inline-sync">
+                   <div class="r-inline-lbl"><span>${esc(sync.phase || "Syncing NodeDB...")}</span><span>${sync.nodesLoaded || 0} nodes · ${pct}%</span></div>
+                   <div class="pbar-track" style="margin-top:5px;height:6px"><div class="pbar-fill" style="width:${pct}%"></div></div>
+                 </div>`
+              : "";
+            div.innerHTML = `
+              <div class="r-item-main">
+                <div>
+                  <div class="r-name"><span>${esc(r.name)}</span>${badgeHtml}</div>
+                  <div class="r-meta">${esc(r.type.toUpperCase())} · ${esc(r.address)}${rssiTxt}${cacheTxt}</div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${isConn || isSyncingThis
+                    ? '<button class="danger" data-disc="1">Disconnect</button>'
+                    : `<button class="primary" data-conn="${esc(r.address)}" data-type="${esc(r.type)}" data-name="${esc(r.name)}">Connect</button>`}
+                  ${r.cachedNodes ? `<button data-clear="${esc(r.address)}">Clear Cache</button>` : ""}
+                </div>
+              </div>
+              ${inlineBar}
+            `;
+            list.appendChild(div);
+          });
+        }
+      }
+      pollLogs();
+    }
+
+    document.getElementById("btnScan").onclick = async () => {
+      const nat = api();
+      if (!nat) return;
+      const b = document.getElementById("btnScan");
+      b.disabled = true;
+      b.textContent = "Scanning BLE...";
+      try {
+        await nat.scanBle();
+      } catch (e) {
+        alert("BLE Scan error: " + (e.message || e));
+      } finally {
+        b.disabled = false;
+        b.innerHTML = "&#128269; Scan BLE Radios (4.5s)";
+        refreshUI();
+      }
+    };
+
+    document.getElementById("btnDisc").onclick = async () => {
+      const nat = api();
+      if (nat) { await nat.disconnect(); refreshUI(); }
+    };
+
+    document.getElementById("radioList").onclick = async (ev) => {
+      const btn = ev.target.closest("button");
+      const nat = api();
+      if (!btn || !nat) return;
+      if (btn.dataset.disc) {
+        await nat.disconnect();
+      } else if (btn.dataset.conn) {
+        btn.disabled = true;
+        btn.textContent = "Syncing...";
+        const timer = setInterval(refreshUI, 350);
+        try {
+          if (btn.dataset.type === "tcp") await nat.connectTcp(btn.dataset.conn, btn.dataset.name);
+          else await nat.connectBle(btn.dataset.conn, btn.dataset.name);
+        } catch (e) {
+          alert("Connect failed: " + (e.message || e));
+        } finally {
+          clearInterval(timer);
+        }
+      } else if (btn.dataset.clear) {
+        await nat.clearRadioCache(btn.dataset.clear);
+      }
+      refreshUI();
+    };
+
+    document.getElementById("btnTcp").onclick = async () => {
+      const val = document.getElementById("tcpInput").value.trim();
+      const nat = api();
+      if (!val || !nat) return;
+      const timer = setInterval(refreshUI, 350);
+      try {
+        await nat.connectTcp(val);
+        refreshUI();
+      } catch (e) {
+        alert("TCP failed: " + (e.message || e));
+      } finally {
+        clearInterval(timer);
+      }
+    };
+
+    const chkTcpRelayEl = document.getElementById("chkTcpRelay");
+    let relayLoaded = false;
+    async function syncRelayCheckbox() {
+      const nat = api();
+      if (!nat || !chkTcpRelayEl || typeof nat.getBridgeInfo !== "function") return;
+      try {
+        const info = await nat.getBridgeInfo();
+        chkTcpRelayEl.checked = Boolean(info && info.tcpRelayEnabled);
+        relayLoaded = true;
+      } catch (_) {}
+    }
+    if (chkTcpRelayEl) {
+      chkTcpRelayEl.onchange = async () => {
+        const nat = api();
+        if (!nat || typeof nat.setTcpRelay !== "function") return;
+        const info = await nat.setTcpRelay(Boolean(chkTcpRelayEl.checked));
+        chkTcpRelayEl.checked = Boolean(info && info.tcpRelayEnabled);
+      };
+    }
+
+    setInterval(() => {
+      if (!isSwitcherVisible()) return;
+      refreshUI();
+      if (!relayLoaded) syncRelayCheckbox();
+    }, 900);
+    document.addEventListener("visibilitychange", () => {
+      if (isSwitcherVisible()) refreshUI();
+    });
+    try {
+      if (window.frameElement) {
+        new MutationObserver(() => {
+          if (isSwitcherVisible()) refreshUI();
+        }).observe(window.frameElement, { attributes: true, attributeFilter: ["class"] });
+      }
+    } catch (_) {}
+    refreshUI();
+    syncRelayCheckbox();
+  </script>
+</body>
+</html>

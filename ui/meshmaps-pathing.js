@@ -19,7 +19,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function paletteFor(score, unverified) {
@@ -505,7 +506,18 @@
           '</div>' +
           kingRowsHtml +
         '</div>' +
+        '<button type="button" id="mmOpenSpiderBtn" style="margin-top:7px;width:100%;background:#13203b;border:1px solid #38bdf8;color:#e0f2fe;border-radius:7px;padding:6px 10px;font-size:11.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;">\uD83D\uDD78\uFE0F Open Spiderweb Connectedness Map</button>' +
       '</div>';
+
+    var openSpBtn = document.getElementById("mmOpenSpiderBtn");
+    if (openSpBtn) {
+      openSpBtn.onclick = function (ev) {
+        ev.stopPropagation();
+        if (window.MeshMapsTraceHistory && typeof window.MeshMapsTraceHistory.openSpiderweb === "function") {
+          window.MeshMapsTraceHistory.openSpiderweb();
+        }
+      };
+    }
 
     var hdr = document.getElementById("mmConnHdr");
     if (hdr) {

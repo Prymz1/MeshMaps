@@ -27,3 +27,26 @@ data/*
 local-gps.json
 *.bak
 .patch_backups/
+
+# Mobile / Capacitor Android build artifacts
+mobile/.cache/
+mobile/node_modules/
+mobile/www/
+mobile/dist/
+mobile/telemetry/
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/app/src/main/assets/public/
+mobile/android/app/src/main/assets/meshweb/
+mobile/android/capacitor-cordova-android-plugins/
+mobile/android/local.properties
+mobile/scripts/push-zfold.mjs
+mobile/scripts/apk_delivery_server.py
+mobile/scripts/test-phase2*.mjs
+*.apk
+*.aab
+*.idsig
+*.jks
+*.keystore
+keystore.properties

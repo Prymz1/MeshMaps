@@ -1,0 +1,121 @@
+name: Build & Attach Standalone Android APK to GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android-apk:
+    name: Build Standalone Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+          else
+            VER="v$(tr -d '[:space:]v' < VERSION)"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          cache: "gradle"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Prepare Release Keystore
+        id: keystore
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.MESHMAPS_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.MESHMAPS_KEYSTORE_PASSWORD }}
+          K_ALIAS: ${{ secrets.MESHMAPS_KEY_ALIAS }}
+          K_PASS: ${{ secrets.MESHMAPS_KEY_PASSWORD }}
+        run: |
+          KS_FILE="${RUNNER_TEMP}/meshmaps-release.jks"
+          if [[ -n "${KS_B64}" && -n "${KS_PASS}" && -n "${K_ALIAS}" ]]; then
+            echo "${KS_B64}" | base64 -d > "${KS_FILE}"
+            echo "MESHMAPS_KEYSTORE_PATH=${KS_FILE}" >> "${GITHUB_ENV}"
+            echo "MESHMAPS_KEYSTORE_PASSWORD=${KS_PASS}" >> "${GITHUB_ENV}"
+            echo "MESHMAPS_KEY_ALIAS=${K_ALIAS}" >> "${GITHUB_ENV}"
+            echo "MESHMAPS_KEY_PASSWORD=${K_PASS:-$KS_PASS}" >> "${GITHUB_ENV}"
+            echo "HAS_PROD_KEYSTORE=true" >> "${GITHUB_ENV}"
+          else
+            echo "No MESHMAPS_KEYSTORE_BASE64 secret configured; generating ephemeral signing key for CI build verification."
+            keytool -genkeypair -v \
+              -keystore "${KS_FILE}" \
+              -storetype PKCS12 \
+              -alias meshmaps \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass meshmaps-ci-pass \
+              -keypass meshmaps-ci-pass \
+              -dname "CN=MeshMaps,O=Prymz,C=US"
+            echo "MESHMAPS_KEYSTORE_PATH=${KS_FILE}" >> "${GITHUB_ENV}"
+            echo "MESHMAPS_KEYSTORE_PASSWORD=meshmaps-ci-pass" >> "${GITHUB_ENV}"
+            echo "MESHMAPS_KEY_ALIAS=meshmaps" >> "${GITHUB_ENV}"
+            echo "MESHMAPS_KEY_PASSWORD=meshmaps-ci-pass" >> "${GITHUB_ENV}"
+            echo "HAS_PROD_KEYSTORE=false" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Install Mobile Dependencies & Build Signed Release APK
+        working-directory: mobile
+        run: |
+          npm ci
+          npm run apk:release
+
+      - name: Stage Release APK & SHA-256 Checksums
+        shell: bash
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          mkdir -p dist-apk
+          SRC_APK=$(find mobile/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [[ -z "${SRC_APK}" ]]; then
+            echo "Release APK not found!" >&2
+            exit 1
+          fi
+          cp "${SRC_APK}" "dist-apk/MeshMaps-Android.apk"
+          cp "${SRC_APK}" "dist-apk/MeshMaps-Android-${VER}.apk"
+          (cd dist-apk && sha256sum MeshMaps-Android.apk "MeshMaps-Android-${VER}.apk" > SHA256SUMS.txt)
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeshMaps-Android-${{ steps.ver.outputs.version }}
+          path: dist-apk/*
+
+      - name: Publish Standalone APK to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v') && env.HAS_PROD_KEYSTORE == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist-apk/MeshMaps-Android.apk
+            dist-apk/MeshMaps-Android-${{ steps.ver.outputs.version }}.apk
+            dist-apk/SHA256SUMS.txt

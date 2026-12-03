@@ -14,12 +14,12 @@ MeshMaps is a local all-in-one dashboard for **Meshtastic** networks. It combine
 
 ---
 
-## Step 1: Install Prerequisites
+## Step 1: Choose Your Platform
 
-You only need **Docker Desktop** installed before running MeshMaps:
+MeshMaps runs across **Android (Standalone Offline APK)**, **Windows Desktop**, **Raspberry Pi (`arm64`)**, and **Linux / macOS**:
 
-1. Download and install **[Docker Desktop](https://www.docker.com/products/docker-desktop/)** (Windows, macOS, or Linux).
-2. Open **Docker Desktop** and wait until the bottom-left status bar says **Engine running**.
+* **Android Phones, Tablets & Foldables:** No PC, server, or Docker needed — jump straight to **[Android Standalone App (`.apk`)](#android-standalone-offline-app-apk)** below.
+* **Desktop & Raspberry Pi:** Install **[Docker Desktop](https://www.docker.com/products/docker-desktop/)** (Windows/macOS) or Docker Engine (Linux/Raspberry Pi) and wait until the engine is running.
 
 > **Windows Users:** You do **not** need to install Python or Bluetooth libraries manually. `Start-MeshMaps.bat` automatically creates a local `.venv` and launches the Windows Bluetooth/USB bridge in the background.
 
@@ -27,13 +27,25 @@ You only need **Docker Desktop** installed before running MeshMaps:
 
 ## Step 2: Download & Start MeshMaps
 
+### Android Standalone Offline App (`.apk`)
+
+Run the full 906.875 MHz 3D Terrain RF solver, BLE & Wi-Fi/TCP multi-radio switcher, screen-off 34s Auto-Trace service, offline DEM & `.pmtiles` cache, and embedded `@meshtastic/web` client directly on your Android phone, tablet, or foldable:
+
+1. **Download the latest standalone `.apk`** from **[GitHub Releases](https://github.com/Prymz1/MeshMaps/releases/latest)** (direct link: **[`MeshMaps-Android.apk`](https://github.com/Prymz1/MeshMaps/releases/latest/download/MeshMaps-Android.apk)**).
+   * *Note: Compiled `.apk` binaries are published exclusively on GitHub Releases so `git clone` and `git pull` remain fast and lightweight.*
+2. Open **`MeshMaps-Android.apk`** on your Android device to install, then launch **MeshMaps** and grant Bluetooth & Location/Notification permissions when prompted.
+3. Tap **`☰`** (top-right) → **Radio Switcher** → **Scan BLE Radios** (or add a Wi-Fi/TCP node) to connect.
+4. *(Optional — Build from source):* `cd mobile && npm ci && npm run apk:release`
+
+---
+
 ### Windows (1-Click Setup — Easiest)
 
 1. **Get the files:**
    * **No command line needed:** Click the green **Code** button on GitHub → **Download ZIP**, then extract the `MeshMaps` folder anywhere on your `C:` drive.
    * **Or clone with Git** in PowerShell:
      ```powershell
-     git clone https://Prymz1@github.com/Prymz1/MeshMaps.git
+     git clone https://github.com/Prymz1/MeshMaps.git
      cd MeshMaps
      ```
 2. Make sure **Docker Desktop** is open and running.
@@ -62,7 +74,7 @@ docker compose up -d
 
 1. Clone the repository and enter the folder:
    ```bash
-   git clone https://Prymz1@github.com/Prymz1/MeshMaps.git
+   git clone https://github.com/Prymz1/MeshMaps.git
    cd MeshMaps
    ```
 2. Run the launcher script:
@@ -145,6 +157,7 @@ MeshMaps/
 ├── ui/                       # MapLibre RF map, Connectedness HUD & workspace shell
 ├── meshtastic-web/           # Patched @meshtastic/web client & auto-connect script
 ├── nginx/                    # Reverse proxy & local elevation tile cache config
+├── mobile/                   # Standalone Offline Android app (Capacitor + BLE + RF Web Worker)
 └── data/                     # Local runtime caches (git-ignored) & .pmtiles folder
 ```
 

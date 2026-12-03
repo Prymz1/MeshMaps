@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <title>MeshMaps &mdash; Off-Grid LoRa Mesh &amp; RF Mapper</title>
   <link rel="icon" type="image/png" href="./assets/meshmaps-icon.png" />
   <link rel="stylesheet" href="./lib/maplibre-gl.css" />
@@ -215,6 +215,58 @@
     .los-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; margin-bottom: 4px; gap: 4px; }
     .los-stat { font-weight: 700; }
     .los-svg { width: 100%; height: 68px; display: block; border-radius: 4px; background: #060a12; }
+
+    /* Node Power, mAh, Voltage & Solar Telemetry Card + Starred Nodes */
+    .pwr-box {
+      background: #090e1a; border: 1px solid #1e293b; border-radius: 7px;
+      padding: 6px 8px; margin: 6px 0 8px;
+    }
+    .pwr-box.solar { border-color: rgba(251, 191, 36, 0.45); background: linear-gradient(180deg, #0d1322 0%, #090e1a 100%); }
+    .pwr-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; gap: 4px; flex-wrap: wrap; margin-bottom: 4px; }
+    .pwr-pill-btn {
+      background: #131d31; border: 1px solid #2d3f5e; color: #bae6fd; border-radius: 5px;
+      padding: 2px 6px; font-size: 9.8px; font-weight: 700; cursor: pointer; line-height: 1.35;
+    }
+    .pwr-pill-btn.custom-mah { background: #0c2938; border-color: #38bdf8; color: #7dd3fc; }
+    .pwr-pill-btn.solar-on { background: #291f08; border-color: #eab308; color: #fde68a; }
+    .pwr-mah-editor {
+      display: none; flex-direction: column; gap: 6px; margin: 5px 0 6px; padding: 7px;
+      background: #0d1526; border: 1px solid #293b59; border-radius: 6px;
+    }
+    .pwr-mah-editor.open { display: flex; }
+    .pwr-mah-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .pwr-mah-chip {
+      padding: 2px 6px; font-size: 10px; font-weight: 700; border-radius: 4px;
+      background: #162136; border: 1px solid #2d3f5e; color: #cbd5e1; cursor: pointer;
+    }
+    .pwr-mah-chip.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .pwr-mah-custom-row { display: flex; align-items: center; gap: 5px; }
+    .pwr-mah-in {
+      flex: 1; min-width: 0; padding: 4px 7px !important; font-size: 11.5px !important;
+      border-radius: 5px !important; background: #060a12 !important; border: 1px solid #334155 !important;
+      color: #f8fafc !important; font-variant-numeric: tabular-nums;
+    }
+    .pwr-mah-save {
+      padding: 4px 8px !important; font-size: 10.5px !important; font-weight: 700;
+      background: #0284c7 !important; border-color: #38bdf8 !important; color: #fff !important;
+    }
+    .pwr-mah-reset {
+      padding: 4px 7px !important; font-size: 10.5px !important;
+      background: #1e293b !important; border-color: #334155 !important; color: #cbd5e1 !important;
+    }
+    .pwr-svg { width: 100%; height: 74px; display: block; border-radius: 5px; background: #060a12; border: 1px solid #131d30; }
+    .pwr-foot {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;
+      font-size: 10.5px; color: #cbd5e1; margin-top: 5px; line-height: 1.3;
+    }
+    .nd-star-btn {
+      background: #131c2e; border: 1px solid #2d3d56; color: #94a3b8; border-radius: 6px;
+      font-size: 13px; padding: 2px 7px; cursor: pointer; line-height: 1.1;
+    }
+    .nd-star-btn.starred { background: #291f08; border-color: #f59e0b; color: #fbbf24; box-shadow: 0 0 8px rgba(245, 158, 11, 0.35); }
+    .node-bar .nb-star { display: none; font-size: 9.5px; margin-right: 1px; line-height: 1; }
+    .node-bar.starred-node .nb-star { display: inline; }
+    .node-bar.starred-node { border-color: #fbbf24 !important; }
 
     /* SPOF Tower-Drop Simulation UI */
     .spof-banner {
@@ -463,8 +515,8 @@
     .mm-ws-frame { flex: 1; width: 100%; border: 0; background: #0d1117; display: none; }
     .mm-ws-frame.active { display: block; }
 
-    .nd-btns { display: flex; gap: 5px; }
-    .nd-btns button { flex: 1; padding: 6px 7px; font-size: 11.5px; font-weight: 600; }
+    .nd-btns { display: flex; flex-wrap: wrap; gap: 5px; }
+    .nd-btns button { flex: 1 1 auto; padding: 6px 7px; font-size: 11.5px; font-weight: 600; }
     .btn-trace { background: #581c87; border-color: #a855f7; color: #faf5ff; }
     .btn-trace:hover { background: #6b21a8; }
   </style>
@@ -625,7 +677,7 @@
     </button>
     <div id="mmNavDropdown">
       <div class="mm-dd-hdr">
-        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.6.0</span></span>
+        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.8.0</span></span>
         <span id="mmMenuRadioLbl" class="mm-dd-sub">Standby</span>
       </div>
       <button type="button" class="mm-nav-item active" data-mm-view="map">
@@ -737,6 +789,7 @@
             <label class="toggle" title="Hide inactive/offline nodes completely"><input type="checkbox" id="chkHideOff" /> Live Only</label>
             <label class="toggle" title="Show ONLY confirmed Traced nodes &amp; routes"><input type="checkbox" id="chkTracedOnly" /> Traced Only</label>
             <label class="toggle" title="Show ONLY proven Auto-Trace KING backbone nodes"><input type="checkbox" id="chkKingOnly" /> <span id="lblKingOnlyTxt">&#128081; King Only</span></label>
+            <label class="toggle" title="Show ONLY Starred / Favorited nodes"><input type="checkbox" id="chkStarredOnly" /> <span id="lblStarredOnlyTxt">&#11088; Starred</span></label>
             <label class="toggle" title="Filter by estimated DEM Line-of-Sight / Graze"><input type="checkbox" id="chkEstLos" /> &#128225; LOS/Graze</label>
             <label class="toggle" title="Only render route &amp; LOS lines for the currently clicked node"><input type="checkbox" id="chkSelRouteOnly" checked /> &#127919; Selected Route</label>
           </div>
@@ -808,8 +861,6 @@
             <label class="toggle"><input type="checkbox" id="chkBike" /> Bikeways</label>
             <label class="toggle"><input type="checkbox" id="chkRail" /> Railways</label>
             <label class="toggle disabled" id="lblSat"><input type="checkbox" id="chkSat" disabled /> Satellite</label>
-            <label class="toggle disabled" id="lblNautical"><input type="checkbox" id="chkNautical" disabled /> Nautical</label>
-            <label class="toggle disabled" id="lblNyHi"><input type="checkbox" id="chkNyHi" disabled /> NY Hi-Res</label>
             <label class="toggle" id="lblRoads"><input type="checkbox" id="chkRoads" checked /> Roads</label>
           </div>
         </div>
@@ -855,6 +906,7 @@
   </div>
 
 
+  <script src="./mobile-native.js"></script>
   <script src="./lib/maplibre-gl.js"></script>
   <script src="/meshmaps-pathing.js?v=20261130_220208"></script>
   <script src="/trace-history.js?v=20261130_220208"></script>
@@ -863,7 +915,50 @@
     let map, srcKey, profile = 'car', startPt = null, endPt = null, startMk = null, endMk = null;
     let terrainKey = null, satKey = null, nyHiKey = null, nauticalKeys = [], baseFillIds = [];
     let geolocate = null, myGpsPt = null, localRadioGps = null;
-    let meshOn = true, pathsOn = true, kingsOn = true, traceRfOn = true, tracedOnly = false, kingOnly = false;
+    let meshOn = true, pathsOn = true, kingsOn = true, traceRfOn = true, tracedOnly = false, kingOnly = false, starredOnly = false;
+    const starredNodeIds = new Set(JSON.parse(localStorage.getItem('nomad_starred_nodes_v1') || '[]'));
+    const unstarredRadioOverrides = new Set(JSON.parse(localStorage.getItem('nomad_unstarred_radio_v1') || '[]'));
+    function isNodeStarred(n) {
+      if (!n) return false;
+      const idLow = String(n._id || n.id || '').toLowerCase();
+      if (!idLow) return false;
+      if (starredNodeIds.has(idLow)) return true;
+      if (n.isFavorite && !unstarredRadioOverrides.has(idLow)) return true;
+      return false;
+    }
+    function toggleNodeStarred(n) {
+      if (!n) return false;
+      const idLow = String(n._id || n.id || '').toLowerCase();
+      if (!idLow) return false;
+      const cur = isNodeStarred(n);
+      if (cur) {
+        starredNodeIds.delete(idLow);
+        if (n.isFavorite) unstarredRadioOverrides.add(idLow);
+      } else {
+        starredNodeIds.add(idLow);
+        unstarredRadioOverrides.delete(idLow);
+      }
+      try {
+        localStorage.setItem('nomad_starred_nodes_v1', JSON.stringify(Array.from(starredNodeIds)));
+        localStorage.setItem('nomad_unstarred_radio_v1', JSON.stringify(Array.from(unstarredRadioOverrides)));
+      } catch (e) {}
+      syncStarredBadgeCount();
+      recomputeMeshTopology();
+      renderNodeBars();
+      return !cur;
+    }
+    function syncStarredBadgeCount() {
+      const lbl = document.getElementById('lblStarredOnlyTxt');
+      if (!lbl) return;
+      let cnt = 0;
+      const seenIds = new Set();
+      (Array.isArray(latestNodes) ? latestNodes : []).forEach(nd => {
+        const k = String(nd._id || nd.id || '').toLowerCase();
+        if (k && !seenIds.has(k) && isNodeStarred(nd)) { seenIds.add(k); cnt++; }
+      });
+      starredNodeIds.forEach(k => { if (!seenIds.has(k)) cnt++; });
+      lbl.innerHTML = cnt > 0 ? `&#11088; Starred (${cnt})` : `&#11088; Starred`;
+    }
     let latestNodes = [], latestTraces = {}, traceNodeNames = {}, neighborLinks = {};
     let computedRoutes = new Map(), kingNodesMap = new Map(), simDroppedIds = new Set();
 /* MESHMAPS_LOS_KING_V3_START */
@@ -1146,12 +1241,16 @@
             kingNodesMap.clear();
             simDroppedIds.clear();
             if (typeof _pairLosRouteCache !== 'undefined') _pairLosRouteCache.clear();
-            // Forward switch event to embedded Meshtastic Web iframe (:8650) so it reloads the new radio & chats too!
+            // Forward switch event to embedded Meshtastic Web iframe (:8450 / :8650) with explicit targetOrigin
             document.querySelectorAll('iframe').forEach(ifr => {
               try {
                 const src = String(ifr.getAttribute('src') || '');
+                if (!src) return;
                 if (ifr.id === 'mmFrameMeshWeb' || src.indexOf('8450') !== -1 || src.indexOf('8650') !== -1 || src.indexOf('meshtastic') !== -1) {
-                  ifr.contentWindow.postMessage({ type: 'meshmaps-radio-switched', key: nextKey }, '*');
+                  const targetOrigin = new URL(src, window.location.href).origin;
+                  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(targetOrigin) || targetOrigin === window.location.origin) {
+                    ifr.contentWindow.postMessage({ type: 'meshmaps-radio-switched', key: nextKey }, targetOrigin);
+                  }
                 }
               } catch (e) {}
             });
@@ -1164,7 +1263,8 @@
     }
 
     window.addEventListener('message', (ev) => {
-      if (ev && ev.data && ev.data.type === 'meshmaps-radio-switched') {
+      if (!ev || !(ev.origin === window.location.origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(ev.origin || ''))) return;
+      if (ev.data && ev.data.type === 'meshmaps-radio-switched') {
         _checkAndSyncRadioSwitch(true);
         setTimeout(() => _checkAndSyncRadioSwitch(true), 1500);
       }
@@ -1516,7 +1616,8 @@
           const pill = document.createElement('div');
           pill.className = isTarget ? 'mm-probe-fallback-marker' : 'mm-probe-fallback-hop';
           const dotColor = isTarget ? '#fbbf24' : '#38bdf8';
-          const safeLabel = String(nd.shortName || nd.longName || nd.id.slice(-4)).replace(/[<>&]/g, '');
+          const safeLabel = String(nd.shortName || nd.longName || nd.id.slice(-4))
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
           pill.innerHTML = '<span style="width:7px;height:7px;border-radius:50%;background:' + dotColor + ';box-shadow:0 0 6px ' + dotColor + ';"></span><span>' + safeLabel + '</span>';
           wrap.appendChild(pill);
           const mk = new maplibregl.Marker({ element: wrap, anchor: 'center' }).setLngLat([nd.lon, nd.lat]).addTo(m);
@@ -1683,7 +1784,8 @@
     }
 
     window.addEventListener('message', (ev) => {
-      if (ev && ev.data && ev.data.type === 'meshmaps-radio-switched' && typeof window.refreshMeshConnectedness === 'function') {
+      if (!ev || !(ev.origin === window.location.origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(ev.origin || ''))) return;
+      if (ev.data && ev.data.type === 'meshmaps-radio-switched' && typeof window.refreshMeshConnectedness === 'function') {
         setTimeout(() => window.refreshMeshConnectedness('radio-switch'), 600);
       }
     });
@@ -1838,6 +1940,15 @@
       if (localRadioGps) return { lat: localRadioGps.lat, lon: localRadioGps.lng, id: null, label: localRadioGps.name };
       if (myGpsPt) return { lat: myGpsPt.lat, lon: myGpsPt.lng, id: null, label: 'My GPS' };
       return null;
+    }
+
+    function escHtml(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function shortLabelFor(id, markNoGps) {
@@ -2072,7 +2183,7 @@
       const myRun = ++_estLosRunId;
       if (banner && !estLosReady) {
         banner.classList.add('active');
-        banner.innerHTML = `<span>&#128225; Sampling 906.875 MHz DEM profiles from <b>${originRef.label}</b>...</span>`;
+        banner.innerHTML = `<span>&#128225; Sampling 906.875 MHz DEM profiles from <b>${escHtml(originRef.label)}</b>...</span>`;
       }
       const entries = await Promise.all(validNodes.map(async n => {
         const k = n._id || n.id;
@@ -2465,8 +2576,13 @@
       function emitNodeChain(destId, isSel) {
         const destN = byId.get(destId);
         if (!destN || destN.isLocalActive) return [];
+        const _ptCtxNow = window.__mmPastTraceCtx || null;
+        const _inPastTr = Boolean(_ptCtxNow && _ptCtxNow.nodeIds instanceof Set && (_ptCtxNow.nodeIds.has(destId) || _ptCtxNow.nodeIds.has(String(destId).toLowerCase())));
+        // Offline nodes must NEVER display assumed or fallback routes on the map
+        if (!destN._live && !_inPastTr) return [];
         const rt = computedRoutes.get(destId);
-        const mode = rt ? rt.mode : 'assumed';
+        if (!rt) return [];
+        const mode = rt.mode;
         if (mode === 'sim-dropped') return [];
 
         // Avoid redundant assumed/failed lines when LOS/Graze ray is already rendering
@@ -2475,13 +2591,10 @@
         }
 
         let chain = [];
-        if (rt && Array.isArray(rt.gpsPathIds) && rt.gpsPathIds.length >= 2) {
+        if (Array.isArray(rt.gpsPathIds) && rt.gpsPathIds.length >= 2) {
           chain = rt.gpsPathIds.filter(id => byId.has(id));
-        } else if (rt && Array.isArray(rt.pathIds)) {
+        } else if (Array.isArray(rt.pathIds)) {
           chain = rt.pathIds.filter(id => byId.has(id));
-        }
-        if (chain.length < 2 && originId && byId.has(originId) && originId !== destId) {
-          chain = [originId, destId];
         }
         if (chain.length < 2) return [];
 
@@ -2573,7 +2686,7 @@
       if (banner && _estLosOriginRef) {
         banner.classList.add('active');
         banner.innerHTML =
-          `<div>&#128225; <b>906.875 MHz Est. LOS</b> (${_estLosOriginRef.label})</div>` +
+          `<div>&#128225; <b>906.875 MHz Est. LOS</b> (${escHtml(_estLosOriginRef.label)})</div>` +
           `<div style="color:#a7f3d0"><b style="color:#34d399">${_losRenderStats.clear} Clear</b> &middot; ` +
           `<b style="color:#fbbf24">${_losRenderStats.graze} Fresnel Graze</b> &middot; ` +
           `<span style="color:#94a3b8">${_losRenderStats.blocked} Blocked hidden</span></div>`;
@@ -2611,7 +2724,7 @@
         const mappedBadge = k.hasGps ? '' : ' <span style="color:#94a3b8;font-size:10px">(no GPS)</span>';
         const nameStyle = isDropped ? 'text-decoration:line-through;color:#fdba74' : '';
         row.innerHTML = `
-          <span class="k-jump" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${nameStyle}"><b>#${idx + 1} ${k.label}</b>${mappedBadge}</span>
+          <span class="k-jump" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${nameStyle}"><b>#${idx + 1} ${escHtml(k.label)}</b>${mappedBadge}</span>
           <span class="king-share">${k.sharePct}% (${k.count})</span>
           <button class="king-sim-btn ${isDropped ? 'active' : ''}" title="Simulate this KING relay going offline">${isDropped ? 'Restore' : 'Sim Drop'}</button>
         `;
@@ -3034,6 +3147,7 @@
       if (_reRenderKings) renderKingLeaderboard();
       const _koLbl = document.getElementById('lblKingOnlyTxt');
       if (_koLbl) _koLbl.innerHTML = `&#128081; King Only (${kingNodesMap.size})`;
+      syncStarredBadgeCount();
       if (window.MeshMapsPathing && typeof window.MeshMapsPathing.onLiveTopologyUpdated === 'function') {
         try { window.MeshMapsPathing.onLiveTopologyUpdated(); } catch (e) {}
       }
@@ -3051,12 +3165,12 @@
         });
       };
 
-      if (!tracedOnly && !kingOnly) {
+      if (!tracedOnly && !kingOnly && !starredOnly) {
         assumedEdges.forEach(ek => { const [a, b] = ek.split('|'); addEdgeFeat(a, b, 'assumed'); });
         failedEdges.forEach(ek => { const [a, b] = ek.split('|'); addEdgeFeat(a, b, 'failed'); });
       }
       severedEdges.forEach(ek => {
-        if (kingOnly) return;
+        if (kingOnly || starredOnly) return;
         const [a, b] = ek.split('|');
         addEdgeFeat(a, b, 'severed');
       });
@@ -3067,11 +3181,18 @@
           const bKeep = (b === originNode._id) || kingNodesMap.has(b);
           if (!aKeep || !bKeep) return;
         }
+        if (starredOnly) {
+          const na = byId.get(a), nb = byId.get(b);
+          const aStar = (a === originNode._id) || isNodeStarred(na);
+          const bStar = (b === originNode._id) || isNodeStarred(nb);
+          if (!aStar || !bStar) return;
+        }
         addEdgeFeat(a, b, 'traced');
       });
       probingEdges.forEach(ek => { const [a, b] = ek.split('|'); addEdgeFeat(a, b, 'probing'); });
 
-      if (selectedNodeId && computedRoutes.has(selectedNodeId)) {
+      const _selDestNd = selectedNodeId ? byId.get(selectedNodeId) : null;
+      if (selectedNodeId && _selDestNd && _selDestNd._live && computedRoutes.has(selectedNodeId)) {
         const selRt = computedRoutes.get(selectedNodeId);
         const selPath = (selRt && (selRt.gpsPathIds || selRt.pathIds)) || [];
         const isSelFailed = (selRt && selRt.mode === 'failed');
@@ -3147,7 +3268,7 @@
       const spofBanner = document.getElementById('spofBanner');
       if (simDroppedIds.size > 0) {
         spofBanner.classList.add('active');
-        const droppedNames = Array.from(simDroppedIds).map(id => shortLabelFor(id, false)).join(', ');
+        const droppedNames = Array.from(simDroppedIds).map(id => escHtml(shortLabelFor(id, false))).join(', ');
         let lostCnt = 0, reroutedCnt = 0;
         computedRoutes.forEach(r => {
           if (r.mode === 'severed') {
@@ -3164,8 +3285,316 @@
       return { liveCount: liveNodes.length, edgeCount: assumedEdges.size + tracedEdges.size + failedEdges.size };
     }
 
+    const _MAH_PRESETS = [700, 1200, 2000, 3200, 5000, 10000, 20000];
+    const _OCV_CURVE = [
+      [0, 3.20], [10, 3.50], [20, 3.63], [30, 3.69], [40, 3.74],
+      [50, 3.78], [60, 3.83], [70, 3.90], [80, 3.98], [90, 4.08], [100, 4.20]
+    ];
+    function _pctToOcv(pct) {
+      const p = Math.max(0, Math.min(100, Number(pct) || 0));
+      for (let i = 0; i < _OCV_CURVE.length - 1; i++) {
+        const [p0, v0] = _OCV_CURVE[i], [p1, v1] = _OCV_CURVE[i + 1];
+        if (p >= p0 && p <= p1) return v0 + (v1 - v0) * ((p - p0) / Math.max(1, p1 - p0));
+      }
+      return 4.20;
+    }
+    function _ocvToPct(v) {
+      if (v <= _OCV_CURVE[0][1]) return 0;
+      if (v >= _OCV_CURVE[_OCV_CURVE.length - 1][1]) return 100;
+      for (let i = 0; i < _OCV_CURVE.length - 1; i++) {
+        const [p0, v0] = _OCV_CURVE[i], [p1, v1] = _OCV_CURVE[i + 1];
+        if (v >= v0 && v <= v1) return Math.round(p0 + (p1 - p0) * ((v - v0) / Math.max(0.001, v1 - v0)));
+      }
+      return 100;
+    }
+    function _inferPowerProfile(n) {
+      const idLow = String(n._id || n.id || '').toLowerCase();
+      const hw = String(n.hwModel || '').toUpperCase();
+      const role = String(n.role || 'CLIENT').toUpperCase();
+      const nm = `${n.name || ''} ${n.shortName || ''}`.toLowerCase();
+      const isInfra = /ROUTER|REPEATER/.test(role);
+
+      let defaultMah = isInfra ? 3200 : 2000;
+      let baseDrawMa = 26;
+      if (hw.includes('T1000')) { defaultMah = 700; baseDrawMa = 8.5; }
+      else if (hw.includes('T_ECHO')) { defaultMah = 850; baseDrawMa = 9.5; }
+      else if (hw.includes('T114')) { defaultMah = 1100; baseDrawMa = 11.0; }
+      else if (hw.includes('SOLAR')) { defaultMah = 3200; baseDrawMa = 10.5; }
+      else if (hw.includes('RAK4631') || hw.includes('WIO') || hw.includes('NRF52') || hw.includes('NANO_G2')) {
+        defaultMah = isInfra ? 3200 : 2000;
+        baseDrawMa = 10.5;
+      } else if (hw.includes('T_WATCH')) { defaultMah = 470; baseDrawMa = 52; }
+      else if (hw.includes('T_DECK')) { defaultMah = 2000; baseDrawMa = 92; }
+      else if (hw.includes('TBEAM')) { defaultMah = 3000; baseDrawMa = 66; }
+      else if (hw.includes('STATION_G')) { defaultMah = 5000; baseDrawMa = 105; }
+      else if (hw.includes('PAPER')) { defaultMah = 1200; baseDrawMa = 46; }
+      else if (hw.includes('HELTEC') || hw.includes('XIAO_S3') || hw.includes('TLORA')) {
+        defaultMah = isInfra ? 3000 : 1200;
+        baseDrawMa = 74;
+      } else if (isInfra) {
+        baseDrawMa = 14;
+      }
+
+      const txBoost = (typeof n.airUtilTx === 'number' && n.airUtilTx > 0) ? (n.airUtilTx * 2.2) : 0;
+      const drawMa = (typeof n.currentMa === 'number' && Math.abs(n.currentMa) > 1)
+        ? Math.abs(n.currentMa)
+        : (baseDrawMa + txBoost);
+
+      let customMah = 0;
+      let solarPref = null;
+      try {
+        customMah = Number(localStorage.getItem('mm_pwr_mah_' + idLow) || '0') || 0;
+        const sp = localStorage.getItem('mm_pwr_solar_' + idLow);
+        if (sp === '1') solarPref = true;
+        else if (sp === '0') solarPref = false;
+      } catch (e) {}
+
+      const capMah = customMah > 0 ? customMah : defaultMah;
+      const hist = Array.isArray(n.powerHistory) ? n.powerHistory.slice() : [];
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      let hasBatt = typeof n.battery === 'number' && Number.isFinite(n.battery);
+      let hasVolt = typeof n.voltage === 'number' && Number.isFinite(n.voltage) && n.voltage > 1.8;
+      if (!hasBatt && !hasVolt && hist.length > 0) {
+        const lastH = hist[hist.length - 1];
+        if (typeof lastH.pct === 'number') { n.battery = lastH.pct; hasBatt = true; }
+        if (typeof lastH.v === 'number') { n.voltage = lastH.v; hasVolt = true; }
+      }
+
+      const extPwr = Boolean(n.extPower || (hasBatt && n.battery > 100) || (hasVolt && n.voltage >= 4.21) || (typeof n.solarV === 'number' && n.solarV >= 4.45));
+      const pct = hasBatt
+        ? Math.max(0, Math.min(100, Math.round(n.battery)))
+        : (hasVolt ? _ocvToPct(n.voltage) : null);
+      const volts = hasVolt
+        ? Number(n.voltage)
+        : (pct !== null ? (extPwr ? 4.22 : _pctToOcv(pct)) : null);
+
+      if (pct !== null && volts !== null && hist.length === 0) {
+        hist.push({ ts: n.lastHeard || nowSec, pct, v: volts, extPower: extPwr });
+      }
+
+      // Detect recharging steps across history
+      let hadRechargeStep = false;
+      for (let i = 1; i < hist.length; i++) {
+        if ((hist[i].pct - hist[i - 1].pct) >= 2 || (hist[i].v - hist[i - 1].v) >= 0.035 || hist[i].extPower) {
+          hadRechargeStep = true;
+          break;
+        }
+      }
+
+      const autoSolar = Boolean(
+        hw.includes('SOLAR') ||
+        /\bsolar\b|\bsun\b|\bpv\b|panel|\u2600/.test(nm) ||
+        (typeof n.solarV === 'number' && n.solarV >= 4.45) ||
+        hadRechargeStep ||
+        (extPwr && isInfra)
+      );
+      const isSolar = solarPref !== null ? solarPref : autoSolar;
+
+      return { idLow, capMah, defaultMah, hasCustomMah: customMah > 0, drawMa, pct, volts, extPwr, isSolar, hist, nowSec };
+    }
+
+    function _fmtDurationHrs(hrs) {
+      if (!Number.isFinite(hrs) || hrs <= 0) return '< 15m';
+      if (hrs >= 48) return `~${(hrs / 24).toFixed(1)} days`;
+      const h = Math.floor(hrs);
+      const m = Math.round((hrs - h) * 60);
+      if (h === 0) return `~${Math.max(1, m)}m`;
+      return m > 0 ? `~${h}h ${m}m` : `~${h}h`;
+    }
+
+    function _buildMahEditorHtml(info) {
+      const chips = _MAH_PRESETS.map(v => {
+        const lbl = v >= 10000 ? `${v / 1000}Ah` : `${v}`;
+        return `<button type="button" class="pwr-mah-chip${info.capMah === v ? ' active' : ''}" data-mah-preset="${v}">${lbl}</button>`;
+      }).join('');
+      return `
+        <div class="pwr-mah-editor" data-mah-editor="1">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:10px;color:#94a3b8;">
+            <span>Battery Capacity (100&ndash;500,000 mAh)</span>
+            <span style="color:#64748b">Default: ${info.defaultMah} mAh</span>
+          </div>
+          <div class="pwr-mah-chips">${chips}</div>
+          <div class="pwr-mah-custom-row">
+            <input type="number" inputmode="numeric" min="100" max="500000" step="50" class="pwr-mah-in" value="${info.capMah}" placeholder="Custom mAh" />
+            <button type="button" class="pwr-mah-save" data-mah-save="1">Save</button>
+            ${info.hasCustomMah ? `<button type="button" class="pwr-mah-reset" data-mah-reset="1" title="Reset to hardware default (${info.defaultMah} mAh)">Auto</button>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    function buildNodePowerSectionHtml(n) {
+      const info = _inferPowerProfile(n);
+      const mahBtnCls = `pwr-pill-btn${info.hasCustomMah ? ' custom-mah' : ''}`;
+      if (info.pct === null || info.volts === null) {
+        return `
+          <div class="pwr-box">
+            <div class="pwr-hdr">
+              <span style="color:#94a3b8;font-weight:700">&#9889; Power Profile</span>
+              <span style="display:inline-flex;gap:5px;align-items:center;">
+                <span style="color:#64748b">Awaiting telemetry</span>
+                <button type="button" class="${mahBtnCls}" data-pwr-mah="1" title="Set custom or preset battery mAh capacity">${info.capMah}mAh &#9998;</button>
+              </span>
+            </div>
+            ${_buildMahEditorHtml(info)}
+          </div>`;
+      }
+
+      const remMah = Math.round((info.pct / 100) * info.capMah);
+      const hist = info.hist;
+      const spanSec = hist.length >= 2 ? Math.max(0, hist[hist.length - 1].ts - hist[0].ts) : 0;
+      const spanHrs = spanSec / 3600;
+
+      // Overall & recent (last 3h) battery % slopes (%/hr)
+      let netSlopePctHr = 0;
+      let recentSlopePctHr = 0;
+      if (hist.length >= 2 && spanHrs >= 0.08) {
+        netSlopePctHr = (hist[hist.length - 1].pct - hist[0].pct) / spanHrs;
+        const cutoffTs = hist[hist.length - 1].ts - 10800;
+        let rIdx = 0;
+        for (let i = hist.length - 2; i >= 0; i--) {
+          rIdx = i;
+          if (hist[i].ts <= cutoffTs) break;
+        }
+        const rHrs = (hist[hist.length - 1].ts - hist[rIdx].ts) / 3600;
+        recentSlopePctHr = rHrs >= 0.05 ? ((hist[hist.length - 1].pct - hist[rIdx].pct) / rHrs) : netSlopePctHr;
+      }
+
+      const physicsDrainPctHr = (info.drawMa / Math.max(100, info.capMah)) * 100;
+      let estLabel = '';
+      let estSub = '';
+      let projEndPct = info.pct;
+      let isIndefinite = false;
+      const activelyCharging = Boolean(info.extPower || recentSlopePctHr > 0.15 || (typeof n.currentMa === 'number' && n.currentMa > 3));
+
+      if (info.isSolar || activelyCharging) {
+        const hasLongDeficit = spanHrs >= 6.0 && netSlopePctHr < -0.25 && !activelyCharging;
+        const chargingWell = activelyCharging || netSlopePctHr >= -0.15 || (spanHrs < 6.0 && info.pct >= 45);
+        if (chargingWell || !hasLongDeficit) {
+          isIndefinite = true;
+          estLabel = `<span style="color:#34d399;font-weight:800">Indefinitely &#9728;&#65039;</span>`;
+          if (activelyCharging && recentSlopePctHr > 0.15) {
+            estSub = `Recharging +${recentSlopePctHr.toFixed(1)}%/hr`;
+          } else if (info.extPower) {
+            estSub = `Solar / External Float (${info.volts.toFixed(2)}V)`;
+          } else if (spanHrs < 6.0) {
+            estSub = `Solar healthy &middot; gathering 24h cycle`;
+          } else {
+            estSub = `Solar net balanced`;
+          }
+          projEndPct = Math.min(100, Math.max(info.pct, info.pct + Math.max(4, recentSlopePctHr * 3)));
+        } else {
+          const drainRate = Math.abs(netSlopePctHr);
+          const hrsLeft = info.pct / Math.max(0.08, drainRate);
+          estLabel = `<span style="color:#fbbf24;font-weight:800">${_fmtDurationHrs(hrsLeft)}</span>`;
+          estSub = `Solar deficit (-${drainRate.toFixed(2)}%/hr)`;
+          projEndPct = Math.max(0, info.pct - drainRate * 12);
+        }
+      } else {
+        let effDrainPctHr = physicsDrainPctHr;
+        if (spanHrs >= 0.18 && netSlopePctHr < -0.04) {
+          const empiricalW = Math.min(0.88, spanHrs / 2.0);
+          effDrainPctHr = Math.abs(netSlopePctHr) * empiricalW + physicsDrainPctHr * (1 - empiricalW);
+        }
+        const hrsLeft = info.pct <= 0 ? 0 : (info.pct / Math.max(0.05, effDrainPctHr));
+        const runOutDate = new Date((info.nowSec + hrsLeft * 3600) * 1000);
+        const etaClock = hrsLeft < 72
+          ? runOutDate.toLocaleTimeString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+          : runOutDate.toLocaleDateString([], { month: 'short', day: 'numeric' });
+        const col = hrsLeft < 8 ? '#f87171' : (hrsLeft < 24 ? '#fbbf24' : '#38bdf8');
+        estLabel = `<span style="color:${col};font-weight:800">${_fmtDurationHrs(hrsLeft)}</span>`;
+        estSub = `Empty ${etaClock} (~${Math.round(info.drawMa)}mA)`;
+        projEndPct = Math.max(0, info.pct - effDrainPctHr * Math.min(12, Math.max(3, hrsLeft * 0.45)));
+      }
+
+      // Build crisp SVG Power & Solar Graph (W=284, H=74)
+      const W = 284, H = 74, padL = 26, padR = 8, padT = 8, padB = 15;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const histW = Math.round(plotW * 0.72);
+      const yForPct = (p) => padT + plotH - (Math.max(0, Math.min(100, p)) / 100) * plotH;
+
+      const tMin = hist.length >= 2 ? hist[0].ts : (info.nowSec - 3600);
+      const tMax = Math.max(tMin + 60, hist.length >= 2 ? hist[hist.length - 1].ts : info.nowSec);
+      const pts = hist.length >= 2
+        ? hist.map(s => [padL + ((s.ts - tMin) / (tMax - tMin)) * histW, yForPct(s.pct), s])
+        : [[padL, yForPct(info.pct), hist[0]], [padL + histW, yForPct(info.pct), hist[0]]];
+
+      const linePts = pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+      const areaPts = `${pts[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} ${linePts} ${pts[pts.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)}`;
+      const lineCol = (info.isSolar || activelyCharging) ? '#10b981' : (info.pct <= 20 ? '#ef4444' : (info.pct <= 40 ? '#f59e0b' : '#22d3ee'));
+      const areaFill = (info.isSolar || activelyCharging) ? 'rgba(16,185,129,0.18)' : 'rgba(34,211,238,0.15)';
+
+      // Highlight upward solar recharge segments in warm gold
+      let chargeSegs = '';
+      for (let i = 1; i < pts.length; i++) {
+        if (pts[i][2] && pts[i - 1][2] && (pts[i][2].pct > pts[i - 1][2].pct || pts[i][2].extPower)) {
+          chargeSegs += `<line x1="${pts[i - 1][0].toFixed(1)}" y1="${pts[i - 1][1].toFixed(1)}" x2="${pts[i][0].toFixed(1)}" y2="${pts[i][1].toFixed(1)}" stroke="#fbbf24" stroke-width="2.4" stroke-linecap="round" />`;
+        }
+      }
+
+      // Forward projection curve (right 28% of chart)
+      const curX = padL + histW;
+      const curY = yForPct(info.pct);
+      const endX = padL + plotW;
+      let projPath = '';
+      if (isIndefinite) {
+        const midX1 = curX + (endX - curX) * 0.36;
+        const midX2 = curX + (endX - curX) * 0.72;
+        const dipY = yForPct(Math.max(25, info.pct - 4));
+        const peakY = yForPct(Math.min(100, Math.max(info.pct + 5, projEndPct)));
+        projPath = `<path d="M ${curX.toFixed(1)} ${curY.toFixed(1)} Q ${midX1.toFixed(1)} ${dipY.toFixed(1)}, ${midX2.toFixed(1)} ${peakY.toFixed(1)} T ${endX.toFixed(1)} ${yForPct(Math.min(100, Math.max(info.pct, 92))).toFixed(1)}" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="3,2.5" />`;
+      } else {
+        projPath = `<line x1="${curX.toFixed(1)}" y1="${curY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${yForPct(projEndPct).toFixed(1)}" stroke="${lineCol}" stroke-width="1.7" stroke-dasharray="3,3" opacity="0.85" />`;
+      }
+
+      const spanLbl = hist.length >= 2 && spanSec >= 120
+        ? (spanHrs >= 1 ? `-${spanHrs.toFixed(1)}h` : `-${Math.round(spanSec / 60)}m`)
+        : 'Live';
+
+      return `
+        <div class="pwr-box${info.isSolar ? ' solar' : ''}">
+          <div class="pwr-hdr">
+            <span style="color:#f1f5f9;font-weight:700;display:inline-flex;align-items:center;gap:4px;">
+              &#9889; ${info.volts.toFixed(2)}V &middot; <span style="color:${lineCol}">${info.pct}%</span>
+              <span style="color:#94a3b8;font-weight:600">(${remMah}/${info.capMah} mAh)</span>
+            </span>
+            <span style="display:inline-flex;gap:4px;align-items:center;">
+              <button type="button" class="pwr-pill-btn${info.isSolar ? ' solar-on' : ''}" data-pwr-solar="1" title="Toggle Solar Node recharge modeling">&#9728;&#65039; ${info.isSolar ? 'Solar' : 'Batt'}</button>
+              <button type="button" class="${mahBtnCls}" data-pwr-mah="1" title="Set custom or preset battery mAh capacity">${info.capMah}mAh &#9998;</button>
+            </span>
+          </div>
+          ${_buildMahEditorHtml(info)}
+          <svg viewBox="0 0 ${W} ${H}" class="pwr-svg" preserveAspectRatio="none">
+            <line x1="${padL}" y1="${yForPct(100).toFixed(1)}" x2="${endX}" y2="${yForPct(100).toFixed(1)}" stroke="#162136" stroke-width="1" />
+            <line x1="${padL}" y1="${yForPct(50).toFixed(1)}" x2="${endX}" y2="${yForPct(50).toFixed(1)}" stroke="#162136" stroke-width="1" />
+            <line x1="${padL}" y1="${yForPct(20).toFixed(1)}" x2="${endX}" y2="${yForPct(20).toFixed(1)}" stroke="rgba(239,68,68,0.35)" stroke-width="1" stroke-dasharray="2,2" />
+            <line x1="${curX}" y1="${padT}" x2="${curX}" y2="${padT + plotH}" stroke="rgba(148,163,184,0.25)" stroke-width="1" stroke-dasharray="2,2" />
+            <text x="${padL - 3}" y="${yForPct(100) + 3}" fill="#64748b" font-size="8.5" text-anchor="end">100%</text>
+            <text x="${padL - 3}" y="${yForPct(50) + 3}" fill="#64748b" font-size="8.5" text-anchor="end">50%</text>
+            <text x="${padL - 3}" y="${yForPct(0) + 2}" fill="#64748b" font-size="8.5" text-anchor="end">0%</text>
+            <polygon points="${areaPts}" fill="${areaFill}" />
+            <polyline points="${linePts}" fill="none" stroke="${lineCol}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+            ${chargeSegs}
+            ${projPath}
+            <circle cx="${curX.toFixed(1)}" cy="${curY.toFixed(1)}" r="3.4" fill="${lineCol}" stroke="#f8fafc" stroke-width="1.3" />
+            <text x="${padL}" y="${H - 3}" fill="#64748b" font-size="8.5">${spanLbl}</text>
+            <text x="${curX}" y="${H - 3}" fill="#cbd5e1" font-size="8.5" font-weight="700" text-anchor="middle">Now</text>
+            <text x="${endX}" y="${H - 3}" fill="#94a3b8" font-size="8.5" text-anchor="end">Forecast &rarr;</text>
+          </svg>
+          <div class="pwr-foot">
+            <span>Est. Runtime: ${estLabel}</span>
+            <span style="color:#94a3b8;font-size:10px">${estSub}</span>
+          </div>
+        </div>
+      `;
+    }
+
     function buildNodeDropdownCard(n) {
       const wrap = document.createElement('div');
+      wrap.setAttribute('data-node-id', String(n.id || n._id || '').toLowerCase());
+      const isStarred = isNodeStarred(n);
       const ref = getReferenceOrigin();
       let distStr = '—';
       if (n.isLocalActive) {
@@ -3191,30 +3620,31 @@
           hopStr = `<span style="color:#fb923c;font-weight:700">Simulated Offline</span>`;
           chainHtml = `<div class="nd-chain severed">Tower disabled in SPOF What-If mode. Click <b>Restore</b> below to bring it back online.</div>`;
         } else if (rt.mode === 'severed') {
-          const dLbl = shortLabelFor(rt.droppedRelayId, false);
+          const dLbl = escHtml(shortLabelFor(rt.droppedRelayId, false));
           hopStr = rt.hasBackup
             ? `<span style="color:#fbbf24;font-weight:700">Reroute Needed (${dLbl} down)</span>`
             : `<span style="color:#f97316;font-weight:700">Isolated (${dLbl} down)</span>`;
-          const origStr = (rt.origPathIds || []).map(id => shortLabelFor(id, true)).join(' &rarr; ');
-          const altStr = rt.hasBackup ? `<div style="margin-top:3px;color:#fde68a"><b>Candidate Alt:</b> ${rt.pathIds.map(id => shortLabelFor(id, true)).join(' &rarr; ')}</div>` : '';
+          const origStr = (rt.origPathIds || []).map(id => escHtml(shortLabelFor(id, true))).join(' &rarr; ');
+          const altStr = rt.hasBackup ? `<div style="margin-top:3px;color:#fde68a"><b>Candidate Alt:</b> ${rt.pathIds.map(id => escHtml(shortLabelFor(id, true))).join(' &rarr; ')}</div>` : '';
           chainHtml = `<div class="nd-chain severed"><b>Severed Path:</b> ${origStr}${altStr}</div>`;
         } else if (rt.mode === 'failed') {
           hopStr = `<span style="color:#f87171;font-weight:700">No Connection &#10005;</span>`;
           if (rt.pathIds && rt.pathIds.length >= 2) {
-            chainHtml = `<div class="nd-chain failed"><b>No Connection:</b> ${rt.pathIds.map(id => shortLabelFor(id, true)).join(' &rarr; ')}</div>`;
+            chainHtml = `<div class="nd-chain failed"><b>No Connection:</b> ${rt.pathIds.map(id => escHtml(shortLabelFor(id, true))).join(' &rarr; ')}</div>`;
           }
         } else if (rt.mode === 'pending') {
           hopStr = `${hLbl} &middot; <span style="color:#fcd34d">Tracing...</span>`;
           if (rt.pathIds && rt.pathIds.length >= 2) {
-            chainHtml = `<div class="nd-chain"><b>Probing:</b> ${rt.pathIds.map(id => shortLabelFor(id, true)).join(' &rarr; ')}</div>`;
+            chainHtml = `<div class="nd-chain"><b>Probing:</b> ${rt.pathIds.map(id => escHtml(shortLabelFor(id, true))).join(' &rarr; ')}</div>`;
           }
         } else {
           const mLbl = rt.mode === 'traced' ? '<span style="color:#e879f9">Traced &#10003;</span>' : '<span style="color:#93c5fd">Assumed</span>';
           hopStr = `${hLbl} &middot; ${mLbl}`;
           if (rt.pathIds && rt.pathIds.length >= 2) {
-            const labels = rt.pathIds.map(id => shortLabelFor(id, true)).join(' &rarr; ');
-            const snrNote = (rt.mode === 'traced' && rt.snrs && rt.snrs.length) ? ` <span style="color:#94a3b8">(${rt.snrs.map(s => s + 'dB').join(', ')})</span>` : '';
-            const noGpsHint = labels.includes('*') ? `<div style="font-size:10px;color:#94a3b8;margin-top:2px">* Relay active over RF without GPS coordinates</div>` : '';
+            const rawLabels = rt.pathIds.map(id => shortLabelFor(id, true));
+            const labels = rawLabels.map(l => escHtml(l)).join(' &rarr; ');
+            const snrNote = (rt.mode === 'traced' && rt.snrs && rt.snrs.length) ? ` <span style="color:#94a3b8">(${rt.snrs.map(s => escHtml(s) + 'dB').join(', ')})</span>` : '';
+            const noGpsHint = rawLabels.some(l => l.includes('*')) ? `<div style="font-size:10px;color:#94a3b8;margin-top:2px">* Relay active over RF without GPS coordinates</div>` : '';
             chainHtml = `<div class="nd-chain"><b>${rt.mode === 'traced' ? 'Actual Route' : 'Est. Route'}:</b> ${labels}${snrNote}${noGpsHint}</div>`;
           }
         }
@@ -3232,26 +3662,30 @@
       wrap.innerHTML = `
         <div class="nd-hdr">
           <div>
-            <div class="nd-title">${kingInfo ? '&#128081; ' : ''}${n.name || n.shortName || n.id}</div>
+            <div class="nd-title">${kingInfo ? '&#128081; ' : ''}${isStarred ? '&#11088; ' : ''}${escHtml(n.name || n.shortName || n.id)}</div>
             <div class="nd-sub">
-              <span class="nd-pill">${n.shortName || 'NODE'}</span>
-              <span class="nd-pill">${roleTxt}</span>
+              <span class="nd-pill">${escHtml(n.shortName || 'NODE')}</span>
+              <span class="nd-pill">${escHtml(roleTxt)}</span>
               ${liveBadge}
             </div>
           </div>
-          <button class="nd-close" title="Close">&times;</button>
+          <div style="display:flex;align-items:center;gap:5px;">
+            <button type="button" class="nd-star-btn${isStarred ? ' starred' : ''}" title="Star / Favorite this node">${isStarred ? '&#9733;' : '&#9734;'}</button>
+            <button class="nd-close" title="Close">&times;</button>
+          </div>
         </div>
         ${kingBanner}
         <div class="nd-grid">
           <div><div class="nd-k">Distance</div><div class="nd-v">${distStr}</div></div>
           <div><div class="nd-k">Mesh Hops</div><div class="nd-v">${hopStr}</div></div>
-          <div><div class="nd-k">Signal / Batt</div><div class="nd-v">${n.snr != null ? n.snr + ' dB' : '—'} &middot; ${n.battery != null ? n.battery + '%' : '—'}</div></div>
-          <div><div class="nd-k">Model / ID</div><div class="nd-v" style="font-size:11px">${(n.hwModel || 'Meshtastic').replace(/_/g, ' ')} (${n.id || ''})</div></div>
+          <div><div class="nd-k">Signal / Batt</div><div class="nd-v">${n.snr != null ? escHtml(n.snr) + ' dB' : '—'} &middot; ${n.battery != null ? Math.min(100, Number(n.battery) || 0) + '%' : '—'}${n.voltage ? ' (' + Number(n.voltage).toFixed(2) + 'V)' : ''}</div></div>
+          <div><div class="nd-k">Model / ID</div><div class="nd-v" style="font-size:11px">${escHtml((n.hwModel || 'Meshtastic').replace(/_/g, ' '))} (${escHtml(n.id || '')})</div></div>
         </div>
+        ${buildNodePowerSectionHtml(n)}
         ${!n.isLocalActive && ref ? `
         <div class="los-box">
           <div class="los-hdr">
-            <span style="color:#94a3b8;font-weight:600">906.875 MHz LOS (${ref.label} &rarr; ${n.shortName || 'Node'})</span>
+            <span style="color:#94a3b8;font-weight:600">906.875 MHz LOS (${escHtml(ref.label)} &rarr; ${escHtml(n.shortName || 'Node')})</span>
             <span class="los-stat" style="color:#94a3b8">Sampling DEM...</span>
           </div>
           <div class="los-chart"></div>
@@ -3266,6 +3700,98 @@
       `;
 
       wrap.querySelector('.nd-close').onclick = () => closeNodeDropdown();
+      const starBtn = wrap.querySelector('.nd-star-btn');
+      if (starBtn) {
+        starBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          toggleNodeStarred(n);
+          if (activePopup && selectedNodeId === n._id) {
+            activePopup.setDOMContent(buildNodeDropdownCard(n));
+          }
+        };
+      }
+      const mahBtn = wrap.querySelector('[data-pwr-mah]');
+      const mahEditor = wrap.querySelector('[data-mah-editor]');
+      if (mahEditor) {
+        ['mousedown', 'touchstart', 'pointerdown', 'click', 'dblclick', 'wheel', 'keydown'].forEach(evtName => {
+          mahEditor.addEventListener(evtName, (ev) => ev.stopPropagation());
+        });
+        const applyMahValue = (rawVal) => {
+          const curInfo = _inferPowerProfile(n);
+          if (!curInfo.idLow) return;
+          if (rawVal === null) {
+            try { localStorage.removeItem('mm_pwr_mah_' + curInfo.idLow); } catch (e) {}
+          } else {
+            const parsed = Math.round(Number(rawVal));
+            if (!Number.isFinite(parsed) || parsed < 100 || parsed > 500000) {
+              const badIn = mahEditor.querySelector('.pwr-mah-in');
+              if (badIn) {
+                badIn.style.setProperty('border-color', '#ef4444', 'important');
+                badIn.setAttribute('placeholder', '100 - 500,000 mAh');
+                badIn.focus();
+              }
+              return;
+            }
+            try { localStorage.setItem('mm_pwr_mah_' + curInfo.idLow, String(parsed)); } catch (e) {}
+          }
+          if (activePopup && selectedNodeId === n._id) {
+            activePopup.setDOMContent(buildNodeDropdownCard(n));
+          }
+        };
+        mahEditor.querySelectorAll('[data-mah-preset]').forEach(chip => {
+          chip.onclick = (ev) => {
+            ev.stopPropagation();
+            applyMahValue(chip.getAttribute('data-mah-preset'));
+          };
+        });
+        const mahIn = mahEditor.querySelector('.pwr-mah-in');
+        const saveBtn = mahEditor.querySelector('[data-mah-save]');
+        const resetBtn = mahEditor.querySelector('[data-mah-reset]');
+        if (saveBtn && mahIn) {
+          saveBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            applyMahValue(mahIn.value);
+          };
+          mahIn.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') {
+              ev.preventDefault();
+              applyMahValue(mahIn.value);
+            }
+          });
+        }
+        if (resetBtn) {
+          resetBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            applyMahValue(null);
+          };
+        }
+      }
+      if (mahBtn && mahEditor) {
+        mahBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          const open = mahEditor.classList.toggle('open');
+          if (open) {
+            const inp = mahEditor.querySelector('.pwr-mah-in');
+            if (inp) {
+              setTimeout(() => {
+                inp.focus();
+                if (typeof inp.select === 'function') inp.select();
+              }, 20);
+            }
+          }
+        };
+      }
+      const solBtn = wrap.querySelector('[data-pwr-solar]');
+      if (solBtn) {
+        solBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          const curInfo = _inferPowerProfile(n);
+          try { localStorage.setItem('mm_pwr_solar_' + curInfo.idLow, curInfo.isSolar ? '0' : '1'); } catch (e) {}
+          if (activePopup && selectedNodeId === n._id) {
+            activePopup.setDOMContent(buildNodeDropdownCard(n));
+          }
+        };
+      }
       wrap.querySelector('.b-start').onclick = () => { setPoint('start', { lng: n.lon, lat: n.lat }, n.name || n.shortName || n.id); };
       wrap.querySelector('.b-end').onclick = () => { setPoint('end', { lng: n.lon, lat: n.lat }, n.name || n.shortName || n.id); };
 
@@ -3520,9 +4046,12 @@
         if (_ptIsolated && !_inPastTrace) return;
 
         const _kingStrict = (typeof kingOnly !== 'undefined' && kingOnly);
+        const _starStrict = (typeof starredOnly !== 'undefined' && starredOnly);
+        const isStarred = isNodeStarred(n);
         const _effectiveKing = Boolean(_ptNodeIds ? _inPastKing : kingNodesMap.has(key));
         if (_kingStrict && !_effectiveKing) return;
-        if (!_kingStrict && hideOff && !n._live && !_inPastTrace) return;
+        if (_starStrict && !isStarred) return;
+        if (!_kingStrict && !_starStrict && hideOff && !n._live && !_inPastTrace) return;
         const rtCheck = computedRoutes.get(key);
         const _selRtChain = (typeof selectedRouteOnly !== 'undefined' && selectedRouteOnly && typeof selectedNodeId !== 'undefined' && selectedNodeId && computedRoutes.has(selectedNodeId))
           ? new Set(((computedRoutes.get(selectedNodeId).pathIds) || []).concat((computedRoutes.get(selectedNodeId).gpsPathIds) || [selectedNodeId]))
@@ -3537,7 +4066,7 @@
         if (estLosOn && estLosReady && !n.isLocalActive && !_inPastTrace && losRec && losRec.status === 'blocked') {
           _losRenderStats.blocked++;
         }
-        if (!_kingStrict) {
+        if (!_kingStrict && !_starStrict) {
           if (estLosOn && tracedOnly) {
             if (!isTracedNode && !isLosReachable) return;
           } else if (estLosOn) {
@@ -3547,7 +4076,7 @@
           }
           if (_nomadIsLiveOnly() && !n._live && !n.isLocalActive && !_inPastTrace) return;
         }
-        if (!_kingStrict && _isClusterMode && !_inPastTrace) {
+        if (!_kingStrict && !_starStrict && _isClusterMode && !_inPastTrace) {
           if (Number.isFinite(n.lat) && Number.isFinite(n.lon)) {
             _clusterCandidates.push({
               node: n,
@@ -3571,13 +4100,13 @@
         const isPending = Boolean(n._live && rt && rt.mode === 'pending');
         const rCls = roleClass(n, n._live);
         const shortTxt = (n.shortName || (n.id ? n.id.slice(-4) : 'NODE')).slice(0, 6);
-        const popSig = `${n.name}|${n.snr}|${n.battery}|${n.hopsAway}|${n._live}|${(rt || {}).mode}|${(rt || {}).updated}|${isKing}`;
+        const popSig = `${n.name}|${n.snr}|${n.battery}|${n.voltage}|${isStarred}|${n.hopsAway}|${n._live}|${(rt || {}).mode}|${(rt || {}).updated}|${isKing}`;
         visibleRenderedNodeIds.add(key);
         if (Number.isFinite(n.lat) && Number.isFinite(n.lon)) visibleCoordKeys.add(`${n.lon.toFixed(4)},${n.lat.toFixed(4)}`);
         const isSimDrop = simDroppedIds.has(key);
         const isSevered = Boolean(n._live && rt && rt.mode === 'severed');
         let losCls = '';
-        if (estLosOn && estLosReady && !n.isLocalActive && losRec && _estLosOriginRef) {
+        if (estLosOn && estLosReady && !n.isLocalActive && (n._live || _inPastTrace) && losRec && _estLosOriginRef) {
           if (losRec.status === 'clear') {
             losCls = ' los-clear-node';
             _losRenderStats.clear++;
@@ -3596,7 +4125,7 @@
             });
           }
         }
-        const fullBarCls = `node-bar ${rCls}${isKing ? ' king-node' : ''}${losCls}${isSimDrop ? ' sim-dropped' : ''}${isSevered ? ' spof-severed' : ''}${isFailed ? ' trace-failed' : ''}${isPending ? ' trace-pending' : ''}${isSel ? ' selected' : ''}`;
+        const fullBarCls = `node-bar ${rCls}${isKing ? ' king-node' : ''}${isStarred ? ' starred-node' : ''}${losCls}${isSimDrop ? ' sim-dropped' : ''}${isSevered ? ' spof-severed' : ''}${isFailed ? ' trace-failed' : ''}${isPending ? ' trace-pending' : ''}${isSel ? ' selected' : ''}`;
 
         if (meshMarkers.has(key)) {
           const cur = meshMarkers.get(key);
@@ -3613,8 +4142,11 @@
             if (isSel && activePopup) activePopup.setLngLat([n.lon, n.lat]);
           }
           if (isSel && activePopup && cur.popSig !== popSig) {
-            cur.popSig = popSig;
-            activePopup.setDOMContent(buildNodeDropdownCard(n));
+            const mahOpen = activePopup.getElement && activePopup.getElement()?.querySelector('[data-mah-editor].open');
+            if (!mahOpen) {
+              cur.popSig = popSig;
+              activePopup.setDOMContent(buildNodeDropdownCard(n));
+            }
           }
           return;
         }
@@ -3628,11 +4160,14 @@
         const crown = document.createElement('span');
         crown.className = 'nb-crown';
         crown.innerHTML = '&#128081;';
+        const starSpan = document.createElement('span');
+        starSpan.className = 'nb-star';
+        starSpan.innerHTML = '&#11088;';
         const pip = document.createElement('span');
         pip.className = 'nb-pip';
         const lbl = document.createElement('span');
         lbl.textContent = shortTxt;
-        barEl.append(crown, pip, lbl);
+        barEl.append(crown, starSpan, pip, lbl);
         anchorEl.appendChild(barEl);
 
         barEl.addEventListener('click', (ev) => {
@@ -3693,8 +4228,9 @@
 
       const tally = `&#10003;${at.tracedOk || 0} &middot; &#10005;${at.failedCount || 0}`;
       if (at.state === 'probing' && at.currentTargetName) {
-        stEl.innerHTML = `<b>Probing ${at.currentTargetName}</b> (${at.waitSec}s) &middot; ${at.done}/${at.total} &middot; ${tally}`;
-        pmTxt.innerHTML = `Probing <b>${at.currentTargetName}</b> (${at.waitSec}s) &middot; ${at.done}/${at.total} &middot; ${tally}`;
+        const safeTgt = escHtml(at.currentTargetName);
+        stEl.innerHTML = `<b>Probing ${safeTgt}</b> (${at.waitSec}s) &middot; ${at.done}/${at.total} &middot; ${tally}`;
+        pmTxt.innerHTML = `Probing <b>${safeTgt}</b> (${at.waitSec}s) &middot; ${at.done}/${at.total} &middot; ${tally}`;
       } else if (at.state === 'cooldown' && isActiveRun) {
         stEl.innerHTML = `Radio cooldown (${at.waitSec}s) &middot; ${at.done}/${at.total} &middot; ${tally}`;
         pmTxt.innerHTML = `Cooldown (${at.waitSec}s) &middot; ${at.done}/${at.total} &middot; ${tally}`;
@@ -3728,11 +4264,12 @@
       ]);
 
       const tileKeys = Object.keys(catalog.tiles || {});
-      terrainKey = tileKeys.find(k => /terrain|dem|elev|hill/i.test(k)) || 'terrain-us';
-      satKey = tileKeys.find(k => /sat|imagery|aerial|sentinel/i.test(k)) || null;
-      nauticalKeys = tileKeys.filter(k => /naut|ncds|chart|seamark/i.test(k));
-      nyHiKey = tileKeys.find(k => /ny[-_]?hi|ortho|usgs[-_]?img/i.test(k)) || null;
-      const vectorKeys = tileKeys.filter(k => k !== terrainKey && k !== satKey && k !== nyHiKey && !nauticalKeys.includes(k));
+      const isProtoKey = (k) => catalog.tiles?.[k]?.content_type === 'application/x-protobuf';
+      terrainKey = tileKeys.find(k => !isProtoKey(k) && /terrain|dem|elev|hill/i.test(k)) || 'terrain-us';
+      satKey = tileKeys.find(k => !isProtoKey(k) && /sat|imagery|aerial|sentinel/i.test(k)) || null;
+      nauticalKeys = tileKeys.filter(k => !isProtoKey(k) && /naut|ncds|chart|seamark/i.test(k));
+      nyHiKey = tileKeys.find(k => !isProtoKey(k) && /ny[-_]?hi|ortho|usgs[-_]?img/i.test(k)) || null;
+      const vectorKeys = tileKeys.filter(k => isProtoKey(k) || (k !== terrainKey && k !== satKey && k !== nyHiKey && !nauticalKeys.includes(k)));
 
       const selBase = document.getElementById('selBase');
       const onlinePresets = {
@@ -3741,17 +4278,36 @@
         'ofm:positron': { label: 'Light Clean (OpenFreeMap)',         url: 'https://tiles.openfreemap.org/styles/positron' }
       };
 
-      if (vectorKeys.length > 0) {
-        const defaultVec = vectorKeys.includes('20261115') ? '20261115' : vectorKeys[0];
-        vectorKeys.forEach(k => {
-          const opt = document.createElement('option');
-          opt.value = k;
-          opt.textContent = k === '20261115' ? 'Offline Streets (20261115)' : k;
-          if (k === defaultVec) opt.selected = true;
-          selBase.appendChild(opt);
-        });
+      const savedBase = localStorage.getItem('meshmaps_basemap') || '';
+      const defaultFallback = vectorKeys.length > 0
+        ? (vectorKeys.includes('20261115') ? '20261115' : (window.MeshMapsNative ? 'ofm:liberty' : vectorKeys[0]))
+        : 'ofm:liberty';
+      const activeBaseKey = (vectorKeys.includes(savedBase) || onlinePresets[savedBase]) ? savedBase : defaultFallback;
+
+      vectorKeys.forEach(k => {
+        const opt = document.createElement('option');
+        opt.value = k;
+        opt.textContent = k === '20261115' ? 'Offline Streets (20261115)' : `Offline PMTiles (${k})`;
+        if (k === activeBaseKey) opt.selected = true;
+        selBase.appendChild(opt);
+      });
+      Object.entries(onlinePresets).forEach(([k, v]) => {
+        const opt = document.createElement('option');
+        opt.value = k;
+        opt.textContent = v.label;
+        if (k === activeBaseKey) opt.selected = true;
+        selBase.appendChild(opt);
+      });
+
+      if (!activeBaseKey.startsWith('ofm:') && vectorKeys.includes(activeBaseKey)) {
+        window._mmOnlineBasemap = false;
         srcKey = Object.keys(style.sources)[0];
-        style.sources[srcKey] = { type: 'vector', tiles: [`${origin}/tiles/${defaultVec}/{z}/{x}/{y}`], maxzoom: 15 };
+        if (window.MeshMapsNative) {
+          window.MeshMapsNative.ensurePmtilesProtocol?.();
+          style.sources[srcKey] = { type: 'vector', url: `pmtiles://${activeBaseKey}`, maxzoom: 15 };
+        } else {
+          style.sources[srcKey] = { type: 'vector', tiles: [`${origin}/tiles/${activeBaseKey}/{z}/{x}/{y}`], maxzoom: 15 };
+        }
         style.glyphs = `${origin}/assets/fonts/{fontstack}/{range}.pbf`;
         if (typeof style.sprite === 'string') {
           const m = style.sprite.match(/sprites\/.*$/);
@@ -3764,31 +4320,32 @@
         }
       } else {
         window._mmOnlineBasemap = true;
-        const savedStyle = localStorage.getItem('meshmaps_basemap') || 'ofm:liberty';
-        const chosenKey = onlinePresets[savedStyle] ? savedStyle : 'ofm:liberty';
-        Object.entries(onlinePresets).forEach(([k, v]) => {
-          const opt = document.createElement('option');
-          opt.value = k;
-          opt.textContent = v.label;
-          if (k === chosenKey) opt.selected = true;
-          selBase.appendChild(opt);
-        });
+        const chosenOfm = onlinePresets[activeBaseKey] ? activeBaseKey : 'ofm:liberty';
         try {
-          const onlineResp = await fetch(onlinePresets[chosenKey].url);
+          const onlineResp = await fetch(onlinePresets[chosenOfm].url);
           if (onlineResp.ok) style = await onlineResp.json();
         } catch (_) {}
         const vecEntry = Object.entries(style.sources || {}).find(([, v]) => v && v.type === 'vector');
         srcKey = vecEntry ? vecEntry[0] : Object.keys(style.sources)[0];
-        selBase.addEventListener('change', (ev) => {
-          if (String(selBase.value).startsWith('ofm:')) {
-            ev.stopImmediatePropagation();
-            localStorage.setItem('meshmaps_basemap', selBase.value);
-            location.reload();
-          }
-        }, true);
       }
 
+      selBase.addEventListener('change', (ev) => {
+        const nextVal = String(selBase.value || '');
+        try { localStorage.setItem('meshmaps_basemap', nextVal); } catch (_) {}
+        if (window.MeshMapsNative || nextVal.startsWith('ofm:') || window._mmOnlineBasemap) {
+          ev.stopImmediatePropagation();
+          location.reload();
+        }
+      }, true);
+
       map = new maplibregl.Map({ container: 'map', style, center: [-77.56, 43.18], zoom: 11 });
+      map.on('styleimagemissing', (ev) => {
+        const id = ev && ev.id;
+        if (!id || map.hasImage(id)) return;
+        try {
+          map.addImage(id, { width: 1, height: 1, data: new Uint8Array([0, 0, 0, 0]) });
+        } catch (_) {}
+      });
       map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
       geolocate = new maplibregl.GeolocateControl({
         positionOptions: { enableHighAccuracy: true },
@@ -3819,19 +4376,19 @@
           document.getElementById('chkSat').disabled = false;
           document.getElementById('lblSat').classList.remove('disabled');
         }
-        if (nyHiKey) {
+        if (nyHiKey && document.getElementById('chkNyHi')) {
           map.addSource('nyhi-src', { type: 'raster', tiles: [`${origin}/tiles/${nyHiKey}/{z}/{x}/{y}`], tileSize: 256, maxzoom: 16 });
           map.addLayer({ id: 'nyhi-layer', type: 'raster', source: 'nyhi-src', layout: { visibility: 'none' } }, firstLineOrLabel);
           document.getElementById('chkNyHi').disabled = false;
-          document.getElementById('lblNyHi').classList.remove('disabled');
+          document.getElementById('lblNyHi')?.classList.remove('disabled');
         }
-        if (nauticalKeys.length) {
+        if (nauticalKeys.length && document.getElementById('chkNautical')) {
           nauticalKeys.forEach((k, i) => {
             map.addSource('naut-src-' + i, { type: 'raster', tiles: [`${origin}/tiles/${k}/{z}/{x}/{y}`], tileSize: 256 });
             map.addLayer({ id: 'naut-layer-' + i, type: 'raster', source: 'naut-src-' + i, layout: { visibility: 'none' }, paint: { 'raster-opacity': 0.85 } });
           });
           document.getElementById('chkNautical').disabled = false;
-          document.getElementById('lblNautical').classList.remove('disabled');
+          document.getElementById('lblNautical')?.classList.remove('disabled');
         }
 
         const rfVis = document.getElementById('chkRf').checked ? 'visible' : 'none';
@@ -3964,12 +4521,27 @@
         });
 
         if (terrainKey) {
-          map.addSource('terrain-dem', { type: 'raster-dem', tiles: [`${origin}/tiles/${terrainKey}/{z}/{x}/{y}`], encoding: 'terrarium', tileSize: 512, maxzoom: 12 });
+          const isMobileDem = Boolean(window.MeshMapsNative);
+          const demSpec = {
+            type: 'raster-dem',
+            tiles: [`${origin}/tiles/${terrainKey}/{z}/{x}/{y}`],
+            encoding: 'terrarium',
+            tileSize: isMobileDem ? 256 : 512,
+            maxzoom: isMobileDem ? 14 : 12
+          };
+          map.addSource('terrain-dem', demSpec);
+          map.addSource('hillshade-dem', { ...demSpec });
+          const hsBeforeId = (map.getLayer('mm-splat-layer-0') && 'mm-splat-layer-0') || firstLineOrLabel;
           map.addLayer({
-            id: 'hillshade-layer', type: 'hillshade', source: 'terrain-dem',
+            id: 'hillshade-layer', type: 'hillshade', source: 'hillshade-dem',
             layout: { visibility: 'none' },
-            paint: { 'hillshade-exaggeration': 0.5, 'hillshade-shadow-color': '#3a4252' }
-          }, firstLineOrLabel);
+            paint: {
+              'hillshade-exaggeration': 0.28,
+              'hillshade-shadow-color': '#0f172a',
+              'hillshade-highlight-color': '#94a3b8',
+              'hillshade-accent-color': '#1e293b'
+            }
+          }, hsBeforeId);
           document.getElementById('chkTerrain').disabled = false;
           document.getElementById('lblTerrain').classList.remove('disabled');
         }
@@ -4181,13 +4753,13 @@
           const sub = [pr.street, pr.city, pr.state, pr.country].filter(Boolean).join(', ');
           const label = [title, pr.city, pr.state].filter(Boolean).join(', ');
           const div = document.createElement('div'); div.className = 'res';
-          div.innerHTML = `<div class="res-title">${title}</div><div class="res-sub">${sub}</div><div class="row"><button class="b-s">Set Start</button><button class="b-e">Set End</button></div>`;
+          div.innerHTML = `<div class="res-title">${escHtml(title)}</div><div class="res-sub">${escHtml(sub)}</div><div class="row"><button class="b-s">Set Start</button><button class="b-e">Set End</button></div>`;
           div.querySelector('.res-title').onclick = () => map.flyTo({ center: [lng, lat], zoom: 14 });
           div.querySelector('.b-s').onclick = () => { setPoint('start', { lng, lat }, label); map.flyTo({ center: [lng, lat], zoom: 13 }); box.innerHTML = ''; };
           div.querySelector('.b-e').onclick = () => { setPoint('end', { lng, lat }, label); map.flyTo({ center: [lng, lat], zoom: 13 }); box.innerHTML = ''; };
           box.appendChild(div);
         });
-      } catch (err) { box.innerHTML = '<div class="hint">Search error: ' + err.message + '</div>'; }
+      } catch (err) { box.innerHTML = `<div class="hint">Search error: ${escHtml(err.message || err)}</div>`; }
     }
 
     async function loadBridgeStatus() {
@@ -4300,30 +4872,46 @@
       }
     }
 
+    let _syncInFlight = false;
+    let _syncQueued = false;
     async function syncAllMeshData() {
-      lastSyncMs = Date.now();
-      const [st, gotDirect] = await Promise.all([
-        loadBridgeStatus(),
-        loadDirectBridgeMapState(),
-        loadMeshRf()
-      ]);
-      if (!gotDirect) {
-        await Promise.all([loadLocalGps(), loadMeshTraces(), loadMeshNodesData()]);
+      if (_syncInFlight) {
+        _syncQueued = true;
+        return;
       }
-      const topo = recomputeMeshTopology();
-      renderNodeBars();
-      const badge = document.getElementById('hdrBadge');
-      const nowLbl = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      const bTxt = document.getElementById('bridgeText');
-      if (st && st.connected && st.node) {
-        if (!autoTraceState.enabled) {
-          badge.textContent = `${st.node.name} · ${topo.liveCount} live / ${latestNodes.length}`;
+      _syncInFlight = true;
+      try {
+        lastSyncMs = Date.now();
+        const [st, gotDirect] = await Promise.all([
+          loadBridgeStatus(),
+          loadDirectBridgeMapState(),
+          loadMeshRf()
+        ]);
+        if (!gotDirect) {
+          await Promise.all([loadLocalGps(), loadMeshTraces(), loadMeshNodesData()]);
         }
-        bTxt.textContent = `${st.node.name} · ${topo.edgeCount || 0} links · ${nowLbl}`;
-      } else {
-        badge.textContent = `${topo.liveCount} live / ${latestNodes.length} nodes`;
+        const topo = recomputeMeshTopology();
+        renderNodeBars();
+        const badge = document.getElementById('hdrBadge');
+        const nowLbl = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        const bTxt = document.getElementById('bridgeText');
+        if (st && st.connected && st.node) {
+          if (!autoTraceState.enabled) {
+            badge.textContent = `${st.node.name} · ${topo.liveCount} live / ${latestNodes.length}`;
+          }
+          bTxt.textContent = `${st.node.name} · ${topo.edgeCount || 0} links · ${nowLbl}`;
+        } else {
+          badge.textContent = `${topo.liveCount} live / ${latestNodes.length} nodes`;
+        }
+      } finally {
+        _syncInFlight = false;
+        if (_syncQueued) {
+          _syncQueued = false;
+          setTimeout(syncAllMeshData, 250);
+        }
       }
     }
+    window.__mmTriggerLiveMapSync = () => { syncAllMeshData(); };
 
     function grabDeviceGps(asStart) {
       const ref = getReferenceOrigin();
@@ -4403,6 +4991,18 @@
       recomputeMeshTopology();
       renderNodeBars();
     };
+    const chkStarredEl = document.getElementById('chkStarredOnly');
+    if (chkStarredEl) {
+      chkStarredEl.onchange = e => {
+        starredOnly = e.target.checked;
+        if (selectedNodeId && starredOnly) {
+          const selN = latestNodes.find(x => x._id === selectedNodeId);
+          if (!selN || !isNodeStarred(selN)) closeNodeDropdown();
+        }
+        recomputeMeshTopology();
+        renderNodeBars();
+      };
+    }
     document.getElementById('chkTrails').onchange = e => setVis('trails-overlay', e.target.checked);
     document.getElementById('chkBike').onchange = e => setVis('bike-overlay', e.target.checked);
     document.getElementById('chkRail').onchange = e => setVis('rail-overlay', e.target.checked);
@@ -4411,20 +5011,31 @@
       map.easeTo({ pitch: e.target.checked ? 52 : (document.getElementById('chkTerrain').checked ? 45 : 0) });
     };
     document.getElementById('chkTerrain').onchange = e => {
-      setVis('hillshade-layer', e.target.checked);
-      map.setTerrain(e.target.checked ? { source: 'terrain-dem', exaggeration: 1.5 } : null);
-      map.easeTo({ pitch: e.target.checked ? 45 : (document.getElementById('chk3D').checked ? 52 : 0) });
+      const on = Boolean(e.target.checked);
+      setVis('hillshade-layer', on);
+      map.setTerrain(on ? { source: 'terrain-dem', exaggeration: 1.35 } : null);
+      if (map.terrain && map.terrain.sourceCache && typeof map.terrain.sourceCache.freeRtt === 'function') {
+        map.terrain.sourceCache.freeRtt();
+      }
+      if (window.MeshMapsNative && typeof window.MeshMapsNative.syncSplatVisibility === 'function') {
+        window.MeshMapsNative.syncSplatVisibility();
+        setTimeout(() => window.MeshMapsNative.syncSplatVisibility(), 120);
+      }
+      map.easeTo({ pitch: on ? 45 : (document.getElementById('chk3D').checked ? 52 : 0) });
     };
-    document.getElementById('chkNautical').onchange = e => { nauticalKeys.forEach((_, i) => setVis('naut-layer-' + i, e.target.checked)); };
-    document.getElementById('chkNyHi').onchange = e => { setVis('nyhi-layer', e.target.checked); const any = e.target.checked || document.getElementById('chkSat').checked; baseFillIds.forEach(id => setVis(id, !any)); };
+    const chkNautEl = document.getElementById('chkNautical');
+    if (chkNautEl) chkNautEl.onchange = e => { nauticalKeys.forEach((_, i) => setVis('naut-layer-' + i, e.target.checked)); };
+    const chkNyHiEl = document.getElementById('chkNyHi');
+    if (chkNyHiEl) chkNyHiEl.onchange = e => { setVis('nyhi-layer', e.target.checked); const any = e.target.checked || document.getElementById('chkSat').checked; baseFillIds.forEach(id => setVis(id, !any)); };
     document.getElementById('chkSat').onchange = e => {
       setVis('sat-layer', e.target.checked);
-      const any = e.target.checked || document.getElementById('chkNyHi').checked; baseFillIds.forEach(id => setVis(id, !any));
+      const any = Boolean(e.target.checked || (chkNyHiEl && chkNyHiEl.checked));
+      baseFillIds.forEach(id => setVis(id, !any));
     };
     document.getElementById('chkRoads').onchange = e => {
       const on = e.target.checked;
       ((map && map.getStyle && map.getStyle().layers) || []).forEach(l => {
-        if (/^(rf-|paths-|naut-|sat-|nyhi-|route|hillshade)/i.test(l.id)) return;
+        if (/^(rf-|mm-|los-|paths-|naut-|sat-|nyhi-|route|hillshade)/i.test(l.id)) return;
         const sl = (l['source-layer'] || '').toLowerCase();
         if (sl === 'roads' || /road|street|highway|motorway|trunk|bridge|tunnel/i.test(l.id)) setVis(l.id, on);
       });
@@ -4624,7 +5235,7 @@
             if (menuDot) menuDot.className = 'warn';
             if (menuLbl) menuLbl.textContent = 'Standby';
           }
-          if (rtBadge) rtBadge.textContent = s.ble_available === false ? 'Docker Bridge (TCP)' : 'BLE + USB + TCP Ready';
+          if (rtBadge && !window.MeshMapsNative) rtBadge.textContent = s.ble_available === false ? 'Docker Bridge (TCP)' : 'BLE + USB + TCP Ready';
         } catch (_) {
           if (menuDot) menuDot.className = '';
           if (menuLbl) menuLbl.textContent = 'Offline';
@@ -4917,7 +5528,7 @@
           const vBadge = document.getElementById('mmVersionBadge');
           if (vBadge && info.currentVersion) {
             if (info.updateAvailable && info.latestVersion) {
-              vBadge.innerHTML = `${info.currentVersion} <span id="mmMenuUpLink" style="color:#fbbf24;cursor:pointer;text-decoration:underline" title="Click to review &amp; install ${info.latestVersion}">(${info.latestVersion} &uarr;)</span>`;
+              vBadge.innerHTML = `${escHtml(info.currentVersion)} <span id="mmMenuUpLink" style="color:#fbbf24;cursor:pointer;text-decoration:underline" title="Click to review &amp; install ${escHtml(info.latestVersion)}">(${escHtml(info.latestVersion)} &uarr;)</span>`;
               const upLnk = document.getElementById('mmMenuUpLink');
               if (upLnk) upLnk.onclick = (e) => { e.stopPropagation(); showUpdateModal(info); };
             } else {
