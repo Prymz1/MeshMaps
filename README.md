@@ -4,6 +4,8 @@ MeshMaps is an offline-capable all-in-one topology mapper, **906.875 MHz 3D Terr
 
 📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.8.0`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
 
+[![License: UFL-3.8 Noncommercial](https://img.shields.io/badge/license-UFL--3.8%20Noncommercial-blue)](LICENSE) [![Scope: UFL-N-1a](https://img.shields.io/badge/scope-UFL--N--1a-informational)](LICENSE) [![SPDX: LicenseRef-UFL-3.8-N](https://img.shields.io/badge/SPDX-LicenseRef--UFL--3.8--N-lightgrey)](LICENSE)
+
 ---
 
 ## Choose Your Edition (Pull Only What You Need)
@@ -125,6 +127,9 @@ npm run apk:release   # R8-minified Release APK (set MESHMAPS_KEYSTORE_* env var
 
 ```text
 MeshMaps/
+├── LICENSE                   # Usufruct License v3.8 (Operational Scope: Noncommercial)
+├── LICENSE.pdf               # Official read-only UFL-3.8 Noncommercial reference PDF
+├── THIRD_PARTY_NOTICES.md    # Upstream open-source component attributions & licenses
 ├── Start-MeshMaps.bat        # 1-click Windows launcher (Host BLE + Docker stack)
 ├── Stop-MeshMaps.bat         # Cleanly stops Docker containers & Windows host bridge
 ├── start-meshmaps.sh         # Linux / macOS launcher
@@ -150,3 +155,17 @@ MeshMaps/
 | **`Start-MeshMaps.bat` fails on `docker compose`** | Open **Docker Desktop**, wait until it says **Engine running**, and re-run `Start-MeshMaps.bat`. |
 | **Stale UI in desktop browser after updating** | Press **`Ctrl + Shift + R`** to hard-refresh cached assets. |
 | **Reset a radio's saved NodeDB cache** | Open **Radio Switcher** and click **Clear Cache** next to that radio. |
+
+---
+
+## License & Community Spins
+
+* **Ruling License:** **`UFL 3.8, Operational Scope: Noncommercial (LicenseRef-UFL-3.8-N)`** · Repo tag: **`UFL-N-1a`**
+* **License Files:** [`LICENSE`](LICENSE) · [`LICENSE.pdf`](LICENSE.pdf) · [Canonical UFL Specification](https://github.com/estejosh/UFL-Usufruct-License)
+
+MeshMaps is built for the community under the **Usufruct License (UFL) v3.8** (`Noncommercial` scope):
+
+* **Free Community Use:** Free at any scale for personal, hobbyist, amateur radio, SAR/emergency volunteer, and non-commercial community mesh use.
+* **No Commercial Monetization (Sections 1A & 8):** No `Published Price` is offered for commercial use — commercial use, paid hosting, or bundling MeshMaps into commercial hardware or products is not licensed without a separate written agreement from [`@Prymz1`](https://github.com/Prymz1).
+* **Community Spins & Forks (Section 2A):** Community members are welcome to create and share their own non-commercial spins and forks of MeshMaps for decentralized/P2P mesh networks under Section 2A, provided any distributed spin **(1)** prominently credits **MeshMaps (`https://github.com/Prymz1/MeshMaps`)** as its origin in its `README` or primary documentation and **(2)** keeps [`LICENSE`](LICENSE) (`UFL-3.8 Noncommercial`) and the canonical UFL notice intact.
+* **Third-Party Open-Source Notices:** Upstream libraries and map/font assets remain under their own respective licenses — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

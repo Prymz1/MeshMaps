@@ -6,6 +6,9 @@ on:
       - main
     paths-ignore:
       - "**.md"
+      - "LICENSE"
+      - "LICENSE.pdf"
+      - ".gitattributes"
       - "docs/**"
       - "mobile/**"
       - ".github/workflows/android-release.yml"
