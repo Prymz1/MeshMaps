@@ -28,6 +28,10 @@ git pull --rebase --autostash origin main
 
 NEW_VER="v$(tr -d '[:space:]v' < VERSION 2>/dev/null || echo "${TARGET_TAG#v}")"
 write_prog "running" 2 "Rebuilding Docker containers for ${NEW_VER}..."
-docker compose up -d --build --force-recreate meshmaps-ui meshmaps-bridge meshmaps-rf
+COMPOSE_ARGS=(-f docker-compose.yml)
+if [ "$(uname -s)" = "Linux" ] && [ -e /var/run/dbus/system_bus_socket ] && [ -f docker-compose.linux-ble.yml ]; then
+  COMPOSE_ARGS+=(-f docker-compose.linux-ble.yml)
+fi
+docker compose "${COMPOSE_ARGS[@]}" up -d --build --force-recreate meshmaps-ui meshmaps-bridge meshmaps-rf meshmaps-meshtastic-web
 
 write_prog "complete" 3 "Updated to ${NEW_VER}! Reloading MeshMaps..."

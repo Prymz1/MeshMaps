@@ -746,9 +746,10 @@ export function installFoldableMobileUX(): void {
       }
     };
 
-    // Dedicated Collapsible "📡 RF Heatmap & Viewshed" Card inside Layers Tab
-    if (panelBody && !document.getElementById("mmSecRfHeatmap")) {
-      const rfCard = document.createElement("div");
+    // Dedicated Collapsible "📡 RF Heatmap & Viewshed" Card inside Layers Tab (idempotent with ui/index.html)
+    let rfCard = document.getElementById("mmSecRfHeatmap");
+    if (panelBody && !rfCard) {
+      rfCard = document.createElement("div");
       rfCard.id = "mmSecRfHeatmap";
       rfCard.className = "mm-subcard";
       rfCard.innerHTML = `
@@ -799,6 +800,10 @@ export function installFoldableMobileUX(): void {
       } else {
         panelBody.appendChild(rfCard);
       }
+    }
+
+    if (rfCard && !rfCard.dataset.mmBound) {
+      rfCard.dataset.mmBound = "1";
 
       // Relocate #lblRf ("RF Coverage") and #chkTraceRf ("Trace-Weight RF") into #mmRfTogglesRow
       const togglesRow = document.getElementById("mmRfTogglesRow");
@@ -953,17 +958,21 @@ export function installFoldableMobileUX(): void {
       pillStack.appendChild(existingPtBanner);
     }
 
-    // Floating Single-Node Viewshed Banner + Live Calibration subscriber
-    if (!document.getElementById("mmViewshedPill")) {
-      const vPill = document.createElement("div");
+    // Floating Single-Node Viewshed Banner + Live Calibration subscriber (idempotent with ui/index.html)
+    let vPill = document.getElementById("mmViewshedPill");
+    if (!vPill) {
+      vPill = document.createElement("div");
       vPill.id = "mmViewshedPill";
       vPill.innerHTML = `
         <span id="mmViewshedLbl">&#128225; Viewshed</span>
         <button type="button" id="mmViewshedExitBtn">&#10005; Full Mesh</button>
       `;
       pillStack.appendChild(vPill);
-
-      document.getElementById("mmViewshedExitBtn")!.onclick = async (ev) => {
+    }
+    const vsExitBtn = document.getElementById("mmViewshedExitBtn");
+    if (vsExitBtn && !vsExitBtn.dataset.mmBound) {
+      vsExitBtn.dataset.mmBound = "1";
+      vsExitBtn.onclick = async (ev) => {
         ev.stopPropagation();
         await window.MeshMapsNative?.setRfFocusNode?.(null);
         document.querySelectorAll(".b-viewshed").forEach((b) => {
@@ -1260,8 +1269,9 @@ export function installFoldableMobileUX(): void {
       );
     });
 
-    if (panelBody && !document.getElementById("mmPanelSegTabs")) {
-      const seg = document.createElement("div");
+    let seg = document.getElementById("mmPanelSegTabs");
+    if (panelBody && !seg) {
+      seg = document.createElement("div");
       seg.id = "mmPanelSegTabs";
       seg.innerHTML = `
         <button type="button" class="mm-pseg-btn active" data-ptab="trace">📡 Trace</button>
@@ -1273,7 +1283,9 @@ export function installFoldableMobileUX(): void {
       const bridgeBar = panelBody.querySelector(".bridge-bar");
       if (bridgeBar && bridgeBar.nextSibling) panelBody.insertBefore(seg, bridgeBar.nextSibling);
       else panelBody.insertBefore(seg, panelBody.firstChild);
-
+    }
+    if (seg && !seg.dataset.mmBound) {
+      seg.dataset.mmBound = "1";
       seg.addEventListener("click", (ev) => {
         const btn = (ev.target as HTMLElement).closest(".mm-pseg-btn") as HTMLButtonElement | null;
         if (!btn) return;
@@ -1388,9 +1400,10 @@ export function installFoldableMobileUX(): void {
     window.addEventListener("resize", evaluateFormFactor);
     window.addEventListener("orientationchange", () => setTimeout(evaluateFormFactor, 150));
 
-    // Floating 1-Tap "✕ Clear Pins" Map Pill watcher (monitors #startIn & #endIn without touching ui/index.html)
-    if (!document.getElementById("mmQuickPinPill")) {
-      const pill = document.createElement("div");
+    // Floating 1-Tap "✕ Clear Pins" Map Pill watcher (idempotent with ui/index.html)
+    let pill = document.getElementById("mmQuickPinPill");
+    if (!pill) {
+      pill = document.createElement("div");
       pill.id = "mmQuickPinPill";
       pill.innerHTML = `
         <span id="mmQuickPinLbl">📍 Pin Placed</span>
@@ -1398,6 +1411,9 @@ export function installFoldableMobileUX(): void {
         <button type="button" id="mmQuickPinClearBtn">✕ Clear</button>
       `;
       (document.getElementById("mmTopPillStack") || document.body).appendChild(pill);
+    }
+    if (pill && !pill.dataset.mmBound) {
+      pill.dataset.mmBound = "1";
 
       const startIn = document.getElementById("startIn") as HTMLInputElement | null;
       const endIn = document.getElementById("endIn") as HTMLInputElement | null;

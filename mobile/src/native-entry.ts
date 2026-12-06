@@ -32,11 +32,16 @@ export interface NativePublicAPI {
   onSplatUpdated: (cb: (state: SplatOverlayState | null) => void) => void;
   setRfFocusNode: (nodeId: string | null) => Promise<void>;
   getRfFocusNode: () => string | null;
+  setFocusNode: (nodeId: string | null) => Promise<void>;
+  getFocusNode: () => string | null;
   setRfOptions: (opts: Partial<RfDisplayOptions>) => Promise<void>;
   getRfOptions: () => RfDisplayOptions;
   setRfOpacity: (opacity: number) => void;
   getRfOpacity: () => number;
+  setRasterOpacity: (opacity: number) => void;
+  getRasterOpacity: () => number;
   syncSplatVisibility: () => void;
+  requestSolve: () => Promise<void>;
   getBridgeInfo: () => Promise<{ tcpRelayEnabled: boolean }>;
   setTcpRelay: (enabled: boolean) => Promise<{ tcpRelayEnabled: boolean }>;
 }
@@ -391,6 +396,10 @@ function installNativeStandaloneTransport(): void {
     }, 650);
   });
 
+  rfClient.onSplatUpdated((st) => {
+    window.dispatchEvent(new CustomEvent("mm-splat-updated", { detail: st }));
+  });
+
   window.MeshMapsNative = {
     version: APP_VERSION,
     isNative: true,
@@ -419,6 +428,16 @@ function installNativeStandaloneTransport(): void {
     getLogs: (sinceSeq = 0) => radio.getLogsSince(sinceSeq),
     getSplatState: () => rfClient.getLatestSplatOverlay(),
     onSplatUpdated: (cb) => rfClient.onSplatUpdated(cb),
+    getFocusNode: () => rfClient.focusNodeId,
+    setFocusNode: async (nodeId: string | null) => {
+      await window.MeshMapsNative?.setRfFocusNode(nodeId);
+    },
+    getRasterOpacity: () => rfClient.rasterOpacity,
+    setRasterOpacity: (opacity: number) => rfClient.setRasterOpacity(opacity),
+    requestSolve: async () => {
+      const rfNodes = toRfNodes(radio.getNodesArray(), radio.clientGps);
+      await rfClient.ensureFreshCoverage(rfNodes, radio.activeTraces);
+    },
     setRfFocusNode: async (nodeId: string | null) => {
       rfClient.setFocusNode(nodeId);
       // When returning to Full Mesh from single-node Viewshed, ensure scopeMode isn't stuck on single-emitter my_radio!

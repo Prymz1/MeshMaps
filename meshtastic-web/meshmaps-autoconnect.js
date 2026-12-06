@@ -87,6 +87,7 @@
 
   var scrollRaf = 0;
   function enableSidebarAndSettingsScroll() {
+    return;
     var vh = window.innerHeight || 0, vw = window.innerWidth || 0;
     if (vh < 120 || vw < 120) return;
     ensureScrollStyleTag();
@@ -310,7 +311,7 @@
     if (!dr) {
       dr = document.createElement("div");
       dr.id = "mm-chat-drawer";
-      dr.style.cssText = "position:fixed;bottom:44px;right:12px;width:360px;max-height:420px;z-index:9999;background:#0f172a;border:1px solid rgba(56,189,248,0.45);border-radius:12px;box-shadow:0 14px 34px rgba(0,0,0,0.65);display:flex;flex-direction:column;font-family:system-ui,-apple-system,sans-serif;color:#e2e8f0;overflow:hidden;";
+      dr.style.cssText = "position:fixed;bottom:44px;right:12px;width:360px;max-width:calc(100vw - 24px);max-height:min(420px,calc(100vh - 70px));z-index:9999;background:#0f172a;border:1px solid rgba(56,189,248,0.45);border-radius:12px;box-shadow:0 14px 34px rgba(0,0,0,0.65);display:flex;flex-direction:column;font-family:system-ui,-apple-system,sans-serif;color:#e2e8f0;overflow:hidden;";
       document.body.appendChild(dr);
     }
     dr.style.display = "flex";
@@ -570,8 +571,7 @@
     scheduleScrollCheck();
     checkActiveRadioSession();
     try {
-      var obs = new MutationObserver(scheduleScrollCheck);
-      obs.observe(document.body, { childList: true, subtree: true });
+      /* MutationObserver disabled on v2.8.1 native scroll layout */
     } catch (e) {}
   }
 

@@ -1,0 +1,9 @@
+services:
+  meshmaps-bridge:
+    volumes:
+      - /var/run/dbus:/var/run/dbus
+    environment:
+      - MESHMAPS_BLE_ADAPTER=${MESHMAPS_BLE_ADAPTER:-hci0}
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW

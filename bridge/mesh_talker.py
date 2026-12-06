@@ -15,6 +15,7 @@ _HAS_BLE_ADAPTER = not (
     and not _mm_os.path.exists("/var/run/dbus/system_bus_socket")
     and not _mm_os.path.exists("/run/dbus/system_bus_socket")
 )
+BLE_ADAPTER = _mm_os.environ.get("MESHMAPS_BLE_ADAPTER", "").strip() or None
 _ALLOW_BLE_SCAN_UNTIL = 0.0
 
 def _open_ble_window(sec=5.0):
@@ -74,22 +75,36 @@ try:
 
     class _WifiSafeBleScanner(_OrigBleakScanner):
         def __init__(self, *a, **kw):
+            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw:
+                kw["adapter"] = BLE_ADAPTER
             if _HAS_BLE_ADAPTER and _mm_time.time() <= _ALLOW_BLE_SCAN_UNTIL:
                 super().__init__(*a, **kw)
         @classmethod
         async def discover(cls, *a, **kw):
             if not _HAS_BLE_ADAPTER or _mm_time.time() > _ALLOW_BLE_SCAN_UNTIL:
                 return {} if kw.get("return_adv") else []
+            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw:
+                kw["adapter"] = BLE_ADAPTER
             return await _OrigBleakScanner.discover(*a, **kw)
         @classmethod
         async def find_device_by_address(cls, addr, *a, **kw):
             if not _HAS_BLE_ADAPTER or _mm_time.time() > _ALLOW_BLE_SCAN_UNTIL:
                 return None
+            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw:
+                kw["adapter"] = BLE_ADAPTER
             found = await _OrigBleakScanner.find_device_by_address(addr, *a, **kw)
             if found is not None:
                 return found
             return await _winrt_fallback_find_device(addr)
     _mm_bleak.BleakScanner = _WifiSafeBleScanner
+
+    _OrigBleakClient = _mm_bleak.BleakClient
+    class _AdapterBleakClient(_OrigBleakClient):
+        def __init__(self, *a, **kw):
+            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw:
+                kw["adapter"] = BLE_ADAPTER
+            super().__init__(*a, **kw)
+    _mm_bleak.BleakClient = _AdapterBleakClient
 except Exception:
     pass
 # END_MESHMAPS_TOP_BLE_GUARD
@@ -1162,7 +1177,7 @@ mode, preferred_addr = load_state()
 manual_request_addr = None
 cancel_epoch = 0
 last_scan = []
-st = {"mode": mode, "ble_available": bool(_HAS_BLE_ADAPTER), "runtime": _RUNTIME_MODE, "connected": False, "status": "Starting...", "node": None, "held_count": 0, "stats": {}}
+st = {"mode": mode, "ble_available": bool(_HAS_BLE_ADAPTER), "ble_adapter": BLE_ADAPTER or "default", "runtime": _RUNTIME_MODE, "connected": False, "status": "Starting...", "node": None, "held_count": 0, "stats": {}}
 
 def _radio_summary(addr, sess):
     iface = sess["iface"]
@@ -1598,10 +1613,14 @@ def _ble_discover_map(timeout=6.0, force=False, usb_seed=None, known_map=None, t
                         last_scan = cur_list
 
         if orig_scanner is not None:
+            scan_kw = {"detection_callback": _on_adv, "scanning_mode": "active"}
+            if sys.platform.startswith("linux") and BLE_ADAPTER:
+                scan_kw["adapter"] = BLE_ADAPTER
             try:
-                scanner = orig_scanner(detection_callback=_on_adv, scanning_mode="active")
+                scanner = orig_scanner(**scan_kw)
             except TypeError:
-                scanner = orig_scanner(detection_callback=_on_adv)
+                scan_kw.pop("scanning_mode", None)
+                scanner = orig_scanner(**scan_kw)
             await scanner.start()
             try:
                 await asyncio.sleep(eff_timeout)

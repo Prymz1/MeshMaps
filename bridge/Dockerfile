@@ -2,6 +2,7 @@ FROM python:3.11-slim
 LABEL org.opencontainers.image.source="https://github.com/Prymz1/MeshMaps"
 LABEL org.opencontainers.image.description="MeshMaps Meshtastic TCP/USB/BLE radio bridge & Auto-Trace engine"
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends dbus bluez && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt && mkdir -p /data/ui
 ARG APP_VERSION=""

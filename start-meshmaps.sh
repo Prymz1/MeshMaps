@@ -5,7 +5,11 @@ cd "$(dirname "$0")"
 PORT=$(grep -E '^MESHMAPS_PORT=' .env | cut -d= -f2)
 PORT=${PORT:-8513}
 rm -f data/ui/.windows_host_ble
-docker compose up -d --build
+COMPOSE_ARGS=(-f docker-compose.yml)
+if [ "$(uname -s)" = "Linux" ] && [ -e /var/run/dbus/system_bus_socket ] && [ -f docker-compose.linux-ble.yml ]; then
+  COMPOSE_ARGS+=(-f docker-compose.linux-ble.yml)
+fi
+docker compose "${COMPOSE_ARGS[@]}" up -d --build
 URL="http://127.0.0.1:${PORT}/"
 echo "Waiting for MeshMaps on ${URL} ..."
 for _ in $(seq 1 20); do

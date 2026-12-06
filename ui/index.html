@@ -664,9 +664,95 @@
     }
     .mm-up-btn-skip:hover { color: #94a3b8; }
   </style>
+  <style id="mm-unified-v38-ux">
+    #mmWorkspace { height: 100dvh; max-height: none; }
+    .mm-ws-frame.active {
+      display: block; flex: 1 1 auto; width: 100%; height: 100%; min-height: 0; border: 0;
+    }
+
+    body:not([data-mm-mobile="1"]) #mmTopPillStack {
+      position: fixed; top: 12px; left: 374px; right: 62px; z-index: 2150;
+      display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+      pointer-events: none; transition: left 0.16s ease;
+    }
+    body:not([data-mm-mobile="1"]):has(#panel.collapsed) #mmTopPillStack { left: 310px; }
+    body.mm-ws-fullscreen #mmTopPillStack { display: none !important; }
+    #mmTopPillStack > * { pointer-events: auto; }
+
+    #mmViewshedPill, #mmQuickPinPill {
+      display: none; align-items: center; gap: 8px; padding: 5px 10px; border-radius: 999px;
+      background: rgba(11, 17, 30, 0.94); backdrop-filter: blur(8px);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45); font-size: 12px; font-weight: 700; color: #f8fafc;
+    }
+    #mmViewshedPill { border: 1px solid #22d3ee; color: #ecfeff; }
+    #mmQuickPinPill { border: 1px solid #38bdf8; }
+    #mmViewshedPill.visible, #mmQuickPinPill.visible { display: inline-flex; }
+    #mmViewshedExitBtn, #mmQuickPinStepsBtn, #mmQuickPinClearBtn {
+      appearance: none; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer;
+    }
+    #mmViewshedExitBtn { background: #0e7490; border: 1px solid #67e8f9; color: #ecfeff; }
+    #mmViewshedExitBtn:hover { background: #155e75; }
+    #mmQuickPinStepsBtn { background: #1e3a8a; border: 1px solid #60a5fa; color: #eff6ff; }
+    #mmQuickPinStepsBtn:hover { background: #1d4ed8; }
+    #mmQuickPinClearBtn { background: #7f1d1d; border: 1px solid #f87171; color: #fef2f2; }
+    #mmQuickPinClearBtn:hover { background: #991b1b; }
+
+    .nd-btns button.b-viewshed { background: #0f293a; border-color: #22d3ee; color: #cffafe; }
+    .nd-btns button.b-viewshed:hover { background: #164e63; }
+    .nd-btns button.b-viewshed.active { background: #0891b2; border-color: #a5f3fc; color: #ffffff; }
+
+    #mmPanelSegTabs {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;
+      padding: 4px; background: #090d16; border: 1px solid #1e293b; border-radius: 9px; flex-shrink: 0;
+    }
+    .mm-pseg-btn {
+      appearance: none; border: 1px solid transparent; background: transparent; color: #94a3b8;
+      border-radius: 6px; padding: 6px 2px; font-size: 11px; font-weight: 700; cursor: pointer;
+      white-space: nowrap; text-align: center; transition: all 0.14s ease;
+    }
+    .mm-pseg-btn:hover { color: #e2e8f0; background: rgba(30, 41, 59, 0.55); }
+    .mm-pseg-btn.active {
+      background: linear-gradient(135deg, #172554, #0f172a);
+      border-color: #38bdf8; color: #f8fafc; box-shadow: 0 2px 8px rgba(56, 189, 248, 0.18);
+    }
+
+    .mm-rf-grp-lbl { font-size: 10.5px; color: #94a3b8; font-weight: 600; }
+    .mm-rf-seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+    .mm-rf-seg-btn {
+      appearance: none; border: 1px solid #263449; background: #0f172a; color: #cbd5e1;
+      border-radius: 6px; padding: 5px 4px; font-size: 11px; font-weight: 600; cursor: pointer; text-align: center;
+    }
+    .mm-rf-seg-btn:hover { border-color: #475569; color: #f8fafc; }
+    .mm-rf-seg-btn.active { background: #132c46; border-color: #38bdf8; color: #38bdf8; font-weight: 700; }
+    .mm-rf-toggles-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 2px; }
+
+    body:not([data-mm-mobile="1"]) #panelBody > .mm-subcard,
+    body:not([data-mm-mobile="1"]) #panelBody > #mmConnCard,
+    body:not([data-mm-mobile="1"]) #panelBody > #rfLegend,
+    body:not([data-mm-mobile="1"]) #panelBody > .hint { display: none !important; }
+    body:not([data-mm-mobile="1"])[data-mm-ptab="trace"] #panelBody > #mmConnCard,
+    body:not([data-mm-mobile="1"])[data-mm-ptab="trace"] #panelBody > #mmSecTrace { display: flex !important; }
+    body[data-mm-ptab="king"] #panelBody > #mmSecPlanner { display: flex !important; }
+    body:not([data-mm-mobile="1"])[data-mm-ptab="nodes"] #panelBody > #mmSecFilters { display: flex !important; }
+    body:not([data-mm-mobile="1"])[data-mm-ptab="layers"] #panelBody > #mmSecRfHeatmap,
+    body:not([data-mm-mobile="1"])[data-mm-ptab="layers"] #panelBody > #mmSecLayers,
+    body:not([data-mm-mobile="1"])[data-mm-ptab="layers"] #panelBody > #mmSecOfflineCache,
+    body:not([data-mm-mobile="1"])[data-mm-ptab="layers"] #panelBody > #rfLegend { display: flex !important; }
+    body:not([data-mm-mobile="1"])[data-mm-ptab="route"] #panelBody > #mmSecNav { display: flex !important; }
+    body:not([data-mm-mobile="1"]):not([data-mm-ptab="layers"]) #panelBody > .mm-subcard > .mm-sc-body {
+      display: flex !important; flex-direction: column;
+    }
+    body:not([data-mm-mobile="1"]):not([data-mm-ptab="layers"]) #panelBody > .mm-subcard .mm-sc-chev {
+      display: none !important;
+    }
+  </style>
 </head>
 <body>
   <div id="map"></div>
+  <div id="mmTopPillStack">
+    <div id="mmViewshedPill"><span id="mmViewshedLbl">Viewshed</span><button type="button" id="mmViewshedExitBtn">&#10005; All Mesh</button></div>
+    <div id="mmQuickPinPill"><span id="mmQuickPinLbl">Route Pin</span><button type="button" id="mmQuickPinStepsBtn">Steps</button><button type="button" id="mmQuickPinClearBtn">&#10005; Clear</button></div>
+  </div>
 
   <div id="mmTopRightWrap">
     <button id="mmHamburgerBtn" type="button" title="MeshMaps Pages &amp; Radio Switcher" aria-label="Menu">
@@ -677,7 +763,7 @@
     </button>
     <div id="mmNavDropdown">
       <div class="mm-dd-hdr">
-        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.8.0</span></span>
+        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.8.1</span></span>
         <span id="mmMenuRadioLbl" class="mm-dd-sub">Standby</span>
       </div>
       <button type="button" class="mm-nav-item active" data-mm-view="map">
@@ -736,6 +822,14 @@
           <button id="btnSyncNow" title="Sync with Mesh Bridge now" style="padding:2px 7px;font-size:11px">&#8635;</button>
           <button type="button" id="btnOpenSwitcherInline" title="Open Integrated Radio Switcher" style="padding:2px 8px;font-size:11px;background:#132238;border:1px solid #38bdf8;color:#38bdf8;border-radius:5px;cursor:pointer;font-weight:600">Switcher</button>
         </div>
+      </div>
+
+      <div id="mmPanelSegTabs" role="tablist" aria-label="MeshMaps Control Sections">
+        <button type="button" class="mm-pseg-btn active" data-mm-ptab-btn="trace">&#128225; Trace</button>
+        <button type="button" class="mm-pseg-btn" data-mm-ptab-btn="king">&#128081; KING</button>
+        <button type="button" class="mm-pseg-btn" data-mm-ptab-btn="nodes">&#127898;&#65039; Nodes</button>
+        <button type="button" class="mm-pseg-btn" data-mm-ptab-btn="layers">&#128506;&#65039; Layers</button>
+        <button type="button" class="mm-pseg-btn" data-mm-ptab-btn="route">&#129517; Route</button>
       </div>
 
       <div id="mmConnCard" class="mm-conn-card"></div>
@@ -837,6 +931,41 @@
         </div>
       </div>
 
+      <div id="mmSecRfHeatmap" class="mm-subcard" data-mm-card="rf-heatmap">
+        <div class="mm-sc-hdr" title="Click to expand/collapse 906.875 MHz SPLAT RF Heatmap &amp; Viewshed">
+          <div class="mm-sc-lhs"><span>&#128225; 906.875 MHz SPLAT RF</span></div>
+          <div class="mm-sc-rhs">
+            <span id="mmBadgeRfMode" class="mm-sc-badge">Signal dBm</span>
+            <span class="mm-sc-chev">&#9662;</span>
+          </div>
+        </div>
+        <div class="mm-sc-body" style="display:flex;flex-direction:column;gap:7px">
+          <div class="mm-rf-grp-lbl">View Mode</div>
+          <div class="mm-rf-seg" id="mmRfViewSeg">
+            <button type="button" class="mm-rf-seg-btn active" data-rf-view="dbm">Signal dBm</button>
+            <button type="button" class="mm-rf-seg-btn" data-rf-view="hops">0-Hop / Relay</button>
+            <button type="button" class="mm-rf-seg-btn" data-rf-view="margin">Link Margin</button>
+          </div>
+          <div class="mm-rf-grp-lbl">TX Scope</div>
+          <div class="mm-rf-seg" id="mmRfScopeSeg">
+            <button type="button" class="mm-rf-seg-btn active" data-rf-scope="reachable">Live Mesh</button>
+            <button type="button" class="mm-rf-seg-btn" data-rf-scope="my_radio">My Radio</button>
+            <button type="button" class="mm-rf-seg-btn" data-rf-scope="all_nodes">All GPS</button>
+          </div>
+          <div class="mm-rf-toggles-grid">
+            <label class="toggle" id="lblRf"><input type="checkbox" id="chkRf" checked /> RF Coverage</label>
+            <label class="toggle" title="Show dBm iso-contour lines"><input type="checkbox" id="chkRfContours" checked /> Iso-Contours</label>
+            <label class="toggle" title="Weight RF map with proven Traceroute corridors &amp; King relay gain"><input type="checkbox" id="chkTraceRf" checked /> Trace-Weight</label>
+          </div>
+          <div class="row" style="align-items:center;gap:8px">
+            <span class="hint" style="white-space:nowrap">Opacity:</span>
+            <input type="range" id="rngRfOpacity" min="15" max="100" value="74" style="flex:1" />
+            <span id="lblRfOpacity" style="font-size:11px;font-weight:700;color:#38bdf8;min-width:34px;text-align:right">74%</span>
+          </div>
+          <div id="rfSplatMeta" class="hint">Initializing 906.875 MHz SPLAT/Deygout solver...</div>
+        </div>
+      </div>
+
       <div id="mmSecLayers" class="mm-subcard collapsed" data-mm-card="layers">
         <div class="mm-sc-hdr" title="Click to expand/collapse Basemap &amp; Map Overlay Layers">
           <div class="mm-sc-lhs"><span>&#128506;&#65039; Map Layers &amp; Basemap</span></div>
@@ -853,8 +982,6 @@
           <div class="layers">
             <label class="toggle"><input type="checkbox" id="chkPaths" checked /> Node Paths</label>
             <label class="toggle" id="lblKings"><input type="checkbox" id="chkKings" checked /> &#128081; King Nodes</label>
-            <label class="toggle" id="lblRf"><input type="checkbox" id="chkRf" checked /> RF Coverage</label>
-            <label class="toggle" title="Weight RF map with proven Traceroute corridors &amp; King relay gain"><input type="checkbox" id="chkTraceRf" checked /> Trace-Weight RF</label>
             <label class="toggle"><input type="checkbox" id="chk3D" /> 3D Buildings</label>
             <label class="toggle disabled" id="lblTerrain"><input type="checkbox" id="chkTerrain" disabled /> Terrain (3D)</label>
             <label class="toggle"><input type="checkbox" id="chkTrails" /> Trails &amp; Tracks</label>
@@ -908,6 +1035,7 @@
 
   <script src="./mobile-native.js"></script>
   <script src="./lib/maplibre-gl.js"></script>
+  <script src="./rf-desktop.js"></script>
   <script src="/meshmaps-pathing.js?v=20261130_220208"></script>
   <script src="/trace-history.js?v=20261130_220208"></script>
   <script src="/relay-planner.js?v=20261130_222849"></script>
@@ -3694,12 +3822,24 @@
         <div class="nd-btns">
           <button class="b-start">Start</button>
           <button class="b-end">End</button>
+          <button type="button" class="b-viewshed ${window.__mmActiveFocusNodeId === (n.id || n._id || '').toLowerCase() ? 'active' : ''}" title="Isolate 360° RF viewshed from this node">&#128225; Viewshed</button>
           ${!n.isLocalActive && n.id ? `<button class="btn-sim-drop b-spof ${simDroppedIds.has(n._id) ? 'active' : ''}" title="Simulate taking this node offline">${simDroppedIds.has(n._id) ? 'Restore' : 'Sim Drop'}</button>` : ''}
           ${!n.isLocalActive && n.id ? `<button class="btn-trace b-tr" ${trDisabled}>${trBtnLbl}</button>` : ''}
         </div>
       `;
 
       wrap.querySelector('.nd-close').onclick = () => closeNodeDropdown();
+      const vsBtn = wrap.querySelector('.b-viewshed');
+      if (vsBtn) {
+        vsBtn.onclick = async () => {
+          const nid = n.id || n._id;
+          const nlbl = n.name || n.shortName || n._id;
+          if (typeof window.mmToggleNodeViewshed === 'function') {
+            await window.mmToggleNodeViewshed(nid, nlbl);
+            vsBtn.classList.toggle('active', Boolean(nid) && window.__mmActiveFocusNodeId === String(nid).toLowerCase());
+          }
+        };
+      }
       const starBtn = wrap.querySelector('.nd-star-btn');
       if (starBtn) {
         starBtn.onclick = (ev) => {
@@ -4347,6 +4487,9 @@
         } catch (_) {}
       });
       map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+      window.__mmMap = map;
+      map.addControl(new maplibregl.ScaleControl({ maxWidth: 110, unit: 'imperial' }), 'bottom-right');
+      map.addControl(new maplibregl.ScaleControl({ maxWidth: 110, unit: 'metric' }), 'bottom-right');
       geolocate = new maplibregl.GeolocateControl({
         positionOptions: { enableHighAccuracy: true },
         trackUserLocation: true,
@@ -4357,7 +4500,6 @@
         showStatus(`Device GPS: ${myGpsPt.lat.toFixed(5)}, ${myGpsPt.lng.toFixed(5)}`);
       });
       map.addControl(geolocate, 'top-right');
-      map.addControl(new maplibregl.ScaleControl({ unit: 'imperial' }), 'bottom-right');
 
       map.on('zoom', scheduleStackLayout);
 
@@ -4617,6 +4759,7 @@
         if (endMk) endMk.remove();
         endMk = new maplibregl.Marker({ color: '#dc2626' }).setLngLat([pt.lng, pt.lat]).addTo(map);
       }
+      window.__mmSyncQuickPinPill && window.__mmSyncQuickPinPill();
       if (startPt && endPt) calcRoute();
     }
 
@@ -4626,9 +4769,11 @@
       if (map && map.getSource('route')) map.getSource('route').setData({ type: 'FeatureCollection', features: [] });
       document.getElementById('summary').style.display = 'none';
       document.getElementById('steps').innerHTML = '';
+      window.__mmSyncQuickPinPill && window.__mmSyncQuickPinPill();
     }
 
     window.__mmRouteToPlannerSite = function (destLat, destLon, labelTxt) {
+      window.mmSwitchPanelTab && window.mmSwitchPanelTab('route');
       const navCard = document.getElementById('mmSecNav');
       if (navCard) navCard.classList.remove('collapsed');
       const refOrig = myGpsPt || (localRadioGps && { lat: localRadioGps.lat, lng: localRadioGps.lon }) || (typeof getReferenceOrigin === 'function' && getReferenceOrigin() ? { lat: getReferenceOrigin().lat, lng: getReferenceOrigin().lon } : null);
@@ -4772,6 +4917,7 @@
         clearTimeout(t);
         if (r.ok) {
           const st = await r.json();
+          window.__mmLastBridgeStatus = st;
           const cCount = (st.connected_radios || []).length;
           if (st.connected && st.node) {
             dot.className = 'b-dot live';
@@ -4835,6 +4981,10 @@
 
     async function loadMeshRf() {
       if (!document.getElementById('chkRf').checked) return;
+      if (window.__mmSplatActive) {
+        RF_FILL_IDS.forEach(id => setVis(id, false));
+        return;
+      }
       try {
         const r = await fetch('./mesh-coverage.geojson?_=' + Date.now(), { cache: 'no-store' });
         if (!r.ok) return;
@@ -4903,6 +5053,7 @@
         } else {
           badge.textContent = `${topo.liveCount} live / ${latestNodes.length} nodes`;
         }
+        (window.MeshMapsNative || window.MeshMapsDesktopRF)?.requestSolve?.();
       } finally {
         _syncInFlight = false;
         if (_syncQueued) {
@@ -4948,6 +5099,7 @@
       startPt = null; document.getElementById('startIn').value = '';
       if (startMk) { startMk.remove(); startMk = null; }
       clearEnd(); document.getElementById('results').innerHTML = '';
+      window.__mmSyncQuickPinPill && window.__mmSyncQuickPinPill();
     };
     document.getElementById('selBase').onchange = (e) => {
       if (map && map.getSource(srcKey)) map.getSource(srcKey).setTiles([`${location.origin}/tiles/${e.target.value}/{z}/{x}/{y}`]);
@@ -4965,9 +5117,10 @@
     };
     document.getElementById('chkRf').onchange = e => {
       const on = e.target.checked;
-      RF_FILL_IDS.forEach(id => setVis(id, on));
+      RF_FILL_IDS.forEach(id => setVis(id, on && !window.__mmSplatActive));
       TRACE_RF_IDS.forEach(id => setVis(id, on && traceRfOn));
-      if (on) loadMeshRf();
+      (window.MeshMapsNative || window.MeshMapsDesktopRF)?.syncSplatVisibility?.();
+      if (on && !window.__mmSplatActive) loadMeshRf();
     };
     document.getElementById('chkTraceRf').onchange = e => {
       traceRfOn = e.target.checked;
@@ -5547,35 +5700,202 @@
 
     init();
   </script>
-<!-- MESHMAPS_IFRAME_FIT_V2 -->
-<script>
-(function(){
-  function fitEmbeddedFrames() {
-    var iframes = document.querySelectorAll("iframe");
-    for (var i = 0; i < iframes.length; i++) {
-      var fr = iframes[i];
-      if (!fr.offsetParent && window.getComputedStyle(fr).display === "none") continue;
-      var rect = fr.getBoundingClientRect();
-      if (rect.width > window.innerWidth * 0.6 && rect.top >= 0 && rect.top < 120) {
-        var avail = Math.max(200, window.innerHeight - Math.round(rect.top));
-        fr.style.height = avail + "px";
-        fr.style.maxHeight = avail + "px";
-        fr.style.boxSizing = "border-box";
-        if (fr.parentElement && fr.parentElement !== document.body) {
-          var pr = fr.parentElement.getBoundingClientRect();
-          if (pr.top >= 0 && pr.top < 120 && pr.height >= window.innerHeight - 4) {
-            fr.parentElement.style.boxSizing = "border-box";
-            fr.parentElement.style.height = (window.innerHeight - Math.round(pr.top)) + "px";
-            fr.parentElement.style.overflow = "hidden";
-          }
-        }
+<script id="mm-unified-v38-controller">
+(function initUnifiedV38Controller() {
+  if (window.__mmUnifiedV38ControllerLoaded) return;
+  window.__mmUnifiedV38ControllerLoaded = true;
+
+  if (!document.body.dataset.mmPtab) {
+    document.body.dataset.mmPtab = 'trace';
+  }
+
+  window.__mmGetRfInput = () => ({
+    nodes: latestNodes,
+    traces: latestTraces,
+    localRadioGps,
+    bridgeStatus: window.__mmLastBridgeStatus || null
+  });
+
+  window.mmSwitchPanelTab = function (tab) {
+    const allowed = ['trace', 'king', 'nodes', 'layers', 'route'];
+    const target = allowed.includes(tab) ? tab : 'trace';
+    document.body.dataset.mmPtab = target;
+    document.querySelectorAll('[data-mm-ptab-btn]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-mm-ptab-btn') === target);
+    });
+    const pEl = document.getElementById('panel');
+    if (pEl && pEl.classList.contains('collapsed')) {
+      pEl.classList.remove('collapsed');
+      try { localStorage.setItem('nomad_map_panel_collapsed', '0'); } catch (_) {}
+    }
+  };
+
+  document.querySelectorAll('[data-mm-ptab-btn]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      window.mmSwitchPanelTab(btn.getAttribute('data-mm-ptab-btn') || 'trace');
+    });
+  });
+
+  window.__mmSyncQuickPinPill = function () {
+    const pill = document.getElementById('mmQuickPinPill');
+    const lbl = document.getElementById('mmQuickPinLbl');
+    const stepsBtn = document.getElementById('mmQuickPinStepsBtn');
+    if (!pill || !lbl) return;
+    if (startPt && endPt) {
+      const s = (document.getElementById('startIn')?.value || 'Start').slice(0, 18);
+      const e = (document.getElementById('endIn')?.value || 'End').slice(0, 18);
+      lbl.textContent = '\uD83E\uDDED ' + s + ' \u2192 ' + e;
+      if (stepsBtn) stepsBtn.style.display = 'inline-flex';
+      pill.classList.add('visible');
+    } else if (startPt || endPt) {
+      const one = (document.getElementById('startIn')?.value || document.getElementById('endIn')?.value || 'Pin').slice(0, 24);
+      lbl.textContent = (startPt ? '\uD83D\uDCCD Start: ' : '\uD83C\uDFC1 End: ') + one;
+      if (stepsBtn) stepsBtn.style.display = 'none';
+      pill.classList.add('visible');
+    } else {
+      pill.classList.remove('visible');
+    }
+  };
+
+  const qpStepsBtn = document.getElementById('mmQuickPinStepsBtn');
+  if (qpStepsBtn) {
+    qpStepsBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      window.mmSwitchPanelTab('route');
+      const navCard = document.getElementById('mmSecNav');
+      if (navCard) navCard.classList.remove('collapsed');
+    };
+  }
+
+  const qpClearBtn = document.getElementById('mmQuickPinClearBtn');
+  if (qpClearBtn) {
+    qpClearBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      document.getElementById('btnClear')?.click();
+    };
+  }
+
+  const rfCard = document.getElementById('mmSecRfHeatmap');
+  const rfHdr = rfCard ? rfCard.querySelector('.mm-sc-hdr') : null;
+  if (rfHdr && rfCard) {
+    rfHdr.onclick = () => {
+      if (document.body.dataset.mmPtab === 'layers') {
+        rfCard.classList.toggle('collapsed');
+      }
+    };
+  }
+
+  const rfCtl = () => window.MeshMapsNative || window.MeshMapsDesktopRF || null;
+
+  function syncViewshedUi(nodeId, label) {
+    const low = nodeId ? String(nodeId).toLowerCase() : null;
+    window.__mmActiveFocusNodeId = low;
+    const vPill = document.getElementById('mmViewshedPill');
+    const vLbl = document.getElementById('mmViewshedLbl');
+    if (vPill && vLbl) {
+      if (low) {
+        vLbl.textContent = '\uD83D\uDCE1 Viewshed: ' + (label || nodeId);
+        vPill.classList.add('visible');
+      } else {
+        vPill.classList.remove('visible');
       }
     }
+    document.querySelectorAll('.b-viewshed').forEach((b) => b.classList.toggle('active', Boolean(low)));
   }
-  window.addEventListener("resize", fitEmbeddedFrames);
-  setInterval(fitEmbeddedFrames, 400);
-  if (document.readyState !== "loading") fitEmbeddedFrames();
-  else document.addEventListener("DOMContentLoaded", fitEmbeddedFrames);
+
+  window.mmToggleNodeViewshed = async function (nodeId, label) {
+    const low = nodeId ? String(nodeId).toLowerCase() : null;
+    const nextLow = (low && window.__mmActiveFocusNodeId === low) ? null : low;
+    const nextId = nextLow ? nodeId : null;
+    const ctl = rfCtl();
+    if (ctl) {
+      if (typeof ctl.setFocusNode === 'function') await ctl.setFocusNode(nextId);
+      else if (typeof ctl.setRfFocusNode === 'function') await ctl.setRfFocusNode(nextId);
+    }
+    syncViewshedUi(nextId, label);
+  };
+
+  const vsExitBtn = document.getElementById('mmViewshedExitBtn');
+  if (vsExitBtn) {
+    vsExitBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      window.mmToggleNodeViewshed(null, null);
+    };
+  }
+
+  const viewLabels = { dbm: 'Signal dBm', hops: '0-Hop / Relay', margin: 'Link Margin' };
+  document.querySelectorAll('#mmRfViewSeg [data-rf-view]').forEach((btn) => {
+    btn.onclick = () => {
+      const mode = btn.getAttribute('data-rf-view') || 'dbm';
+      document.querySelectorAll('#mmRfViewSeg [data-rf-view]').forEach((b) => b.classList.toggle('active', b === btn));
+      const badge = document.getElementById('mmBadgeRfMode');
+      if (badge) badge.textContent = viewLabels[mode] || mode;
+      const ctl = rfCtl();
+      if (ctl) {
+        if (typeof ctl.setViewMode === 'function') ctl.setViewMode(mode);
+        else if (typeof ctl.setRfViewMode === 'function') ctl.setRfViewMode(mode);
+      }
+    };
+  });
+
+  document.querySelectorAll('#mmRfScopeSeg [data-rf-scope]').forEach((btn) => {
+    btn.onclick = () => {
+      const scope = btn.getAttribute('data-rf-scope') || 'reachable';
+      document.querySelectorAll('#mmRfScopeSeg [data-rf-scope]').forEach((b) => b.classList.toggle('active', b === btn));
+      const ctl = rfCtl();
+      if (ctl) {
+        if (typeof ctl.setTxScope === 'function') ctl.setTxScope(scope);
+        else if (typeof ctl.setRfTxScope === 'function') ctl.setRfTxScope(scope);
+      }
+    };
+  });
+
+  const chkContours = document.getElementById('chkRfContours');
+  if (chkContours) {
+    chkContours.onchange = (e) => {
+      const on = Boolean(e.target.checked);
+      const ctl = rfCtl();
+      if (ctl) {
+        if (typeof ctl.setContours === 'function') ctl.setContours(on);
+        else if (typeof ctl.setRfContours === 'function') ctl.setRfContours(on);
+      }
+    };
+  }
+
+  const rngOp = document.getElementById('rngRfOpacity');
+  const lblOp = document.getElementById('lblRfOpacity');
+  if (rngOp) {
+    rngOp.oninput = (e) => {
+      const pct = Math.max(15, Math.min(100, Number(e.target.value) || 74));
+      if (lblOp) lblOp.textContent = pct + '%';
+      const ctl = rfCtl();
+      if (ctl) {
+        if (typeof ctl.setOpacity === 'function') ctl.setOpacity(pct / 100);
+        else if (typeof ctl.setRfOpacity === 'function') ctl.setRfOpacity(pct / 100);
+      }
+    };
+  }
+
+  window.addEventListener('mm-splat-updated', (ev) => {
+    const d = (ev && ev.detail) || {};
+    window.__mmSplatActive = true;
+    RF_FILL_IDS.forEach((id) => setVis(id, false));
+    const nCnt = d.nodeCount != null ? d.nodeCount : (Array.isArray(latestNodes) ? latestNodes.length : 0);
+    const vMode = d.viewMode || d.view || 'dbm';
+    const tScope = d.txScope || d.scope || 'reachable';
+    const calTxt = d.calibrated ? 'Calibrated' : 'DEM + Clutter';
+    const txt = nCnt + ' nodes \u00B7 ' + (viewLabels[vMode] || vMode) + ' \u00B7 ' + tScope + ' \u00B7 ' + calTxt;
+    const splatMeta = document.getElementById('rfSplatMeta');
+    const legMeta = document.getElementById('rfMeta');
+    const badge = document.getElementById('mmBadgeRfMode');
+    if (splatMeta) splatMeta.textContent = txt;
+    if (legMeta) legMeta.textContent = 'SPLAT Active \u00B7 ' + txt;
+    if (badge && viewLabels[vMode]) badge.textContent = viewLabels[vMode];
+    if ('focusNodeId' in d) {
+      syncViewshedUi(d.focusNodeId, d.focusNodeName || d.focusNodeId);
+    }
+  });
 })();
 </script>
 
