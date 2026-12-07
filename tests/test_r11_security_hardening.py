@@ -202,6 +202,16 @@ class R11SecurityHardeningTest(unittest.TestCase):
             ok_v, _ = self.mt._validate_tcp_target(bad_target)
             self.assertFalse(ok_tcp := ok_v)
 
+        # Ensure meshweb_hub-wrapped MeshMapsHandler (production path) enforces the same guard without NameError
+        self.hub.wrap_http_handler(self.mt.MeshMapsHandler)
+        st_w, _, body_w = self._raw_request(
+            "POST",
+            "/api/connect",
+            json.dumps({"type": "tcp", "address": "tcp:127.0.0.1:8651"}).encode("utf-8"),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_w, 400, f"Wrapped MeshMapsHandler must block unsafe tcp target: {body_w!r}")
+
         for good_target in ("tcp:127.0.0.1:4403", "tcp:192.168.1.50:4403", "/dev/tcp/192.168.4.1:4403"):
             ok_v, err = self.mt._validate_tcp_target(good_target)
             self.assertTrue(ok_v, f"Valid TCP target {good_target} rejected unexpectedly: {err}")

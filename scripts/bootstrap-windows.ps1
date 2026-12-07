@@ -41,7 +41,7 @@ wscript.exe "$startupVbs"
 
 # Reset boot marker so starting/recreating meshmaps-ui opens browser automatically
 Remove-Item "$dataUi\.last_opened_boot" -Force -ErrorAction SilentlyContinue
-docker compose up -d --build
+docker compose up -d --build --remove-orphans
 
 # Wait briefly for Windows Host BLE bridge (:8651) to confirm online
 for ($i = 0; $i -lt 12; $i++) {

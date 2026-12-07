@@ -1593,7 +1593,8 @@ def wrap_http_handler(cls):
                 req = {}
             target_addr = str(req.get("address") or req.get("addr") or req.get("id") or "").strip() if isinstance(req, dict) else ""
             if target_addr and (target_addr.lower().startswith("tcp:") or target_addr.lower().startswith("/dev/tcp/")):
-                validator = getattr(main_mod, "_validate_tcp_target", None)
+                mt_mod = sys.modules.get("mesh_talker") or sys.modules.get("__main__")
+                validator = getattr(mt_mod, "_validate_tcp_target", None) if mt_mod is not None else None
                 if callable(validator):
                     ok_tcp, err_tcp = validator(target_addr)
                     if not ok_tcp:

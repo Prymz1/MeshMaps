@@ -9,7 +9,7 @@ COMPOSE_ARGS=(-f docker-compose.yml)
 if [ "$(uname -s)" = "Linux" ] && [ -e /var/run/dbus/system_bus_socket ] && [ -f docker-compose.linux-ble.yml ]; then
   COMPOSE_ARGS+=(-f docker-compose.linux-ble.yml)
 fi
-docker compose "${COMPOSE_ARGS[@]}" up -d --build
+docker compose "${COMPOSE_ARGS[@]}" up -d --build --remove-orphans
 URL="http://127.0.0.1:${PORT}/"
 echo "Waiting for MeshMaps on ${URL} ..."
 for _ in $(seq 1 20); do
