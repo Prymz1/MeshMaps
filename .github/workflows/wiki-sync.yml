@@ -1,0 +1,61 @@
+name: Sync GitHub Wiki
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wiki-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-wiki:
+    name: Render & Push Wiki Pages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Render & validate Wiki pages
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/wiki-rendered"
+          python3 scripts/sync_wiki.py --render-dir "${RUNNER_TEMP}/wiki-rendered"
+
+      - name: Push updated pages to GitHub Wiki
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUSTOM_WIKI_TOKEN: ${{ secrets.WIKI_PUSH_TOKEN }}
+        run: |
+          WIKI_TOKEN="${CUSTOM_WIKI_TOKEN:-${GITHUB_TOKEN}}"
+          WIKI_URL="https://x-access-token:${WIKI_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+          rm -rf "${RUNNER_TEMP}/wiki-repo"
+          git clone "${WIKI_URL}" "${RUNNER_TEMP}/wiki-repo"
+          find "${RUNNER_TEMP}/wiki-repo" -maxdepth 1 -type f -name "*.md" -delete
+          cp "${RUNNER_TEMP}/wiki-rendered/"*.md "${RUNNER_TEMP}/wiki-repo/"
+          cd "${RUNNER_TEMP}/wiki-repo"
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "GitHub Wiki is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          VER="v$(tr -d '[:space:]v' < "${GITHUB_WORKSPACE}/VERSION")"
+          git add -A
+          git commit -m "Docs: Sync GitHub Wiki (${VER}) [skip ci]"
+          git push origin HEAD:master

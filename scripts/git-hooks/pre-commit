@@ -1,0 +1,35 @@
+#!/bin/sh
+# Keep repo-tracked wiki/*.md aligned with VERSION and README.md on commit.
+
+set -e
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CHANGED="$(git diff --cached --name-only)"
+
+NEEDS_WIKI_SYNC=0
+for f in $CHANGED; do
+  case "$f" in
+    VERSION|README.md|wiki/*|scripts/sync_wiki.py)
+      NEEDS_WIKI_SYNC=1
+      break
+      ;;
+  esac
+done
+
+if [ "$NEEDS_WIKI_SYNC" -eq 0 ]; then
+  exit 0
+fi
+
+if [ -x "$REPO_ROOT/.venv/Scripts/python.exe" ]; then
+  PY_BIN="$REPO_ROOT/.venv/Scripts/python.exe"
+elif [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+  PY_BIN="$REPO_ROOT/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PY_BIN="python3"
+else
+  PY_BIN="python"
+fi
+
+"$PY_BIN" "$REPO_ROOT/scripts/sync_wiki.py" --in-place
+git -C "$REPO_ROOT" add wiki
+"$PY_BIN" "$REPO_ROOT/scripts/sync_wiki.py" --check

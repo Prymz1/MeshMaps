@@ -10,9 +10,13 @@ on:
       - "LICENSE.pdf"
       - ".gitattributes"
       - "docs/**"
+      - "wiki/**"
       - "mobile/android/**"
       - "tests/**"
+      - "scripts/sync_wiki.py"
+      - "scripts/git-hooks/**"
       - ".github/workflows/android-release.yml"
+      - ".github/workflows/wiki-sync.yml"
     tags:
       - "v*"
   workflow_dispatch:

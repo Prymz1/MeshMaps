@@ -19,11 +19,11 @@ You are taking over as the primary autonomous engineering agent for **MeshMaps**
 
 ---
 
-## 2. Current Repository State (As of v3.9.0)
+## 2. Current Repository State (As of v3.9.2)
 
-* **Latest Release Tag:** `v3.9.0` on `origin/main` (native Tactical Client & Chat replacing `@meshtastic/web` `:8450`, full 8+13+17 Meshtastic config/admin parity, live-horizon RF auto-updates, smooth iso-dBm contours, Dark Tactical default, global `Mi`/`Km` toggle, Node Details modal, Bell quick-chat, chat replies, and HTTP/WebView security hardening).
-* **Verification Suite:** `tests/` holds the automated Python `unittest` suite (`76` tests) and Node.js `--test` suite (`28` tests).
-* **Community & Docs:** GitHub Discussions, `.github/SUPPORT.md`, and the GitHub Wiki (`Installation & Quick Start`, `Radio Connection & Switcher`, `Tactical Client & Chat`, `Auto-Trace & Mesh Connectedness`, `RF Engine & Optimal KING Site Planner`, `Offline Maps & Routing`, `Architecture & Ports`) are maintained alongside releases.
+* **Latest Release Tag:** `v3.9.2` on `origin/main` (multi-host BLE discovery & Radio Switcher hardening, smart multi-radio chat combining & Store-and-Forward `Sync History`, cross-platform Solar → Battery chart color parity & `extPower` unlatching, building on `v3.9.0`–`v3.9.1` native Tactical Client & Chat and timeframe-invariant `mAh` scaling).
+* **Verification Suite:** `tests/` holds the automated Python `unittest` suite (`R1–R15`) and Node.js `--test` suite (`37` tests).
+* **Community & Docs:** GitHub Discussions, `.github/SUPPORT.md`, and the GitHub Wiki (`wiki/` synced automatically to `MeshMaps.wiki.git` via `scripts/sync_wiki.py`, `scripts/git-hooks/pre-commit`, `scripts/tag_release.ps1`, and `.github/workflows/wiki-sync.yml`) are maintained alongside commits and releases.
 
 ---
 

@@ -18,7 +18,15 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $Root "VERSION"), "$CleanVer`n", $Utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $Root "bridge\VERSION"), "$CleanVer`n", $Utf8NoBom)
 
-    git add VERSION bridge/VERSION
+    $VenvPy = Join-Path $Root ".venv\Scripts\python.exe"
+    $PyBin = if (Test-Path $VenvPy) { $VenvPy } else { "python" }
+    $SyncScript = Join-Path $Root "scripts\sync_wiki.py"
+    if (Test-Path $SyncScript) {
+        & $PyBin $SyncScript --in-place
+        if ($LASTEXITCODE -ne 0) { throw "sync_wiki.py --in-place failed." }
+    }
+
+    git add VERSION bridge/VERSION wiki
     $Diff = @(git diff --cached --name-only)
     if ($Diff.Count -gt 0) {
         git commit -m "Release $TagName"

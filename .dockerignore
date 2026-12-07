@@ -22,6 +22,8 @@ README.md
 *.bat
 start-meshmaps.sh
 scripts
+scripts/git-hooks
+wiki
 !mobile/
 mobile/*
 !mobile/static/
