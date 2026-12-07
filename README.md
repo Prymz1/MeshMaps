@@ -2,7 +2,7 @@
 
 MeshMaps is an offline-capable all-in-one topology mapper, **906.875 MHz 3D Terrain RF & Fresnel coverage engine**, **multi-radio switcher** (Bluetooth LE, USB Serial, and Wi-Fi/TCP), **Optimal KING Relay Site Planner**, and native **Tactical Client & Chat** for **Meshtastic** networks.
 
-📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.1`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
+📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.2`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
 
 [![License: UFL-3.8 Noncommercial](https://img.shields.io/badge/license-UFL--3.8%20Noncommercial-blue)](LICENSE) [![Scope: UFL-N-1a](https://img.shields.io/badge/scope-UFL--N--1a-informational)](LICENSE) [![SPDX: LicenseRef-UFL-3.8-N](https://img.shields.io/badge/SPDX-LicenseRef--UFL--3.8--N-lightgrey)](LICENSE)
 
@@ -20,12 +20,16 @@ Each platform is packaged independently so you never have to download binaries o
 
 ---
 
-## What's New in `v3.9.1`
+## Highlights (`v3.9.2`)
 
-* **Node Power Tab mAh Runtime Scaling & Timeframe-Invariant Reserve:** Battery life (`Reserve` and `+6h` discharge projection) now separates radio average current draw from user-configured battery pack capacity (`remMah / effDrawMa`), so editing mAh scales runtime cleanly across both the Node popup card and `#mmPowerModal` (with live `Stored: X / Y mAh` readout), and switching chart zoom horizons (`6hrs`, `12hrs`, `24hrs`, `1 week`, `All time`) no longer shifts the estimated hours left.
+* **Multi-Host BLE Discovery, Weak Roof Link & Radio Switcher Hardening:** Added Linux `SIGTERM` clean shutdown + BlueZ D-Bus orphan detection/release, `pywinrt` cached GATT UUID enrichment for weak roof advertisements, Random Static MAC address-type hints & Meshtastic-only GATT discovery, fast off-air fail-out (eliminating 122s hardware-lock scan stalls), Nginx non-idempotent POST replay removal, and Android `SCAN_MODE_LOW_LATENCY` scanning with 15s scan-assisted retry, `<1s` connect cancellation, and `OFFLINE` / `NEARBY` / `OS LINK` badges.
+* **Smart Multi-Radio Chat Combining & Store-and-Forward Sync History:** Combines broadcast chat logs automatically across connected and cached radios sharing compatible channel & LoRa configs (while keeping incompatible channels and foreign DMs isolated with per-radio provenance badges), upgrades `Sync History` to send valid non-zero packet IDs, preserve active BLE drain windows during background NodeDB refreshes, capture initial USB/TCP queues, decode/report `StoreAndForward` router status, and retain unified history across Android radio switches.
+* **Cross-Platform Solar → Battery Chart Colors & `extPower` Unlatching:** Toggling **Solar → Battery** now updates power graph colors to blue (`#38bdf8`) immediately across Map Node cards, `#mmPowerModal`, and Tactical Client Node Details even on actively charging/external-power nodes, while unlatching sticky `extPower` / `solarV` flags when battery-only telemetry arrives.
+
+## Previous Highlights (`v3.9.1` & `v3.9.0`)
+
+* **Node Power Tab mAh Runtime Scaling & Timeframe-Invariant Reserve:** Battery life (`Reserve` and `+6h` discharge projection) separates radio average current draw from user-configured battery pack capacity (`remMah / effDrawMa`), so editing mAh scales runtime cleanly across both the Node popup card and `#mmPowerModal` (with live `Stored: X / Y mAh` readout), and switching chart zoom horizons (`6hrs`, `12hrs`, `24hrs`, `1 week`, `All time`) never shifts estimated hours left.
 * **Self-Updater & Startup Polish:** Removed hardcoded container service names from `scripts/self_update.ps1` / `scripts/self_update.sh` (`--remove-orphans`), added monotonic TTL expiration (`6h` online / `5m` offline) in `bridge/updater.py`, and hardened TCP target validation in `bridge/meshweb_hub.py`.
-
-## Highlights (`v3.9.0`)
 
 * **Native Tactical Client & Full Meshtastic Config Parity:** Replaces the legacy embedded `@meshtastic/web` proxy (`:8450`) with a unified, offline-native Tactical Client & Chat (`mobile-chat.html`) featuring all **8 Radio Config** sections, **User/Owner** config, **13 Module Config** sections, `SESSIONKEY_CONFIG` passkey & key preservation, and **17 `AdminMessage` actions** across Web/Bridge and standalone Android BLE/TCP (while preserving the opt-in `127.0.0.1:4403` TCP relay server for external apps).
 * **Replies, Bell Radial Quick-Chat & Click-to-View Node Details:** Quote-jump chat replies (`reply_id` with self-reply blocking), a radial Bell quick-chat launcher (with default Star slot, `<260ms` single-click auto-print, and `{{total_nodes}}` template substitution), and a 5-section **Node Details** modal (Identity/PKI, RF/Neighbors/Traces, GPS/Distance/Bearing, Battery/Power sparkline & Environment telemetry, and Timestamps/State) with decimal `hrs ago` formatting (`1.25 hrs ago`).

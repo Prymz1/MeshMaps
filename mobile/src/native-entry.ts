@@ -1,5 +1,12 @@
 import { Capacitor } from "@capacitor/core";
-import { StandaloneRadioManager, type ChatMessage, type MeshNodeRecord, type RadioEntry } from "./ble-radio-manager";
+import {
+  StandaloneRadioManager,
+  type ChatMessage,
+  type HistorySyncOptions,
+  type HistorySyncResult,
+  type MeshNodeRecord,
+  type RadioEntry,
+} from "./ble-radio-manager";
 import type { ChannelDetailRecord, RadioConfigSnapshot } from "./meshtastic-proto";
 import { OfflineTileManager } from "./offline-tiles";
 import { RfWorkerClient, type RfDisplayOptions, type SplatOverlayState } from "./rf-worker-client";
@@ -56,7 +63,9 @@ export interface NativePublicAPI {
   setRfTxScope: (scope: RfDisplayOptions["scopeMode"]) => Promise<void>;
   setContours: (on: boolean) => Promise<void>;
   setRfContours: (on: boolean) => Promise<void>;
-  syncHistory: () => Promise<boolean>;
+  syncHistory: (opts?: HistorySyncOptions) => Promise<boolean>;
+  syncHistoryDetailed?: (opts?: HistorySyncOptions) => Promise<HistorySyncResult>;
+  getLastHistorySyncResult?: () => HistorySyncResult | null;
   rebootNode: () => Promise<boolean>;
   runNodeAdmin: (action: string, params?: Record<string, unknown>) => Promise<{ ok: boolean; error?: string; action?: string; [key: string]: unknown }>;
   requestTelemetry: (destId: string) => Promise<boolean>;
@@ -88,7 +97,7 @@ declare global {
 
 declare const __MESHMAPS_APP_VERSION__: string | undefined;
 
-const APP_VERSION = typeof __MESHMAPS_APP_VERSION__ !== "undefined" ? __MESHMAPS_APP_VERSION__ : "v3.9.1";
+const APP_VERSION = typeof __MESHMAPS_APP_VERSION__ !== "undefined" ? __MESHMAPS_APP_VERSION__ : "v3.9.2";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -325,8 +334,9 @@ function installNativeStandaloneTransport(): void {
   radio.onStateChanged(() => {
     attachChatLoadSync();
     const msgs = radio.chatMessages;
+    const head = msgs.length > 0 ? msgs[0] : null;
     const tail = msgs.length > 0 ? msgs[msgs.length - 1] : null;
-    const nextChatSig = `${radio.switchEpoch}|${radio.myNodeNum}|${radio.hydrated ? 1 : 0}|${msgs.length}|${tail?.id || 0}|${tail?.delivery || ""}`;
+    const nextChatSig = `${radio.switchEpoch}|${radio.myNodeNum}|${radio.hydrated ? 1 : 0}|${radio.chatRevision}|${msgs.length}|${head?.id || 0}|${tail?.id || 0}|${tail?.delivery || ""}`;
     if (nextChatSig !== lastChatPushSig) {
       lastChatPushSig = nextChatSig;
       postChatsUpdatedToFrame();
@@ -400,7 +410,10 @@ function installNativeStandaloneTransport(): void {
     connectTcp: (hp, name) => radio.connectTcp(hp, name),
     disconnect: () => radio.disconnectCurrent(),
     clearRadioCache: (addr) => radio.clearRadioCache(addr),
-    syncHistory: () => radio.requestRadioHistory(),
+    syncHistory: (opts?: HistorySyncOptions) =>
+      radio.requestRadioHistory(opts?.windowMin ?? 1440, opts?.maxMessages ?? 100, opts),
+    syncHistoryDetailed: (opts?: HistorySyncOptions) => radio.syncHistoryDetailed(opts),
+    getLastHistorySyncResult: () => radio.lastHistorySyncResult,
     rebootNode: () => radio.rebootNode(),
     runNodeAdmin: (action, params) => radio.runNodeAdmin(action, params),
     requestTelemetry: (destId) => radio.requestTelemetry(destId),
@@ -634,11 +647,14 @@ function installNativeStandaloneTransport(): void {
     if (p === "/api/v1/chats" || p === "/api/chats") {
       await radio.hydrationPromise;
       const myNum = radio.myNodeNum || 0;
-      const chats = radio.chatMessages.slice(-250).map((m) => {
+      const chats = radio.chatMessages.slice(-500).map((m) => {
         const fromNum = Number.parseInt(String(m.from || "").replace(/^!/, ""), 16) || myNum;
         const toNum = m.to === "^all" ? 0xffffffff : (Number.parseInt(String(m.to || "").replace(/^!/, ""), 16) || 0xffffffff);
         return {
           ...m,
+          ...(m.viaAddr ? { radioAddr: m.viaAddr } : {}),
+          ...(m.viaRadioId ? { radioId: m.viaRadioId } : {}),
+          ...(m.viaRadioName ? { radioName: m.viaRadioName } : {}),
           from_num: fromNum >>> 0,
           to_num: toNum >>> 0,
           ch: m.channel,
@@ -648,6 +664,7 @@ function installNativeStandaloneTransport(): void {
       });
       return jsonResponse({
         ok: true,
+        active_addr: radio.activeAddr || "",
         active_name: radio.activeName || radio.activeAddr || "MeshMaps Radio",
         chats,
       });
@@ -873,8 +890,10 @@ function installNativeStandaloneTransport(): void {
       const body = await readJsonBody(input, init);
       const winMin = typeof body.windowMin === "number" ? body.windowMin : 1440;
       const maxMsgs = typeof body.maxMessages === "number" ? body.maxMessages : 100;
-      const ok = await radio.requestRadioHistory(winMin, maxMsgs);
-      return jsonResponse({ ok });
+      const channel = typeof body.channel === "number" ? body.channel : undefined;
+      const address = typeof body.address === "string" ? body.address : undefined;
+      const result = await radio.syncHistoryDetailed({ windowMin: winMin, maxMessages: maxMsgs, channel, address });
+      return jsonResponse(result);
     }
 
     if (p === "/api/traceroute" && method === "POST") {

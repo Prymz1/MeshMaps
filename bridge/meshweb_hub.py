@@ -584,7 +584,7 @@ def _collect_chats_for_radio(st: dict):
 def _resolve_active_radio():
     """Dynamically determine the active MeshInterface, address, node_id, and name from mesh_talker (__main__)."""
     global _last_active_key, _switch_epoch
-    main_mod = sys.modules.get("__main__")
+    main_mod = sys.modules.get("mesh_talker") or sys.modules.get("__main__")
     cand_addr = ""
     cand_iface = None
     cand_node_id = ""
@@ -626,6 +626,11 @@ def _resolve_active_radio():
                     break
 
     with _lock:
+        for _dead_k in [
+            _k for _k, _v in list(_ifaces_by_addr.items())
+            if _v is None or getattr(_v, "_closing", False) or getattr(_v, "_aborted_by_user", False)
+        ]:
+            _ifaces_by_addr.pop(_dead_k, None)
         if not cand_addr and _status_hint.get("connected") and _status_hint.get("active_addr"):
             cand_addr = _norm_str(_status_hint["active_addr"])
         if cand_iface is None and cand_addr and cand_addr in _ifaces_by_addr:
@@ -992,7 +997,7 @@ def _enforce_single_ble_before_connect(target_addr: str):
     if not _WIFI_SAFE_SINGLE_BLE or not _is_ble_mac(target_addr):
         return
     target_up = _norm_str(target_addr)
-    main_mod = sys.modules.get("__main__")
+    main_mod = sys.modules.get("mesh_talker") or sys.modules.get("__main__")
     to_close = []
 
     with _lock:
@@ -1001,19 +1006,25 @@ def _enforce_single_ble_before_connect(target_addr: str):
                 to_close.append((k, iface))
 
     if main_mod is not None:
+        mt_lock = getattr(main_mod, "lock", None)
         for dk in ("sessions", "radios", "interfaces", "connections"):
             d = getattr(main_mod, dk, None)
             if isinstance(d, dict):
-                for k in list(d.keys()):
+                if mt_lock is not None:
+                    with mt_lock:
+                        items_snap = list(d.items())
+                else:
+                    items_snap = list(d.items())
+                for k, v in items_snap:
                     ku = _norm_str(k)
                     if _is_ble_mac(ku) and ku != target_up and all(ku != x[0] for x in to_close):
-                        v = d.get(k)
                         ifc = v if hasattr(v, "close") else (v.get("iface") or v.get("interface") if isinstance(v, dict) else None)
                         to_close.append((ku, ifc))
 
     if not to_close:
         return
 
+    safe_close_fn = getattr(main_mod, "safe_close_iface", None) if main_mod is not None else None
     for old_mac, old_iface in to_close:
         print(f"[WIFI-SAFE] Parking previous BLE GATT link {old_mac} before connecting {target_up} (protects 2.4 GHz Wi-Fi)...", flush=True)
         disconnected_native = False
@@ -1022,14 +1033,17 @@ def _enforce_single_ble_before_connect(target_addr: str):
                 fn = getattr(main_mod, fn_name, None)
                 if callable(fn):
                     try:
-                        fn(old_mac)
-                        disconnected_native = True
+                        res = fn(old_mac)
+                        disconnected_native = bool(res) if res is not None else True
                         break
                     except Exception:
                         pass
         if not disconnected_native and old_iface is not None:
             try:
-                old_iface.close()
+                if callable(safe_close_fn):
+                    safe_close_fn(old_iface)
+                else:
+                    old_iface.close()
             except Exception:
                 pass
         with _lock:
@@ -1090,12 +1104,13 @@ def _on_iface_fromradio(iface, raw_bytes: bytes):
     except Exception:
         return
 
-    iface_addr = ""
-    with _lock:
-        for k, v in _ifaces_by_addr.items():
-            if v is iface:
-                iface_addr = k
-                break
+    iface_addr = _norm_str(getattr(iface, "_addr", "")) if iface is not None else ""
+    if not iface_addr:
+        with _lock:
+            for k, v in _ifaces_by_addr.items():
+                if v is iface:
+                    iface_addr = k
+                    break
 
     if iface_addr:
         rc = _raw_cfg_by_addr.setdefault(iface_addr, {"channels": {}})
@@ -1183,10 +1198,18 @@ def _hook_meshtastic_interfaces():
             def _make_init(o_init, a_key):
                 def _wrapped_init(self, *args, **kwargs):
                     addr_val = kwargs.get(a_key) or (args[0] if args else "")
-                    if addr_val:
+                    norm_a = _norm_str(addr_val) if addr_val else ""
+                    if norm_a:
                         with _lock:
-                            _ifaces_by_addr[_norm_str(addr_val)] = self
-                    return o_init(self, *args, **kwargs)
+                            _ifaces_by_addr[norm_a] = self
+                    try:
+                        return o_init(self, *args, **kwargs)
+                    except BaseException:
+                        if norm_a:
+                            with _lock:
+                                if _ifaces_by_addr.get(norm_a) is self:
+                                    _ifaces_by_addr.pop(norm_a, None)
+                        raise
                 return _wrapped_init
             cls.__init__ = _make_init(orig_init, addr_arg)
         except Exception:
@@ -1582,6 +1605,9 @@ def wrap_http_handler(cls):
             self.end_headers()
             self.wfile.write(out)
             return
+        if p == "/api/disconnect":
+            _last_connect_attempt["addr"] = ""
+            _last_connect_attempt["ts"] = 0.0
         if p in ("/api/connect", "/api/switch"):
             raw_b = _read_bounded_body()
             if raw_b is None:
@@ -1592,8 +1618,8 @@ def wrap_http_handler(cls):
             except Exception:
                 req = {}
             target_addr = str(req.get("address") or req.get("addr") or req.get("id") or "").strip() if isinstance(req, dict) else ""
+            mt_mod = sys.modules.get("mesh_talker") or sys.modules.get("__main__")
             if target_addr and (target_addr.lower().startswith("tcp:") or target_addr.lower().startswith("/dev/tcp/")):
-                mt_mod = sys.modules.get("mesh_talker") or sys.modules.get("__main__")
                 validator = getattr(mt_mod, "_validate_tcp_target", None) if mt_mod is not None else None
                 if callable(validator):
                     ok_tcp, err_tcp = validator(target_addr)
@@ -1603,8 +1629,19 @@ def wrap_http_handler(cls):
             if target_addr and _is_ble_mac(target_addr):
                 t_up = _norm_str(target_addr)
                 now_c = time.time()
-                # Deduplicate rapid double-clicks on Connect within 3.5s
-                if _last_connect_attempt["addr"] == t_up and (now_c - _last_connect_attempt["ts"]) < 3.5 and not req.get("skip_pin_intercept"):
+                still_busy = bool(
+                    mt_mod is None
+                    or (
+                        getattr(mt_mod, "mode", None) != "disconnected"
+                        and (
+                            t_up in (getattr(mt_mod, "sessions", None) or {})
+                            or (getattr(mt_mod, "syncing", None) or {}).get("addr") == t_up
+                            or getattr(mt_mod, "manual_request_addr", None) == t_up
+                        )
+                    )
+                )
+                # Deduplicate rapid double-clicks on Connect within 3.5s only while target is queued/syncing/connected
+                if still_busy and _last_connect_attempt["addr"] == t_up and (now_c - _last_connect_attempt["ts"]) < 3.5 and not req.get("skip_pin_intercept"):
                     out = json.dumps({"ok": True, "dedup": True, "address": t_up}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -1734,11 +1771,22 @@ _installed = False
 # === MESHMAPS_HUB_V6 ===
 import base64 as _mm_b64
 
-_mm_sender_cache_v6 = {"ts": 0.0, "names": {}, "meta": {}}
+_mm_sender_cache_v6 = {"ts": 0.0, "sig": None, "names": {}, "meta": {}}
 
 def _mm_get_node_meta_v6() -> dict:
     now = time.time()
-    if (now - _mm_sender_cache_v6["ts"]) < 10.0 and _mm_sender_cache_v6["meta"]:
+    mt_mod = sys.modules.get("mesh_talker") or sys.modules.get("__main__")
+    cache_obj = getattr(mt_mod, "CACHE", None) if mt_mod else None
+    sess_map = getattr(mt_mod, "sessions", None) if mt_mod else None
+    cache_node_count = 0
+    if cache_obj is not None and hasattr(cache_obj, "data"):
+        try:
+            with cache_obj._lock:
+                cache_node_count = sum(len((v or {}).get("nodes") or {}) for v in cache_obj.data.values())
+        except Exception:
+            cache_node_count = 0
+    rc_sig = (_mm_rc_mtime_cache_v6.get("mtime"), cache_node_count, len(sess_map) if isinstance(sess_map, dict) else 0)
+    if (now - _mm_sender_cache_v6["ts"]) < 10.0 and _mm_sender_cache_v6.get("sig") == rc_sig and _mm_sender_cache_v6["meta"]:
         return _mm_sender_cache_v6["meta"]
     names = {}
     meta = {}
@@ -1776,28 +1824,49 @@ def _mm_get_node_meta_v6() -> dict:
     try:
         from meshtastic.protobuf import mesh_pb2 as _mpb_nm
         rc_p = os.path.join(_DATA_DIR, "radio-cache.json")
+        rc_entries = []
         if os.path.exists(rc_p):
             with open(rc_p, "r", encoding="utf-8") as f:
                 rc_raw = json.load(f)
             if isinstance(rc_raw, dict):
-                for r_ent in rc_raw.values():
-                    if not isinstance(r_ent, dict):
-                        continue
-                    for n_k, b64_v in (r_ent.get("nodes") or {}).items():
-                        try:
-                            fr_n = _mpb_nm.FromRadio()
-                            fr_n.ParseFromString(_mm_b64.b64decode(b64_v))
-                            ni = fr_n.node_info
-                            num_v = int(ni.num or n_k) & 0xFFFFFFFF
-                            nm = (ni.user.long_name or ni.user.short_name or "").strip()
-                            sh = (ni.user.short_name or "").strip()
-                            snr_v = round(float(ni.snr), 2) if ni.snr else None
-                            hops_v = int(ni.hops_away) if ni.HasField("hops_away") else None
-                            _put(num_v, name=nm, short=sh, snr=snr_v, hops=hops_v)
-                        except Exception:
-                            pass
+                rc_entries.extend(v for v in rc_raw.values() if isinstance(v, dict))
+        if cache_obj is not None and hasattr(cache_obj, "data"):
+            try:
+                with cache_obj._lock:
+                    rc_entries.extend(dict(v) for v in cache_obj.data.values() if isinstance(v, dict))
+            except Exception:
+                pass
+        for r_ent in rc_entries:
+            for n_k, b64_v in (r_ent.get("nodes") or {}).items():
+                try:
+                    fr_n = _mpb_nm.FromRadio()
+                    fr_n.ParseFromString(_mm_b64.b64decode(b64_v))
+                    ni = fr_n.node_info
+                    num_v = int(ni.num or n_k) & 0xFFFFFFFF
+                    nm = (ni.user.long_name or ni.user.short_name or "").strip()
+                    sh = (ni.user.short_name or "").strip()
+                    snr_v = round(float(ni.snr), 2) if ni.snr else None
+                    hops_v = int(ni.hops_away) if ni.HasField("hops_away") else None
+                    _put(num_v, name=nm, short=sh, snr=snr_v, hops=hops_v)
+                except Exception:
+                    pass
     except Exception:
         pass
+    if isinstance(sess_map, dict):
+        try:
+            for s_val in list(sess_map.values()):
+                ifc = s_val.get("iface") if isinstance(s_val, dict) else None
+                nbn = getattr(ifc, "nodesByNum", None) if ifc is not None else None
+                if isinstance(nbn, dict):
+                    for n_k, n_d in list(nbn.items()):
+                        if not isinstance(n_d, dict):
+                            continue
+                        u = n_d.get("user") or {}
+                        nm = (u.get("longName") or u.get("shortName") or "").strip()
+                        sh = (u.get("shortName") or "").strip()
+                        _put(n_d.get("num") or n_k, name=nm, short=sh, snr=n_d.get("snr"), hops=n_d.get("hopsAway"))
+        except Exception:
+            pass
     try:
         lg_p = os.path.join(_DATA_DIR, "local-gps.json")
         if os.path.exists(lg_p):
@@ -1808,6 +1877,7 @@ def _mm_get_node_meta_v6() -> dict:
     except Exception:
         pass
     _mm_sender_cache_v6["ts"] = now
+    _mm_sender_cache_v6["sig"] = rc_sig
     _mm_sender_cache_v6["names"] = names
     _mm_sender_cache_v6["meta"] = meta
     return meta
@@ -1826,6 +1896,159 @@ _mm_last_selected_addr_v6 = ""
 _mm_seen_cached_addrs_v6 = set()
 _mm_clear_gen_by_addr_v6 = {}
 _mm_rc_mtime_cache_v6 = {"mtime": -1.0, "data": {}}
+_mm_sf_lock_v6 = threading.Lock()
+_mm_sf_state_v6 = {"servers": {}, "by_radio": {}}
+
+_SF_RR_FALLBACK = {
+    1: "ROUTER_ERROR",
+    2: "ROUTER_HEARTBEAT",
+    3: "ROUTER_PING",
+    4: "ROUTER_PONG",
+    5: "ROUTER_BUSY",
+    6: "ROUTER_HISTORY",
+    7: "ROUTER_STATS",
+    8: "ROUTER_TEXT_DIRECT",
+    9: "ROUTER_TEXT_BROADCAST",
+}
+
+def _note_sf_packet_v6(addr: str, mp, sf_obj):
+    if mp is None or sf_obj is None:
+        return
+    try:
+        now_i = int(time.time())
+        ad = _norm_str(addr) or "GLOBAL"
+        sender_num = int(getattr(mp, "from", 0) or 0) & 0xFFFFFFFF
+        rr_val = int(getattr(sf_obj, "rr", 0) or 0)
+        if rr_val <= 0:
+            return
+        rr_name = _SF_RR_FALLBACK.get(rr_val, f"RR_{rr_val}")
+        has_fn = getattr(sf_obj, "HasField", None)
+        def _has(fld):
+            if not callable(has_fn):
+                return False
+            try:
+                return bool(has_fn(fld))
+            except Exception:
+                return False
+        hist_cnt = None
+        if _has("history"):
+            h_obj = getattr(sf_obj, "history", None)
+            if h_obj is not None:
+                hist_cnt = int(getattr(h_obj, "history_messages", getattr(h_obj, "max_messages", 0)) or 0)
+        stats_dict = None
+        if _has("stats"):
+            s_obj = getattr(sf_obj, "stats", None)
+            if s_obj is not None:
+                stats_dict = {
+                    "messagesTotal": int(getattr(s_obj, "messages_total", 0) or 0),
+                    "messagesSaved": int(getattr(s_obj, "messages_saved", 0) or 0),
+                    "messagesMax": int(getattr(s_obj, "messages_max", 0) or 0),
+                    "upTime": int(getattr(s_obj, "up_time", 0) or 0),
+                    "requests": int(getattr(s_obj, "requests", 0) or 0),
+                    "requestsHistory": int(getattr(s_obj, "requests_history", 0) or 0),
+                }
+        has_text = bool(_has("text") and getattr(sf_obj, "text", None))
+        is_router_rr = rr_val in (1, 2, 4, 5, 6, 7, 8, 9) or has_text
+        if not is_router_rr:
+            return
+        pkt_id_u32 = int(getattr(mp, "id", 0) or 0) & 0xFFFFFFFF
+        with _mm_sf_lock_v6:
+            seen_list = _mm_sf_state_v6.setdefault("seen_text_keys", [])
+            dup_text_pkt = False
+            if has_text and pkt_id_u32:
+                tkey = (ad, sender_num, pkt_id_u32)
+                if tkey in seen_list:
+                    dup_text_pkt = True
+                else:
+                    seen_list.append(tkey)
+                    if len(seen_list) > 256:
+                        del seen_list[:-256]
+            if sender_num and sender_num != 0xFFFFFFFF:
+                srv = _mm_sf_state_v6["servers"].setdefault(sender_num, {
+                    "nodeNum": sender_num,
+                    "nodeId": f"!{sender_num:08x}",
+                    "lastSeen": now_i,
+                    "lastRr": rr_name,
+                    "busy": False,
+                    "error": None,
+                    "historyCount": None,
+                    "stats": None,
+                    "recoveredCount": 0,
+                })
+                srv["lastSeen"] = now_i
+                srv["lastRr"] = rr_name
+                if rr_val == 5:
+                    srv["busy"] = True
+                elif rr_val in (2, 4, 6, 7, 8, 9):
+                    srv["busy"] = False
+                if rr_val == 1:
+                    srv["error"] = "ROUTER_ERROR"
+                elif rr_val in (6, 7, 8, 9):
+                    srv["error"] = None
+                if hist_cnt is not None:
+                    srv["historyCount"] = hist_cnt
+                if stats_dict is not None:
+                    srv["stats"] = stats_dict
+                if has_text and not dup_text_pkt:
+                    srv["recoveredCount"] = int(srv.get("recoveredCount") or 0) + 1
+
+            rad = _mm_sf_state_v6["by_radio"].setdefault(ad, {
+                "available": True,
+                "lastReplyTs": now_i,
+                "lastRr": rr_name,
+                "busy": False,
+                "error": None,
+                "expectedCount": None,
+                "recoveredCount": 0,
+                "stats": None,
+                "serverNums": [],
+            })
+            rad["available"] = True
+            rad["lastReplyTs"] = now_i
+            rad["lastRr"] = rr_name
+            if sender_num and sender_num != 0xFFFFFFFF and sender_num not in rad["serverNums"]:
+                rad["serverNums"].append(sender_num)
+            if rr_val == 5:
+                rad["busy"] = True
+            elif rr_val in (2, 4, 6, 7, 8, 9):
+                rad["busy"] = False
+            if rr_val == 1:
+                rad["error"] = "ROUTER_ERROR"
+            elif rr_val in (6, 7, 8, 9):
+                rad["error"] = None
+            if hist_cnt is not None:
+                rad["expectedCount"] = hist_cnt
+            if stats_dict is not None:
+                rad["stats"] = stats_dict
+            if has_text and not dup_text_pkt:
+                rad["recoveredCount"] = int(rad.get("recoveredCount") or 0) + 1
+    except Exception:
+        pass
+
+def get_sf_status_v6(addr: str = "") -> dict:
+    ad = _norm_str(addr)
+    with _mm_sf_lock_v6:
+        servers = [dict(v) for v in _mm_sf_state_v6["servers"].values()]
+        by_rad = {k: dict(v) for k, v in _mm_sf_state_v6["by_radio"].items()}
+    servers.sort(key=lambda x: -int(x.get("lastSeen") or 0))
+    rad_info = by_rad.get(ad) if ad else None
+    return {
+        "servers": servers,
+        "byRadio": by_rad,
+        "radio": rad_info,
+        "available": bool(servers or (rad_info and rad_info.get("available")) or any(v.get("available") for v in by_rad.values())),
+    }
+
+def reload_chat_caches_v6():
+    global _mm_chat_gen_v6
+    _load_hub_chat_store()
+    with _lock:
+        _mm_chat_ram_cache_v6["key"] = None
+        _mm_chat_ram_cache_v6["chats"] = []
+        _mm_rc_mtime_cache_v6["mtime"] = 0
+        _mm_rc_mtime_cache_v6["data"] = {}
+        _mm_sender_cache_v6["ts"] = 0.0
+        _mm_chat_gen_v6 += 1
 
 # Disable console log scraping completely — real packets already arrive with true 32-bit IDs!
 def _ingest_log_lines(lines, base_ts: int = None):
@@ -1845,7 +2068,8 @@ def _mm_get_radio_cache_v6() -> dict:
     rc_path = os.path.join(_DATA_DIR, "radio-cache.json")
     if os.path.exists(rc_path):
         try:
-            mt = os.path.getmtime(rc_path)
+            st_rc = os.stat(rc_path)
+            mt = (st_rc.st_mtime_ns, st_rc.st_size)
             if mt != _mm_rc_mtime_cache_v6["mtime"]:
                 with open(rc_path, "r", encoding="utf-8") as rf:
                     loaded = json.load(rf)
@@ -2107,15 +2331,248 @@ def _mm_resolve_cached_my_num_v6(st: dict, all_ce: dict = None):
                             return rn
     return my_num
 
+def _extract_radio_configs_v6(all_ce: dict, node_meta: dict):
+    from meshtastic.protobuf import mesh_pb2
+    mt_mod = sys.modules.get("mesh_talker") or sys.modules.get("__main__")
+    live_ifaces = {}
+    live_names = {}
+    sess_map = getattr(mt_mod, "sessions", None) if mt_mod else None
+    if isinstance(sess_map, dict):
+        try:
+            mt_lock = getattr(mt_mod, "lock", None)
+            if mt_lock is not None:
+                with mt_lock:
+                    sess_items = list(sess_map.items())
+            else:
+                sess_items = list(sess_map.items())
+            for sk, sv in sess_items:
+                sk_u = _norm_str(sk)
+                if not sk_u or not isinstance(sv, dict):
+                    continue
+                ifc = sv.get("iface")
+                if ifc is not None and not getattr(ifc, "_closing", False):
+                    live_ifaces[sk_u] = ifc
+                nm = str(((sv.get("info") or {}).get("name")) or "").strip()
+                if nm:
+                    live_names[sk_u] = nm
+        except Exception:
+            pass
+    with _lock:
+        for ik, iv in list(_ifaces_by_addr.items()):
+            ik_u = _norm_str(ik)
+            if ik_u and ik_u not in live_ifaces and iv is not None and not getattr(iv, "_closing", False):
+                live_ifaces[ik_u] = iv
+        raw_cfg_snap = { _norm_str(k): dict(v) for k, v in _raw_cfg_by_addr.items() if isinstance(v, dict) }
+    for r_hint in (_status_hint.get("radios") or []):
+        if isinstance(r_hint, dict):
+            ra = _norm_str(r_hint.get("address") or r_hint.get("addr") or r_hint.get("id"))
+            rn = str(r_hint.get("name") or r_hint.get("label") or "").strip()
+            if ra and rn and ra not in live_names:
+                live_names[ra] = rn
+    known_names = {}
+    try:
+        kn_path = os.path.join(_DATA_DIR, "known-nodes.json")
+        if os.path.exists(kn_path):
+            with open(kn_path, "r", encoding="utf-8") as kf:
+                kn_list = json.load(kf)
+            if isinstance(kn_list, list):
+                for ki in kn_list:
+                    if isinstance(ki, dict) and ki.get("address"):
+                        ka = _norm_str(ki["address"])
+                        knm = str(ki.get("name") or "").strip()
+                        if ka and knm and knm != ka and knm != "Meshtastic BLE":
+                            known_names[ka] = knm
+    except Exception:
+        pass
+
+    all_addrs = set(all_ce.keys()) | set(live_ifaces.keys()) | set(raw_cfg_snap.keys())
+    ch_maps = {}
+    lora_maps = {}
+    radio_meta = {}
+
+    for rad in sorted(all_addrs):
+        if not rad:
+            continue
+        ce = all_ce.get(rad) or {}
+        ifc = live_ifaces.get(rad)
+        r_num = _mm_node_num_of_entry_v6(ifc, ce, None)
+        if not r_num:
+            for r_hint in (_status_hint.get("radios") or []):
+                if isinstance(r_hint, dict) and _norm_str(r_hint.get("address") or r_hint.get("addr") or r_hint.get("id")) == rad:
+                    r_num = _node_id_to_num(r_hint.get("node_id") or r_hint.get("my_node_id") or r_hint.get("id_hex") or r_hint.get("node_num"))
+                    if r_num:
+                        break
+        r_id = f"!{r_num:08x}" if r_num else ""
+        nm_meta = ((node_meta.get(r_num) or {}).get("name") or (node_meta.get(r_num) or {}).get("short") or "") if r_num else ""
+        r_name = live_names.get(rad) or known_names.get(rad) or nm_meta or rad
+        radio_meta[rad] = {"addr": rad, "num": r_num, "id": r_id, "name": r_name}
+
+        chs = {}
+        ln = getattr(ifc, "localNode", None) if ifc is not None else None
+        if ln is not None and getattr(ln, "channels", None):
+            for idx_pos, ch_p in enumerate(ln.channels):
+                try:
+                    c_idx = int(getattr(ch_p, "index", idx_pos) or idx_pos)
+                    if 0 <= c_idx <= 7:
+                        st_p = getattr(ch_p, "settings", None)
+                        c_role = int(getattr(ch_p, "role", 0) or 0)
+                        c_name = str(getattr(st_p, "name", "") or "").strip() if st_p is not None else ""
+                        c_psk = bytes(getattr(st_p, "psk", b"") or b"") if st_p is not None else b""
+                        chs[c_idx] = (c_role, c_name, c_psk)
+                except Exception:
+                    pass
+        if not chs and isinstance(ce.get("channels"), dict):
+            for b64_ch in ce["channels"].values():
+                try:
+                    fr_c = mesh_pb2.FromRadio()
+                    fr_c.ParseFromString(_mm_b64.b64decode(b64_ch))
+                    if fr_c.HasField("channel"):
+                        ch_p = fr_c.channel
+                        c_idx = int(ch_p.index)
+                        if 0 <= c_idx <= 7:
+                            chs[c_idx] = (int(ch_p.role), str(ch_p.settings.name or "").strip(), bytes(ch_p.settings.psk or b""))
+                except Exception:
+                    pass
+        if not chs and isinstance((raw_cfg_snap.get(rad) or {}).get("channels"), dict):
+            for raw_ch_b in raw_cfg_snap[rad]["channels"].values():
+                try:
+                    fr_c = mesh_pb2.FromRadio()
+                    fr_c.ParseFromString(raw_ch_b)
+                    if fr_c.HasField("channel"):
+                        ch_p = fr_c.channel
+                        c_idx = int(ch_p.index)
+                        if 0 <= c_idx <= 7:
+                            chs[c_idx] = (int(ch_p.role), str(ch_p.settings.name or "").strip(), bytes(ch_p.settings.psk or b""))
+                except Exception:
+                    pass
+        if chs:
+            ch_maps[rad] = chs
+
+        lora_tup = None
+        lc = getattr(ln, "localConfig", None) if ln is not None else None
+        if lc is not None and hasattr(lc, "lora"):
+            try:
+                has_lora = True
+                if hasattr(lc, "HasField"):
+                    try:
+                        has_lora = bool(lc.HasField("lora"))
+                    except ValueError:
+                        has_lora = True
+                if has_lora:
+                    lr = lc.lora
+                    use_p = bool(getattr(lr, "use_preset", False))
+                    tup = (
+                        int(getattr(lr, "region", 0) or 0),
+                        use_p,
+                        int(getattr(lr, "modem_preset", 0) or 0) if use_p else 0,
+                        int(getattr(lr, "channel_num", 0) or 0),
+                        0 if use_p else int(getattr(lr, "bandwidth", 0) or 0),
+                        0 if use_p else int(getattr(lr, "spread_factor", 0) or 0),
+                        0 if use_p else int(getattr(lr, "coding_rate", 0) or 0),
+                    )
+                    if tup != (0, False, 0, 0, 0, 0, 0):
+                        lora_tup = tup
+            except Exception:
+                pass
+        if lora_tup is None and isinstance(ce.get("configs"), dict) and ce["configs"].get("lora"):
+            try:
+                fr_l = mesh_pb2.FromRadio()
+                fr_l.ParseFromString(_mm_b64.b64decode(ce["configs"]["lora"]))
+                if fr_l.HasField("config") and fr_l.config.HasField("lora"):
+                    lr = fr_l.config.lora
+                    use_p = bool(getattr(lr, "use_preset", False))
+                    lora_tup = (
+                        int(getattr(lr, "region", 0) or 0),
+                        use_p,
+                        int(getattr(lr, "modem_preset", 0) or 0) if use_p else 0,
+                        int(getattr(lr, "channel_num", 0) or 0),
+                        0 if use_p else int(getattr(lr, "bandwidth", 0) or 0),
+                        0 if use_p else int(getattr(lr, "spread_factor", 0) or 0),
+                        0 if use_p else int(getattr(lr, "coding_rate", 0) or 0),
+                    )
+            except Exception:
+                pass
+        if lora_tup is not None:
+            lora_maps[rad] = lora_tup
+
+    return ch_maps, lora_maps, radio_meta, live_ifaces
+
+
+def _channels_compatible_v6(ch: int, src_ad: str, src_num, act_ad: str, act_num, ch_maps: dict, lora_maps: dict) -> bool:
+    if not src_ad or src_ad in ("GLOBAL", "ALL", "SIM"):
+        return True
+    if act_ad and src_ad == act_ad:
+        return True
+    if act_num and src_num and int(act_num) == int(src_num):
+        return True
+
+    if act_ad in lora_maps and src_ad in lora_maps:
+        a_reg, a_up, a_mp, a_cn, a_bw, a_sf, a_cr = lora_maps[act_ad]
+        s_reg, s_up, s_mp, s_cn, s_bw, s_sf, s_cr = lora_maps[src_ad]
+        if a_reg and s_reg and a_reg != s_reg:
+            return False
+        if a_up != s_up:
+            return False
+        if a_up and a_mp != s_mp:
+            return False
+        if (not a_up) and (a_bw, a_sf, a_cr) != (s_bw, s_sf, s_cr):
+            return False
+        if a_cn and s_cn and a_cn != s_cn:
+            return False
+
+    a_chs = ch_maps.get(act_ad) or {}
+    s_chs = ch_maps.get(src_ad) or {}
+    a_info = a_chs.get(ch)
+    s_info = s_chs.get(ch)
+
+    if a_chs and s_chs:
+        if a_info is None or s_info is None:
+            return False
+        a_role, a_name, a_psk = a_info
+        s_role, s_name, s_psk = s_info
+        if a_role == 0 or s_role == 0:
+            return False
+        if a_psk != s_psk:
+            return False
+        if ch == 0 and a_psk in (b"\x01", b"") and a_name in ("", "LongFast") and s_name in ("", "LongFast"):
+            return True
+        return a_name == s_name
+
+    if ch != 0:
+        return False
+    if (a_chs and a_info is None) or (s_chs and s_info is None):
+        return False
+    for info in (a_info, s_info):
+        if info is not None:
+            role_i, name_i, psk_i = info
+            if role_i == 0 or psk_i not in (b"\x01", b"") or name_i not in ("", "LongFast"):
+                return False
+    return True
+
+
 def _collect_chats_for_radio(st: dict):
-    """Fast RAM-only chat collector with strict deduplication, DM isolation, and chronological ordering."""
+    """Smart cross-radio RAM chat collector with channel-compatibility combining, DM isolation, and RF dedup merge."""
     all_ce = _mm_get_radio_cache_v6()
     addr = _norm_str(st.get("addr"))
-    ce = all_ce.get(addr, {})
     my_num = _mm_resolve_cached_my_num_v6(st, all_ce)
     my_id_str = f"!{my_num:08x}" if my_num else str(st.get("node_id") or st.get("my_id") or "").strip().lower()
 
-    cache_sig = (addr, my_num, my_id_str, _mm_chat_gen_v6, int(ce.get("updated") or 0), len(ce.get("messages") or []))
+    node_meta_v6 = _mm_get_node_meta_v6()
+    ch_maps, lora_maps, radio_meta, live_ifaces = _extract_radio_configs_v6(all_ce, node_meta_v6)
+
+    all_ce_sig = tuple(
+        (
+            rk,
+            int((rv or {}).get("updated") or 0),
+            len((rv or {}).get("messages") or ()),
+            int((((rv or {}).get("messages") or ())[-1] or {}).get("id") or 0) if (rv or {}).get("messages") else 0,
+            len((rv or {}).get("channels") or ()),
+        )
+        for rk, rv in sorted(all_ce.items())
+    )
+    ch_sig = tuple((rk, tuple(sorted(cv.items()))) for rk, cv in sorted(ch_maps.items()))
+    lora_sig = tuple(sorted(lora_maps.items()))
+    cache_sig = (addr, my_num, my_id_str, _mm_chat_gen_v6, all_ce_sig, ch_sig, lora_sig)
     if _mm_chat_ram_cache_v6["key"] == cache_sig:
         return list(_mm_chat_ram_cache_v6["chats"])
 
@@ -2126,67 +2583,110 @@ def _collect_chats_for_radio(st: dict):
         "name": st.get("name"),
     })
 
+    # Map nodeNum -> radioAddr so _chat_store entries with only radioId still resolve cleanly
+    num_to_addr = {}
+    for rad_k, r_inf in radio_meta.items():
+        if r_inf.get("num"):
+            num_to_addr[int(r_inf["num"]) & 0xFFFFFFFF] = rad_k
+
+    # Order radio-cache entries so active radio comes first (winning radioAddr/RF stats on overlap)
+    ce_keys_ordered = []
+    if addr and addr in all_ce:
+        ce_keys_ordered.append(addr)
+    for rk in sorted(all_ce.keys()):
+        if rk != addr:
+            ce_keys_ordered.append(rk)
+
     candidates = []
 
-    # 1. Real protobuf messages cached for this active radio in radio-cache.json / CACHE.data
-    if ce.get("messages"):
-        try:
-            from meshtastic.protobuf import mesh_pb2
-            for m in (ce.get("messages") or []):
+    # 1. Real protobuf messages cached across ALL live/cached radios in radio-cache.json / CACHE.data
+    try:
+        from meshtastic.protobuf import mesh_pb2
+        for r_ad in ce_keys_ordered:
+            r_ce = all_ce.get(r_ad) or {}
+            if not r_ce.get("messages"):
+                continue
+            r_meta = radio_meta.get(r_ad) or {}
+            r_num = r_meta.get("num")
+            r_id_s = r_meta.get("id") or (f"!{r_num:08x}" if r_num else "")
+            r_name = r_meta.get("name") or r_ad
+            for m in (r_ce.get("messages") or []):
                 if not isinstance(m, dict) or not m.get("b64"):
                     continue
-                fr = mesh_pb2.FromRadio()
-                fr.ParseFromString(_mm_b64.b64decode(m["b64"]))
-                pk = fr.packet
-                s_num = int(getattr(pk, "from", 0)) & 0xFFFFFFFF
-                t_num = (int(pk.to) & 0xFFFFFFFF) if pk.to else 0xFFFFFFFF
-                txt = pk.decoded.payload.decode("utf-8", "ignore").strip() if pk.HasField("decoded") else ""
-                if not s_num or not txt:
-                    continue
-                rx_t = _mm_clamp_ts_v6(pk.rx_time or m.get("ts"))
-                pid = int(pk.id or m.get("id") or _pkt_hash_id(s_num, t_num, int(pk.channel or 0), rx_t, txt)) & 0xFFFFFFFF
-                hs = int(getattr(pk, "hop_start", 0) or 0)
-                hl = int(getattr(pk, "hop_limit", 0) or 0)
-                h_away = (hs - hl) if (hs > 0 and hs >= hl) else None
-                snr_pkt = round(float(pk.rx_snr), 2) if getattr(pk, "rx_snr", 0) else None
-                rssi_pkt = int(pk.rx_rssi) if getattr(pk, "rx_rssi", 0) else None
-                rid_pkt = int(getattr(pk.decoded, "reply_id", 0) or 0) & 0xFFFFFFFF if pk.HasField("decoded") else 0
-                cand_entry = {
-                    "id": pid,
-                    "from": f"!{s_num:08x}",
-                    "from_num": s_num,
-                    "to": "^all" if t_num == 0xFFFFFFFF else f"!{t_num:08x}",
-                    "to_num": t_num,
-                    "ch": int(pk.channel or 0),
-                    "text": txt,
-                    "ts": rx_t,
-                    "scope": addr,
-                    "radioAddr": addr,
-                    "radioId": my_id_str,
-                    "sender_name": "",
-                    "snr": snr_pkt,
-                    "rssi": rssi_pkt,
-                    "hopsAway": h_away,
-                }
-                if rid_pkt > 0:
-                    cand_entry["reply_id"] = rid_pkt
-                candidates.append(cand_entry)
-        except Exception:
-            pass
+                try:
+                    fr = mesh_pb2.FromRadio()
+                    fr.ParseFromString(_mm_b64.b64decode(m["b64"]))
+                    pk = fr.packet
+                    s_num = int(getattr(pk, "from", 0)) & 0xFFFFFFFF
+                    t_num = (int(pk.to) & 0xFFFFFFFF) if pk.to else 0xFFFFFFFF
+                    txt = pk.decoded.payload.decode("utf-8", "ignore").strip() if pk.HasField("decoded") else ""
+                    if not s_num or not txt:
+                        continue
+                    rx_t = _mm_clamp_ts_v6(pk.rx_time or m.get("ts"))
+                    pid = int(pk.id or m.get("id") or _pkt_hash_id(s_num, t_num, int(pk.channel or 0), rx_t, txt)) & 0xFFFFFFFF
+                    hs = int(getattr(pk, "hop_start", 0) or 0)
+                    hl = int(getattr(pk, "hop_limit", 0) or 0)
+                    h_away = (hs - hl) if (hs > 0 and hs >= hl) else None
+                    snr_pkt = round(float(pk.rx_snr), 2) if getattr(pk, "rx_snr", 0) else None
+                    rssi_pkt = int(pk.rx_rssi) if getattr(pk, "rx_rssi", 0) else None
+                    rid_pkt = int(getattr(pk.decoded, "reply_id", 0) or 0) & 0xFFFFFFFF if pk.HasField("decoded") else 0
+                    cand_entry = {
+                        "id": pid,
+                        "from": f"!{s_num:08x}",
+                        "from_num": s_num,
+                        "to": "^all" if t_num == 0xFFFFFFFF else f"!{t_num:08x}",
+                        "to_num": t_num,
+                        "ch": int(pk.channel or 0),
+                        "text": txt,
+                        "ts": rx_t,
+                        "scope": r_ad,
+                        "radioAddr": r_ad,
+                        "radioId": r_id_s,
+                        "radioName": r_name,
+                        "sender_name": "",
+                        "snr": snr_pkt,
+                        "rssi": rssi_pkt,
+                        "hopsAway": h_away,
+                    }
+                    if rid_pkt > 0:
+                        cand_entry["reply_id"] = rid_pkt
+                    candidates.append(cand_entry)
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
-    # 2. In-memory _chat_store entries
+    # 2. In-memory _chat_store entries (active radio first so active metadata/outgoing takes precedence)
+    chat_store_active = []
+    chat_store_other = []
     with _lock:
         for sk, arr in _chat_store.items():
             for m in arr:
                 mc = dict(m)
                 mc["scope"] = _mm_canonical_scope_v6(mc.get("scope") or sk)
                 mc["ts"] = _mm_clamp_ts_v6(mc.get("ts"))
-                candidates.append(mc)
+                r_ad_m = _norm_str(mc.get("radioAddr") or "")
+                if (not r_ad_m or r_ad_m in ("GLOBAL", "ALL", "SIM")) and mc["scope"] not in ("GLOBAL", "ALL", "SIM") and not mc["scope"].startswith("!"):
+                    r_ad_m = mc["scope"]
+                    mc["radioAddr"] = r_ad_m
+                r_id_num_m = _node_id_to_num(mc.get("radioId"))
+                if (not r_ad_m or r_ad_m in ("GLOBAL", "ALL", "SIM")) and r_id_num_m and r_id_num_m in num_to_addr:
+                    r_ad_m = num_to_addr[r_id_num_m]
+                    mc["radioAddr"] = r_ad_m
+                if r_ad_m and not mc.get("radioName"):
+                    mc["radioName"] = (radio_meta.get(r_ad_m) or {}).get("name") or r_ad_m
+                if r_ad_m and not mc.get("radioId") and (radio_meta.get(r_ad_m) or {}).get("id"):
+                    mc["radioId"] = radio_meta[r_ad_m]["id"]
+                if (addr and r_ad_m == addr) or (my_num and r_id_num_m == my_num):
+                    chat_store_active.append(mc)
+                else:
+                    chat_store_other.append(mc)
+    candidates = chat_store_active + candidates + chat_store_other
 
     name_map_v6 = _mm_get_sender_names_v6()
     filtered = []
-    seen_ids = set()
-    seen_sigs = []  # (from_num, to_num, ch, text, ts)
+    by_id_idx = {}
+    by_sig_list = []  # (from_num, to_num, ch, text, ts, filtered_idx)
 
     for c in candidates:
         is_out_entry = bool(c.get("from_web") or c.get("outgoing"))
@@ -2204,9 +2704,18 @@ def _collect_chats_for_radio(st: dict):
         r_addr_c = _norm_str(c.get("radioAddr"))
         r_id_c = str(c.get("radioId") or "").strip().lower()
         r_id_num_c = _node_id_to_num(r_id_c) if r_id_c else None
+        if not r_addr_c and r_id_num_c and r_id_num_c in num_to_addr:
+            r_addr_c = num_to_addr[r_id_num_c]
+        if not r_addr_c:
+            sc_u = _norm_str(c.get("scope"))
+            if sc_u and sc_u not in ("GLOBAL", "ALL", "SIM") and not sc_u.startswith("!"):
+                r_addr_c = sc_u
+
         addr_mismatch = bool(addr and addr != "SIM" and r_addr_c and r_addr_c not in ("GLOBAL", "ALL", "SIM") and r_addr_c != addr)
         id_mismatch = bool(my_num and r_id_num_c and r_id_num_c != my_num)
+        same_node_diff_transport = bool(my_num and r_id_num_c and r_id_num_c == my_num)
         scope_ok = _scope_matches_tokens(c.get("scope", ""), active_toks)
+        c_is_active_radio = (not id_mismatch) and (same_node_diff_transport or (not addr_mismatch and scope_ok))
 
         is_bcast = (t_num == 0xFFFFFFFF)
         if not is_bcast:
@@ -2216,36 +2725,87 @@ def _collect_chats_for_radio(st: dict):
                     pass
                 elif s_num != my_num and t_num != my_num:
                     continue
-                elif addr_mismatch and s_num != my_num:
+                elif addr_mismatch and s_num != my_num and not same_node_diff_transport:
                     continue
             else:
                 if addr_mismatch or not scope_ok or not (addr and (r_addr_c == addr or _norm_str(c.get("scope")) == addr)):
                     continue
         else:
-            # Broadcasts: strictly scope per radio (prevent Ch 0..3 cross-radio leakage)
-            if addr_mismatch or id_mismatch or not scope_ok:
-                continue
+            # Broadcasts: allow active radio's broadcasts + compatible channels from other cached/live radios
+            if not c_is_active_radio:
+                src_ad_eff = r_addr_c or _norm_str(c.get("scope"))
+                if not _channels_compatible_v6(ch, src_ad_eff, r_id_num_c, addr, my_num, ch_maps, lora_maps):
+                    continue
 
-        if pid in seen_ids:
-            for prev_f in filtered:
-                if prev_f["id"] == pid:
-                    if c.get("from_web"):
-                        prev_f["from_web"] = True
-                    if not prev_f.get("reply_id") and c.get("reply_id"):
-                        prev_f["reply_id"] = c["reply_id"]
+        def _merge_dup_into(prev_f: dict):
+            prev_r_ad = _norm_str(prev_f.get("radioAddr"))
+            prev_r_id = _node_id_to_num(prev_f.get("radioId"))
+            prev_is_act = (
+                (not (addr and addr != "SIM" and prev_r_ad and prev_r_ad not in ("GLOBAL", "ALL", "SIM") and prev_r_ad != addr))
+                and (not (my_num and prev_r_id and prev_r_id != my_num))
+                and _scope_matches_tokens(prev_f.get("scope", ""), active_toks)
+            )
+            if c_is_active_radio:
+                if c.get("from_web"):
+                    prev_f["from_web"] = True
+                if c.get("outgoing"):
+                    prev_f["outgoing"] = True
+                if c.get("delivery") and not prev_f.get("delivery"):
+                    prev_f["delivery"] = c["delivery"]
+                if not prev_is_act:
+                    if r_addr_c:
+                        prev_f["radioAddr"] = r_addr_c
+                    if r_id_c:
+                        prev_f["radioId"] = r_id_c
+                    if c.get("radioName"):
+                        prev_f["radioName"] = c["radioName"]
+                    if c.get("snr") is not None:
+                        prev_f["snr"] = c["snr"]
+                    if c.get("rssi") is not None:
+                        prev_f["rssi"] = c["rssi"]
+                    if c.get("hopsAway") is not None:
+                        prev_f["hopsAway"] = c["hopsAway"]
+            if not prev_f.get("reply_id") and c.get("reply_id"):
+                prev_f["reply_id"] = c["reply_id"]
+            if prev_f.get("snr") is None and c.get("snr") is not None:
+                prev_f["snr"] = c["snr"]
+            if prev_f.get("rssi") is None and c.get("rssi") is not None:
+                prev_f["rssi"] = c["rssi"]
+            if prev_f.get("hopsAway") is None and c.get("hopsAway") is not None:
+                prev_f["hopsAway"] = c["hopsAway"]
+            if not prev_f.get("sender_name") and c.get("sender_name"):
+                prev_f["sender_name"] = c["sender_name"]
+            if not prev_f.get("radioName") and c.get("radioName"):
+                prev_f["radioName"] = c["radioName"]
+
+        if pid in by_id_idx:
+            _merge_dup_into(filtered[by_id_idx[pid]])
             continue
-        if any(
-            p_s == s_num and p_t == t_num and p_c == ch and p_txt == txt and abs(p_ts - ts_v) <= 300
-            for (p_s, p_t, p_c, p_txt, p_ts) in seen_sigs
-        ):
+        matched_sig_idx = None
+        for p_s, p_t, p_c, p_txt, p_ts, p_idx in by_sig_list:
+            if p_s == s_num and p_t == t_num and p_c == ch and p_txt == txt and abs(p_ts - ts_v) <= 300:
+                matched_sig_idx = p_idx
+                break
+        if matched_sig_idx is not None:
+            _merge_dup_into(filtered[matched_sig_idx])
             continue
 
-        seen_ids.add(pid)
-        seen_sigs.append((s_num, t_num, ch, txt, ts_v))
         c_clean = dict(c)
         c_clean["id"] = pid
         c_clean["to"] = "^all" if is_bcast else f"!{t_num:08x}"
         c_clean["to_num"] = t_num
+        if r_addr_c and not c_clean.get("radioAddr"):
+            c_clean["radioAddr"] = r_addr_c
+        if not c_clean.get("radioName") and r_addr_c:
+            c_clean["radioName"] = (radio_meta.get(r_addr_c) or {}).get("name") or r_addr_c
+        if not c_clean.get("radioId") and r_addr_c and (radio_meta.get(r_addr_c) or {}).get("id"):
+            c_clean["radioId"] = radio_meta[r_addr_c]["id"]
+        if not c_is_active_radio:
+            c_clean["from_web"] = False
+            c_clean["outgoing"] = False
+        idx_new = len(filtered)
+        by_id_idx[pid] = idx_new
+        by_sig_list.append((s_num, t_num, ch, txt, ts_v, idx_new))
         filtered.append(c_clean)
 
     filtered.sort(key=lambda x: (int(x["ts"]), int(x["id"])))
@@ -2254,10 +2814,20 @@ def _collect_chats_for_radio(st: dict):
     _mm_chat_ram_cache_v6["chats"] = result
     return list(result)
 
-def _enrich_chat_entry_v6(m: dict, my_num: int, node_meta: dict) -> dict:
+def _enrich_chat_entry_v6(m: dict, my_num: int, node_meta: dict, active_addr: str = "") -> dict:
     out = {k: v for k, v in m.items() if k != "_ord"}
+    r_addr_out = _norm_str(out.get("radioAddr") or out.get("scope"))
+    r_id_num_out = _node_id_to_num(out.get("radioId"))
+    act_ad_u = _norm_str(active_addr)
+    is_owned_by_active = True
+    if my_num and r_id_num_out:
+        if r_id_num_out != int(my_num):
+            is_owned_by_active = False
+    elif act_ad_u and act_ad_u != "SIM" and r_addr_out and r_addr_out not in ("GLOBAL", "ALL", "SIM") and not r_addr_out.startswith("!") and r_addr_out != act_ad_u:
+        is_owned_by_active = False
+
     raw_s = out.get("from_num")
-    if not raw_s and (out.get("outgoing") or out.get("from_web")) and my_num:
+    if not raw_s and is_owned_by_active and (out.get("outgoing") or out.get("from_web")) and my_num:
         raw_s = int(my_num) & 0xFFFFFFFF
     s_num = (int(raw_s) & 0xFFFFFFFF) if raw_s else 0
     t_num = int(out.get("to_num") or 0xFFFFFFFF) & 0xFFFFFFFF
@@ -2268,7 +2838,7 @@ def _enrich_chat_entry_v6(m: dict, my_num: int, node_meta: dict) -> dict:
         from_id = str(out.get("from")).lower() if out.get("from") else None
     is_bcast = (t_num == 0xFFFFFFFF)
     to_id = "^all" if is_bcast else str(out.get("to") or f"!{t_num:08x}").lower()
-    outgoing = bool(out.get("outgoing") or out.get("from_web") or (my_num and s_num == int(my_num)))
+    outgoing = bool((my_num and s_num == int(my_num)) or (is_owned_by_active and (out.get("outgoing") or out.get("from_web"))))
     peer_id = to_id if outgoing else (from_id or "^all")
     thread_key = f"ch:{ch}" if is_bcast else f"dm:{peer_id}"
     nmeta = (node_meta.get(s_num) or {}) if s_num else {}
@@ -2295,6 +2865,7 @@ def _enrich_chat_entry_v6(m: dict, my_num: int, node_meta: dict) -> dict:
         "ch": ch,
         "threadKey": thread_key,
         "outgoing": outgoing,
+        "from_web": bool(is_owned_by_active and out.get("from_web")),
         "delivery": delivery_v,
         "snr": snr_v,
         "rssi": rssi_v,
@@ -2312,7 +2883,8 @@ def _build_normalized_chats_v6(st: dict) -> list:
     my_num = _mm_resolve_cached_my_num_v6(st)
     node_meta = _mm_get_node_meta_v6()
     raw_chats = _collect_chats_for_radio(st)
-    return [_enrich_chat_entry_v6(m, my_num or 0, node_meta) for m in raw_chats]
+    act_ad = _norm_str((st or {}).get("addr"))
+    return [_enrich_chat_entry_v6(m, my_num or 0, node_meta, active_addr=act_ad) for m in raw_chats]
 
 def record_api_sent_chat(addr: str, my_num: int, text: str, ch_idx: int = 0, dest_num: int = 0xFFFFFFFF, pkt_id: int = 0, sender_name: str = "", reply_id: int = 0) -> dict:
     """Persist outgoing Tactical Client HTTP chat to _chat_store and mesh-chat-log.json."""
@@ -2402,6 +2974,7 @@ def _on_iface_fromradio(iface, raw_bytes: bytes):
             if fr_sf.packet.decoded.portnum == portnums_pb2.PortNum.STORE_FORWARD_APP:
                 sf_obj = storeforward_pb2.StoreAndForward()
                 sf_obj.ParseFromString(fr_sf.packet.decoded.payload)
+                _note_sf_packet_v6(ad or _iface_scope_key(iface), fr_sf.packet, sf_obj)
                 if sf_obj.HasField("text") and sf_obj.text:
                     syn_fr = mesh_pb2.FromRadio()
                     syn_fr.CopyFrom(fr_sf)

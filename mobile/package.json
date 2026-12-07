@@ -1,6 +1,6 @@
 {
   "name": "meshmaps-mobile",
-  "version": "3.9.1",
+  "version": "3.9.2",
   "private": true,
   "description": "MeshMaps Standalone Offline Android App (Capacitor + BLE + On-Device 906.875 MHz RF Worker)",
   "type": "module",

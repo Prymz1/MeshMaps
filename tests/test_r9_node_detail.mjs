@@ -1436,3 +1436,89 @@ test("R9e: mobile-chat.html renders s/m under 60 minutes and switches to decimal
     vmEnv.cleanup();
   }
 });
+
+// ===========================================================================
+// 6. Power history sparkline respects mm_pwr_solar_<id> override
+// ===========================================================================
+test("R9f: mobile-chat.html power sparkline turns blue (#38bdf8) when mm_pwr_solar_<id> is switched to battery even with extPower/solarV", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const testNodes = [
+    {
+      id: "!15bd0c0b",
+      num: 0x15bd0c0b,
+      name: "Prymz Base",
+      shortName: "BASE",
+      isLocalActive: false,
+      battery: 100,
+      voltage: 4.165,
+      extPower: true,
+      solarV: 5.15,
+      lastHeard: nowSec - 30,
+      powerHistory: [
+        { ts: nowSec - 3600, pct: 100, v: 4.18, extPower: true },
+        { ts: nowSec, pct: 100, v: 4.165, extPower: true },
+      ],
+    },
+    {
+      id: "!76bf3cf0",
+      num: 0x76bf3cf0,
+      name: "Prymz Node",
+      shortName: "HAND",
+      isLocalActive: true,
+      battery: 75,
+      voltage: 3.943,
+      extPower: true,
+      lastHeard: nowSec,
+      powerHistory: [
+        { ts: nowSec - 3600, pct: 76, v: 3.95, extPower: false },
+        { ts: nowSec, pct: 75, v: 3.943, extPower: true },
+      ],
+    },
+  ];
+  const vmEnv = loadMobileChatVm({
+    mockNative: {
+      getStatus: () => ({ connected: true, hydrated: true, node: { id: "!76bf3cf0", num: 0x76bf3cf0, name: "Prymz Node", shortName: "HAND", type: "ble" } }),
+      getNodes: () => testNodes,
+      getMapState: () => ({ ok: true, nodes: testNodes, neighbors: {}, traces: {} }),
+      getChannels: () => [{ index: 0, name: "LongFast" }],
+      getChannelDetails: () => [{ index: 0, role: 1, name: "LongFast", pskBase64: "AQ==" }],
+      getConfigSnapshot: () => ({}),
+      getChats: () => [],
+    },
+  });
+
+  try {
+    vmEnv.dispatchElEvent(vmEnv.doc.querySelector('[data-mc-tab="nodes"]'), "click");
+    const cards = vmEnv.byId.get("nodeList").children.filter((c) => c.classList.contains("mc-node-card"));
+    const body = vmEnv.byId.get("mcNodeDetailBody");
+
+    const baseCard = cards.find((c) => c.getAttribute("data-node-detail-id") === "!15bd0c0b");
+    assert.ok(baseCard);
+    vmEnv.dispatchElEvent(baseCard, "click");
+    assert.ok(body.innerHTML.includes('stroke="#fbbf24"'), "Default extPower/solarV node sparkline should be amber #fbbf24");
+
+    // Simulate switching Solar -> Battery in parent map UI
+    vmEnv.store.set("mm_pwr_solar_!15bd0c0b", "0");
+    for (const fn of vmEnv.parentListeners["mm-power-mode-changed"] || []) {
+      fn({ type: "mm-power-mode-changed", detail: { id: "!15bd0c0b", isSolar: false } });
+    }
+    assert.ok(body.innerHTML.includes('stroke="#38bdf8"'), "Battery override ('0') must render sparkline in blue #38bdf8");
+    assert.ok(!body.innerHTML.includes('stroke="#fbbf24"'));
+
+    // Simulate switching Battery -> Solar via storage event
+    vmEnv.store.set("mm_pwr_solar_!15bd0c0b", "1");
+    for (const fn of vmEnv.winListeners.storage || []) {
+      fn({ key: "mm_pwr_solar_!15bd0c0b", newValue: "1" });
+    }
+    assert.ok(body.innerHTML.includes('stroke="#fbbf24"'), "Solar override ('1') must restore sparkline to amber #fbbf24");
+
+    // Check handheld node (!76bf3cf0) with extPower=true and Battery override
+    vmEnv.store.set("mm_pwr_solar_!76bf3cf0", "0");
+    const handCard = cards.find((c) => c.getAttribute("data-node-detail-id") === "!76bf3cf0");
+    assert.ok(handCard);
+    vmEnv.dispatchElEvent(handCard, "click");
+    assert.ok(body.innerHTML.includes('stroke="#38bdf8"'), "Handheld node with Battery override ('0') must render sparkline in blue #38bdf8");
+  } finally {
+    vmEnv.cleanup();
+  }
+});

@@ -1241,14 +1241,73 @@
       } catch (_) {}
     }
 
+    function mergeHttpChatLists(lists) {
+      const out = [];
+      for (const arr of lists || []) {
+        if (!Array.isArray(arr)) continue;
+        for (const item of arr) {
+          if (!item || typeof item !== "object" || !item.text) continue;
+          const itFrom = String(item.from || "").toLowerCase();
+          const itTo = String(item.to || "").toLowerCase();
+          const dupIdx = out.findIndex((x) =>
+            (x.id && item.id && String(x.id) === String(item.id) && String(x.from || "").toLowerCase() === itFrom) ||
+            (String(x.from || "").toLowerCase() === itFrom &&
+              String(x.to || "").toLowerCase() === itTo &&
+              Number(x.channel || 0) === Number(item.channel || 0) &&
+              String(x.text || "") === String(item.text || "") &&
+              Math.abs((Number(x.ts) || 0) - (Number(item.ts) || 0)) <= 5)
+          );
+          if (dupIdx >= 0) {
+            const prev = out[dupIdx];
+            out[dupIdx] = {
+              ...prev,
+              ...item,
+              replyId: item.replyId || prev.replyId,
+              viaAddr: item.viaAddr || item.radioAddr || prev.viaAddr || prev.radioAddr,
+              viaRadioId: item.viaRadioId || item.radioId || prev.viaRadioId || prev.radioId,
+              viaRadioName: item.viaRadioName || item.radioName || prev.viaRadioName || prev.radioName,
+              delivery: prev.delivery === "ack" || item.delivery === "ack" ? "ack" : (item.delivery || prev.delivery),
+            };
+          } else {
+            out.push({ ...item });
+          }
+        }
+      }
+      out.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+      return out.slice(-500);
+    }
+
+    function combineHttpStoreChats(store, extraChats) {
+      const lists = [];
+      const scopes = (store && store.scopes && typeof store.scopes === "object") ? store.scopes : {};
+      for (const [k, entry] of Object.entries(scopes)) {
+        if (entry && Array.isArray(entry.chats) && entry.chats.length > 0) {
+          lists.push(entry.chats.map((c) => (
+            c && typeof c === "object"
+              ? {
+                  ...c,
+                  viaAddr: c.viaAddr || c.radioAddr || k,
+                  ...(c.viaRadioId || c.radioId ? { viaRadioId: c.viaRadioId || c.radioId } : {}),
+                  ...(c.viaRadioName || c.radioName ? { viaRadioName: c.viaRadioName || c.radioName } : {}),
+                }
+              : c
+          )));
+        }
+      }
+      if (Array.isArray(extraChats) && extraChats.length > 0) {
+        lists.push(extraChats);
+      }
+      return mergeHttpChatLists(lists);
+    }
+
     function restoreHttpChatsCache(scopeKey) {
       const store = loadHttpCacheStore();
       const targetScope = scopeKey || store.lastScope || window.location.origin.toLowerCase();
       httpState.cacheScope = targetScope;
       httpState.hadConcreteScope = Boolean(targetScope && targetScope !== window.location.origin.toLowerCase());
-      const entry = store.scopes && store.scopes[targetScope];
-      if (entry && Array.isArray(entry.chats) && entry.chats.length > 0) {
-        httpState.chats = entry.chats.slice(-300);
+      const combined = combineHttpStoreChats(store, []);
+      if (combined.length > 0) {
+        httpState.chats = combined;
         return true;
       }
       return false;
@@ -1365,11 +1424,26 @@
       const rawTo = m.to != null ? String(m.to) : (m.to_num === 0xffffffff || m.to_num == null ? "^all" : normNodeNumHex(m.to_num));
       const toId = (!rawTo || rawTo === "^all" || rawTo.toLowerCase() === "!ffffffff") ? "^all" : rawTo.toLowerCase();
       const chIdx = Number(m.channel != null ? m.channel : (m.ch != null ? m.ch : 0)) || 0;
-      const isOutgoing = typeof m.outgoing === "boolean"
-        ? m.outgoing
-        : Boolean(m.from_web || (myIdLow && fromId && fromId === myIdLow));
+      const viaRadioId = String(m.viaRadioId || m.radioId || "").toLowerCase();
+      const viaAddr = String(m.viaAddr || m.radioAddr || "");
+      const viaRadioName = String(m.viaRadioName || m.radioName || "");
+      const otherOwnerDm = Boolean(
+        toId !== "^all" &&
+        viaRadioId &&
+        myIdLow &&
+        viaRadioId !== myIdLow &&
+        fromId !== myIdLow &&
+        toId !== myIdLow
+      );
+      const isOutgoing = otherOwnerDm
+        ? (typeof m.outgoing === "boolean" ? m.outgoing : fromId === viaRadioId)
+        : (typeof m.outgoing === "boolean"
+            ? m.outgoing
+            : Boolean(m.from_web || (myIdLow && fromId && fromId === myIdLow)));
       const peerId = toId === "^all" ? "^all" : (isOutgoing ? toId : fromId);
-      const threadKey = m.threadKey ? String(m.threadKey) : (toId === "^all" ? `ch:${chIdx}` : `dm:${peerId}`);
+      const threadKey = (otherOwnerDm && m.threadKey)
+        ? String(m.threadKey)
+        : (m.threadKey ? String(m.threadKey) : (toId === "^all" ? `ch:${chIdx}` : `dm:${peerId}`));
       const nd = fromId ? nodeMap.get(fromId) : null;
       const fromName = String(m.fromName || m.sender_name || (nd && nd.name) || fromId || "Unknown");
       const fromShort = String(m.fromShort || (nd && nd.shortName) || (fromName ? fromName.slice(0, 4) : (fromId ? fromId.slice(-4) : "RX")));
@@ -1386,6 +1460,9 @@
         threadKey,
         text: String(m.text),
         ts,
+        ...(viaAddr ? { viaAddr } : {}),
+        ...(viaRadioId ? { viaRadioId } : {}),
+        ...(viaRadioName ? { viaRadioName } : {}),
         outgoing: isOutgoing,
         delivery: m.delivery || (isOutgoing ? "sent" : undefined),
         replyId,
@@ -1454,12 +1531,9 @@
           ? getHttpCacheScopeKey(stNow, chNow)
           : (httpState.cacheScope || window.location.origin.toLowerCase());
         if (hasConcreteRadio && nextScope && nextScope !== httpState.cacheScope) {
-          const prevConcrete = Boolean(httpState.hadConcreteScope);
           httpState.cacheScope = nextScope;
           httpState.hadConcreteScope = true;
-          if (!restoreHttpChatsCache(nextScope) && prevConcrete) {
-            httpState.chats = [];
-          }
+          restoreHttpChatsCache(nextScope);
         }
 
         const rawChats = Array.isArray(chatsRes) ? chatsRes : (chatsRes && Array.isArray(chatsRes.chats) ? chatsRes.chats : null);
@@ -1470,10 +1544,16 @@
             .sort((a, b) => a.ts - b.ts);
           const isDisconnectedOrBooting = !httpState.status?.connected || Boolean(httpState.status?.booting || httpState.status?.syncing || (chatsRes && chatsRes.booting));
           if (normalizedChats.length > 0) {
-            httpState.chats = normalizedChats;
-            persistHttpChatsCache(nextScope, normalizedChats);
+            const scopedSave = hasConcreteRadio
+              ? normalizedChats.filter((c) => !c.viaAddr || String(c.viaAddr).toLowerCase() === nextScope)
+              : normalizedChats;
+            if (scopedSave.length > 0) {
+              persistHttpChatsCache(nextScope, scopedSave);
+            }
+            const storeNow = loadHttpCacheStore();
+            httpState.chats = combineHttpStoreChats(storeNow, normalizedChats);
           } else if (!isDisconnectedOrBooting && httpState.chats.length === 0) {
-            httpState.chats = [];
+            restoreHttpChatsCache(nextScope);
           }
         }
 
@@ -1555,11 +1635,16 @@
         await refreshHttpState({ force: true, withConfig: action === "refreshConfig" || action === "setCannedMessages", forceRender: true });
         return res.data || true;
       },
-      syncHistory: async () => {
-        const res = await httpPostJson("./api/history/sync", { windowMin: 1440, maxMessages: 100 });
+      syncHistory: async (opts) => {
+        const payload = Object.assign({ windowMin: 1440, maxMessages: 100 }, opts || {});
+        const res = await httpPostJson("./api/history/sync", payload);
         await refreshHttpState({ force: true, forceRender: true });
-        setTimeout(() => void refreshHttpState({ force: true, forceRender: true }), 1200);
-        setTimeout(() => void refreshHttpState({ force: true, forceRender: true }), 2800);
+        for (const ms of [1200, 2800, 5000, 8500, 14000]) {
+          setTimeout(() => void refreshHttpState({ force: true, forceRender: true }), ms);
+        }
+        if (res.data && typeof res.data === "object") {
+          return Object.assign({ ok: res.ok }, res.data);
+        }
         return res.ok;
       },
       saveChannelConfig: async (ch) => {
@@ -1801,17 +1886,33 @@
     document.getElementById("btnSyncHistory").onclick = async () => {
       const nat = api();
       const btn = document.getElementById("btnSyncHistory");
-      if (!nat || typeof nat.syncHistory !== "function") {
+      if (!nat || (typeof nat.syncHistoryDetailed !== "function" && typeof nat.syncHistory !== "function")) {
         showToast("History sync unavailable", true);
         return;
       }
       if (btn) btn.disabled = true;
       try {
-        const ok = await nat.syncHistory();
-        showToast(ok ? "Store & Forward history sync requested" : "Radio not connected", !ok);
+        const activeCh = typeof activeThread === "string" && activeThread.startsWith("ch:")
+          ? (Number.parseInt(activeThread.slice(3), 10) || 0)
+          : undefined;
+        const reqOpts = { windowMin: 1440, maxMessages: 100, channel: activeCh };
+        const res = typeof nat.syncHistoryDetailed === "function"
+          ? await nat.syncHistoryDetailed(reqOpts)
+          : await nat.syncHistory(reqOpts);
+        if (res && typeof res === "object") {
+          const msg = res.ok
+            ? (res.warning || res.message || "Store & Forward history sync requested")
+            : (res.message || res.warning || res.error || "Radio offline — merged cached chats");
+          const isErr = !res.ok && res.mode !== "offline-cache" && !(Number(res.combinedChats || 0) > 0);
+          showToast(msg, isErr || Boolean(res.ok && res.warning));
+        } else {
+          const ok = Boolean(res);
+          showToast(ok ? "Store & Forward history sync requested" : "Radio not connected", !ok);
+        }
         render(true);
-        setTimeout(() => render(true), 1200);
-        setTimeout(() => render(true), 2800);
+        for (const ms of [1200, 2800, 5000, 8500, 14000]) {
+          setTimeout(() => render(true), ms);
+        }
       } catch (err) {
         showToast("Sync failed: " + (err.message || err), true);
       } finally {
@@ -1900,11 +2001,15 @@
 
     function isSelfMessage(m, localId, localNum) {
       if (!m || typeof m !== "object") return false;
-      if (Boolean(m.outgoing)) return true;
       const fromStr = String(m.from || "").trim().toLowerCase();
-      if (fromStr === "me") return true;
       const normLocId = normalizeNodeId(localId);
       const normFromId = normalizeNodeId(fromStr);
+      const normViaId = (m.viaRadioId || m.radioId) ? normalizeNodeId(m.viaRadioId || m.radioId) : "";
+      if (normViaId && normLocId && normViaId !== normLocId && normFromId !== normLocId) {
+        return false;
+      }
+      if (Boolean(m.outgoing)) return true;
+      if (fromStr === "me") return true;
       if (normLocId && normFromId && normFromId === normLocId) return true;
       const locN = Number(localNum || 0) >>> 0;
       if (locN > 0) {
@@ -5117,10 +5222,18 @@
       const snapPubKey = (cfgSnap && cfgSnap.security && cfgSnap.security.publicKey) || "";
       const hasPkcCap = Boolean(isLocal && cfgSnap && cfgSnap.metadata && cfgSnap.metadata.hasPKC);
       const refOrigin = getLocalReferenceOrigin(allNodes, mapState);
+      let solarPref = null;
+      try {
+        const spId = String(targetId || node.id || "").toLowerCase();
+        const sp = spId ? localStorage.getItem("mm_pwr_solar_" + spId) : null;
+        if (sp === "1") solarPref = true;
+        else if (sp === "0") solarPref = false;
+      } catch (_) {}
       const sigObj = {
         id: targetId,
         unit,
         useF,
+        solarPref,
         hasPkcCap,
         snapPubKey,
         refOrigin,
@@ -5315,7 +5428,11 @@
       // ---- Section 4: Battery, Power, Environment & Uptime ----
       const battTxt = (node.battery != null && Number.isFinite(Number(node.battery))) ? `${Math.round(Number(node.battery))}%` : "--";
       const voltTxt = (node.voltage != null && Number.isFinite(Number(node.voltage)) && Number(node.voltage) > 0) ? `${Number(node.voltage).toFixed(2)} V` : "--";
-      const pwrSrcTxt = node.extPower ? "External / USB" : ((node.battery != null || (node.voltage != null && Number(node.voltage) > 0)) ? "Battery" : "--");
+      const pwrSrcTxt = solarPref === true
+        ? "Solar"
+        : (solarPref === false
+            ? "Battery"
+            : (node.extPower ? "External / USB" : ((node.battery != null || (node.voltage != null && Number(node.voltage) > 0)) ? "Battery" : "--")));
       const solarTxt = (node.solarV != null && Number.isFinite(Number(node.solarV)) && Number(node.solarV) > 0) ? `${Number(node.solarV).toFixed(2)} V` : "--";
       const curTxt = (node.currentMa != null && Number.isFinite(Number(node.currentMa))) ? `${Number(node.currentMa).toFixed(1)} mA` : "--";
       const uptimeTxt = formatUptime(node.uptimeSeconds);
@@ -5366,7 +5483,15 @@
                   : padT + plotH / 2;
                 return `${x.toFixed(1)},${y.toFixed(1)}`;
               }).join(" ");
-              const strokeCol = node.extPower || (node.solarV && node.solarV > 0) ? "#fbbf24" : "#38bdf8";
+              const isSolarSpark = solarPref !== null
+                ? solarPref
+                : Boolean(
+                    node.extPower ||
+                    (node.solarV && node.solarV > 0) ||
+                    (node.battery != null && Number(node.battery) > 100) ||
+                    (node.extPower == null && node.voltage != null && Number(node.voltage) >= 4.21)
+                  );
+              const strokeCol = isSolarSpark ? "#fbbf24" : "#38bdf8";
               sparkSvg = `<svg class="mc-nd-spark" viewBox="0 0 ${W} ${H}" aria-label="Power history sparkline">
                 <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" stroke="#1e293b" stroke-dasharray="2 2"></line>
                 <polyline points="${pts}" fill="none" stroke="${strokeCol}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></polyline>
@@ -5618,17 +5743,21 @@
       if (openNodeDetailId) refreshOpenNodeDetail(true);
     }
     window.addEventListener("mm-unit-changed", onNodeDetailUnitChanged);
+    window.addEventListener("mm-power-mode-changed", onNodeDetailUnitChanged);
     window.addEventListener("storage", (ev) => {
-      if (!ev || ev.key === "mm_dist_unit" || ev.key === null) {
+      const k = ev ? ev.key : null;
+      if (!ev || k === "mm_dist_unit" || k === null || (typeof k === "string" && k.startsWith("mm_pwr_solar_"))) {
         onNodeDetailUnitChanged();
       }
     });
     try {
       if (window.parent && window.parent !== window && typeof window.parent.addEventListener === "function") {
         window.parent.addEventListener("mm-unit-changed", onNodeDetailUnitChanged);
+        window.parent.addEventListener("mm-power-mode-changed", onNodeDetailUnitChanged);
         window.addEventListener("pagehide", () => {
           try {
             window.parent.removeEventListener("mm-unit-changed", onNodeDetailUnitChanged);
+            window.parent.removeEventListener("mm-power-mode-changed", onNodeDetailUnitChanged);
           } catch (_) {}
         });
       }
@@ -5826,6 +5955,11 @@
             }
             const isSelfMsg = isSelfMessage(m, localId, localNum);
             const canReply = !isSelfMsg && Number.isFinite(Number(m.id)) && Number(m.id) > 0;
+            const normMsgViaId = (m.viaRadioId || m.radioId) ? normalizeNodeId(m.viaRadioId || m.radioId) : "";
+            const viaLbl = String(m.viaRadioName || m.radioName || "").trim();
+            const viaBadgeHtml = (viaLbl && normMsgViaId && localId && normMsgViaId !== localId)
+              ? `<span style="color:var(--mm-text-muted);font-size:10px">via ${esc(viaLbl)}</span>`
+              : "";
             const replyBtnHtml = canReply
               ? `<button type="button" class="mc-reply-btn" data-reply-id="${esc(m.id)}" title="Reply to message" aria-label="Reply">↩ Reply</button>`
               : "";
@@ -5843,7 +5977,7 @@
                 </div>
                 ${quoteHtml}
                 <div class="mc-msg-txt"></div>
-                <div class="${ackCls}">${ackLbl}</div>`;
+                <div class="${ackCls}">${viaBadgeHtml ? `${viaBadgeHtml} · ` : ""}${ackLbl}</div>`;
             } else {
               const snrVal = m.snr != null ? m.snr : (senderNd && senderNd.snr != null ? senderNd.snr : null);
               const rssiVal = m.rssi != null ? m.rssi : (snrVal != null ? Math.round(-108 + snrVal * 2.5) : null);
@@ -5869,7 +6003,7 @@
                   <span>·</span>
                   <span>${rssiTxt}</span>
                   <span>·</span>
-                  <span style="color:var(--mm-sky)">${hopTxt}</span>
+                  <span style="color:var(--mm-sky)">${hopTxt}</span>${viaBadgeHtml ? `<span>·</span>${viaBadgeHtml}` : ""}
                 </div>`;
             }
             d.querySelector(".mc-msg-txt").textContent = m.text;
@@ -6067,11 +6201,11 @@
         mqttPasswordDirty = false;
         document.getElementById("cfgUnsavedBar")?.classList.remove("open");
         if (!getNative()) {
-          httpState.chats = [];
           httpState.cacheScope = "";
           httpState.hadConcreteScope = false;
           const nextAddr = ev.data && (ev.data.address || ev.data.addr || (typeof ev.data.key === "string" ? ev.data.key.split("|")[0] : "") || ev.data.name);
-          if (nextAddr) restoreHttpChatsCache(String(nextAddr).trim().toLowerCase());
+          restoreHttpChatsCache(nextAddr ? String(nextAddr).trim().toLowerCase() : "");
+          render(true);
           void refreshHttpState({ force: true, withChannels: true, withConfig: true, forceRender: true });
         } else if (curTab === "channels") {
           renderChannelsView();
@@ -6082,6 +6216,9 @@
         }
       } else if (ev.data && ev.data.type === "meshmaps-chats-updated") {
         render(true);
+        if (!getNative()) {
+          void refreshHttpState({ force: true, forceRender: true });
+        }
       }
     });
     if (window.MeshMapsIcons) window.MeshMapsIcons.hydrate(document);

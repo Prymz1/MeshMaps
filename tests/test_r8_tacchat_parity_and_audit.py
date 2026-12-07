@@ -421,17 +421,49 @@ class TestR8TacChatParityAndAudit(unittest.TestCase):
         num_b = 0xBBBBBBBB
         now_s = int(time.time())
 
-        # Seed radio A & radio B caches in CACHE (including MyInfo so _mm_node_num_of_entry_v6 resolves in standby)
+        # Seed radio A & radio B caches in CACHE (including MyInfo + channels so smart combining / isolation resolves in standby)
         for ad, nm_num in ((addr_a, num_a), (addr_b, num_b)):
             mi = mesh_pb2.FromRadio()
             mi.my_info.my_node_num = nm_num
+            ch0_fr = mesh_pb2.FromRadio()
+            ch0_fr.channel.index = 0
+            ch0_fr.channel.role = 1
+            ch0_fr.channel.settings.name = "LongFast"
+            ch0_fr.channel.settings.psk = b"\x01"
             with self.mt.CACHE._lock:
                 ce = self.mt.CACHE._ensure(ad)
                 ce["my_info"] = base64.b64encode(mi.SerializeToString()).decode("ascii")
+                ce.setdefault("channels", {})["0"] = base64.b64encode(ch0_fr.SerializeToString()).decode("ascii")
                 self.mt.CACHE._dirty = True
 
-        # Record a Ch 0 broadcast AND a DM on radio A
+        # Seed a mismatched Ch 2 private channel (Radio A private PSK vs Radio B disabled / different PSK)
+        ch2_a_fr = mesh_pb2.FromRadio()
+        ch2_a_fr.channel.index = 2
+        ch2_a_fr.channel.role = 2
+        ch2_a_fr.channel.settings.name = "OpsPriv"
+        ch2_a_fr.channel.settings.psk = b"\x22" * 16
+        ch2_b_fr = mesh_pb2.FromRadio()
+        ch2_b_fr.channel.index = 2
+        ch2_b_fr.channel.role = 0
+        ch2_b_fr.channel.settings.name = "OtherNet"
+        ch2_b_fr.channel.settings.psk = b"\x33" * 16
+        with self.mt.CACHE._lock:
+            self.mt.CACHE._ensure(addr_a).setdefault("channels", {})["2"] = base64.b64encode(ch2_a_fr.SerializeToString()).decode("ascii")
+            self.mt.CACHE._ensure(addr_b).setdefault("channels", {})["2"] = base64.b64encode(ch2_b_fr.SerializeToString()).decode("ascii")
+            self.mt.CACHE._dirty = True
+
+        # Record a compatible Ch 0 broadcast, a mismatched Ch 2 broadcast, AND a DM on radio A
         self.hub.record_api_sent_chat(addr_a, num_a, "Radio A Ch0 Broadcast", ch_idx=0, dest_num=0xFFFFFFFF, pkt_id=71001, sender_name="RadioA")
+        ch2_pkt = mesh_pb2.FromRadio()
+        setattr(ch2_pkt.packet, "from", 0x55667788)
+        ch2_pkt.packet.to = 0xFFFFFFFF
+        ch2_pkt.packet.channel = 2
+        ch2_pkt.packet.id = 71003
+        ch2_pkt.packet.rx_time = now_s
+        ch2_pkt.packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
+        ch2_pkt.packet.decoded.payload = b"Radio A Ch2 Private Broadcast"
+        self.mt.CACHE.ingest(addr_a, ch2_pkt.SerializeToString())
+
         dm_fr = mesh_pb2.FromRadio()
         setattr(dm_fr.packet, "from", 0x55667788)
         dm_fr.packet.to = num_a
@@ -442,7 +474,8 @@ class TestR8TacChatParityAndAudit(unittest.TestCase):
         self.mt.CACHE.ingest(addr_a, dm_fr.SerializeToString())
         self.mt.CACHE.flush_disk()
 
-        # Check Radio B does NOT receive Radio A's Ch 0 broadcast
+        # Check Radio B combines compatible Ch 0 broadcast from Radio A (tagged to Radio A, outgoing=False),
+        # while isolating mismatched Ch 2 private broadcast AND Radio A's foreign DM
         iface_b = _MockIface(my_num=num_b)
         self._attach_session(iface=iface_b, addr=addr_b, name="RadioB")
         try:
@@ -451,11 +484,26 @@ class TestR8TacChatParityAndAudit(unittest.TestCase):
                 self.hub._mm_rc_mtime_cache_v6["mtime"] = 0
             code_b, chats_b = self._request(self.mt.MeshMapsHandler, "GET", "/api/v1/chats")
             self.assertEqual(code_b, 200)
-            texts_b = [c.get("text") for c in (chats_b.get("chats") or [])]
-            self.assertNotIn(
+            chat_list_b = chats_b.get("chats") or []
+            texts_b = [c.get("text") for c in chat_list_b]
+            self.assertIn(
                 "Radio A Ch0 Broadcast",
                 texts_b,
-                "Ch 0..3 broadcasts from Radio A must NOT cross-leak into Radio B",
+                "Compatible Ch 0 broadcasts from Radio A must smartly combine into Radio B",
+            )
+            ch0_entry = next(c for c in chat_list_b if c.get("text") == "Radio A Ch0 Broadcast")
+            self.assertFalse(ch0_entry.get("outgoing"), "Combined broadcast sent by Radio A must not appear outgoing on Radio B")
+            self.assertEqual(ch0_entry.get("radioAddr"), addr_a)
+            self.assertEqual((ch0_entry.get("radioId") or "").lower(), f"!{num_a:08x}")
+            self.assertNotIn(
+                "Radio A Ch2 Private Broadcast",
+                texts_b,
+                "Mismatched Ch 2 private broadcasts from Radio A must NOT cross-leak into Radio B",
+            )
+            self.assertNotIn(
+                "Standby DM for Radio A",
+                texts_b,
+                "Foreign DMs for Radio A must NOT cross-leak into Radio B",
             )
         finally:
             self._detach_session()

@@ -69,6 +69,10 @@
       border-color: var(--mm-sky);
       background: rgba(56, 189, 248, 0.09);
     }
+    .sw-r-item.offline {
+      opacity: 0.78;
+      border-color: rgba(51, 65, 85, 0.65);
+    }
     .sw-badge {
       font-size: 9.5px;
       font-weight: 800;
@@ -80,6 +84,7 @@
     .sw-badge.stb { background: rgba(3, 105, 161, 0.25); border: 1px solid var(--mm-sky); color: #7dd3fc; }
     .sw-badge.syn { background: rgba(56, 189, 248, 0.2); border: 1px solid var(--mm-sky); color: #7dd3fc; }
     .sw-badge.cac { background: rgba(168, 85, 247, 0.2); border: 1px solid var(--mm-purple); color: #e9d5ff; }
+    .sw-badge.off { background: rgba(100, 116, 139, 0.22); border: 1px solid rgba(148, 163, 184, 0.45); color: #cbd5e1; }
     .sw-badge.mtu { background: rgba(34, 211, 238, 0.14); border: 1px solid rgba(34, 211, 238, 0.45); color: var(--mm-cyan); }
     .sw-input {
       flex: 1;
@@ -414,12 +419,16 @@
       }
     };
 
+    let historyBannerText = "";
+    let historyBannerUntil = 0;
+
     async function refreshUI() {
       const nat = api();
       if (!nat) return;
       const st = nat.getStatus();
       const sync = st.sync || {};
-      document.getElementById("stText").textContent = st.status || "Ready";
+      document.getElementById("stText").textContent =
+        (historyBannerText && Date.now() < historyBannerUntil) ? historyBannerText : (st.status || "Ready");
 
       const syncCard = document.getElementById("syncCard");
       if (sync.active || st.connecting) {
@@ -465,7 +474,7 @@
       const list = document.getElementById("radioList");
       const nextSig = JSON.stringify(
         radios.map((r) => [
-          r.address, r.name, r.type, r.state, r.rssi, r.cachedNodes,
+          r.address, r.name, r.type, r.state, r.rssi, r.cachedNodes, r.cachedMessages || 0, Boolean(r.live_now), Boolean(r.os_connected), Boolean(r.bonded),
           Boolean((sync.active && sync.addr === r.address) || r.state === "syncing")
             ? `${sync.phase || ""}:${sync.nodesLoaded || 0}:${Math.round(Number(sync.percent || 20))}` : "",
         ])
@@ -479,15 +488,21 @@
           radios.forEach((r) => {
             const isSyncingThis = Boolean((sync.active && sync.addr === r.address) || r.state === "syncing");
             const isConn = r.state === "connected";
+            const isOffline = !isSyncingThis && !isConn && (r.state === "offline" || r.state === "disconnected" || r.live_now === false);
             const pct = Math.max(10, Math.min(100, Number(sync.percent || 20)));
             const div = document.createElement("div");
-            div.className = "sw-r-item" + (isSyncingThis ? " syncing" : isConn ? " connected" : "");
-            const rssiTxt = typeof r.rssi === "number" ? ` · RSSI ${r.rssi} dBm` : "";
-            const cacheTxt = r.cachedNodes ? ` · ${r.cachedNodes} cached nodes` : "";
+            div.className = "sw-r-item" + (isSyncingThis ? " syncing" : isConn ? " connected" : isOffline ? " offline" : "");
+            const rssiTxt = !isOffline && typeof r.rssi === "number" ? ` · RSSI ${r.rssi} dBm` : "";
+            const linkTxt = !isConn && r.os_connected ? " · Android BLE Link Ready" : "";
+            const cacheTxt = (r.cachedNodes || r.cachedMessages)
+              ? ` · ${r.cachedNodes || 0} cached nodes${r.cachedMessages ? `, ${r.cachedMessages} chats` : ""}`
+              : "";
             const badgeHtml = isSyncingThis
               ? `<span class="sw-badge syn">SYNCING ${pct}%</span>`
               : isConn ? `<span class="sw-badge act">ACTIVE</span>`
-              : r.cached ? `<span class="sw-badge cac">CACHED</span>` : `<span class="sw-badge stb">STANDBY</span>`;
+              : isOffline
+                ? `<span class="sw-badge off">OFFLINE</span>${r.cached ? '<span class="sw-badge cac">CACHED</span>' : ""}`
+                : `${r.os_connected ? '<span class="sw-badge stb">OS LINK</span>' : '<span class="sw-badge stb">NEARBY</span>'}${r.cached ? '<span class="sw-badge cac">CACHED</span>' : ""}`;
             const inlineBar = isSyncingThis
               ? `<div style="padding-top:6px;border-top:1px solid rgba(56,189,248,0.22)">
                    <div style="display:flex;justify-content:space-between;font-size:11px;color:#7dd3fc;font-weight:700">
@@ -503,13 +518,14 @@
                   <div style="font-weight:800;font-size:13.5px;display:flex;align-items:center;gap:7px;flex-wrap:wrap">
                     <span>${esc(r.name)}</span>${badgeHtml}
                   </div>
-                  <div class="mm-mono" style="font-size:11px;color:var(--mm-text-dim);margin-top:2px">${esc(String(r.type || "ble").toUpperCase())} · ${esc(r.address)}${rssiTxt}${cacheTxt}</div>
+                  <div class="mm-mono" style="font-size:11px;color:var(--mm-text-dim);margin-top:2px">${esc(String(r.type || "ble").toUpperCase())} · ${esc(r.address)}${rssiTxt}${linkTxt}${cacheTxt}</div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
                   ${isConn || isSyncingThis
                     ? '<button type="button" class="mm-btn mm-btn-danger" data-disc="1">Disconnect</button>'
                     : `<button type="button" class="mm-btn mm-btn-primary" data-conn="${esc(r.address)}" data-type="${esc(r.type)}" data-name="${esc(r.name)}">Connect</button>`}
-                  ${r.cachedNodes ? `<button type="button" class="mm-btn" data-clear="${esc(r.address)}">Clear Cache</button>` : ""}
+                  <button type="button" class="mm-btn" data-sync-hist="${esc(r.address)}">Sync History</button>
+                  ${r.cachedNodes || r.cachedMessages ? `<button type="button" class="mm-btn" data-clear="${esc(r.address)}">Clear Cache</button>` : ""}
                 </div>
               </div>
               ${inlineBar}
@@ -572,6 +588,29 @@
         } finally {
           clearInterval(timer);
         }
+      } else if (btn.dataset.syncHist) {
+        const targetAddr = btn.dataset.syncHist;
+        btn.disabled = true;
+        btn.textContent = "Syncing...";
+        try {
+          const opts = { address: targetAddr, windowMin: 1440, maxMessages: 100 };
+          const res = typeof nat.syncHistoryDetailed === "function"
+            ? await nat.syncHistoryDetailed(opts)
+            : (typeof nat.syncHistory === "function" ? await nat.syncHistory(opts) : false);
+          const msg = res && typeof res === "object"
+            ? (res.ok
+                ? (res.warning || res.message || `Synced history (${res.combinedChats || 0} combined chats)`)
+                : (res.message || res.warning || `Radio offline (${res.combinedChats || 0} cached chats)`))
+            : (res ? "Store & Forward history sync requested" : "Radio offline — cached chats merged");
+          historyBannerText = msg;
+          historyBannerUntil = Date.now() + 8000;
+          document.getElementById("stText").textContent = msg;
+        } catch (e) {
+          alert("History sync failed: " + (e && e.message ? e.message : e));
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Sync History";
+        }
       } else if (btn.dataset.clear) {
         try {
           await nat.clearRadioCache(btn.dataset.clear);
@@ -579,6 +618,7 @@
           alert("Clear cache failed: " + (e && e.message ? e.message : e));
         }
       }
+      lastRadioListSig = "";
       refreshUI();
     };
 

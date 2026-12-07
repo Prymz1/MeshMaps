@@ -771,7 +771,7 @@
     </button>
     <div id="mmNavDropdown">
       <div class="mm-dd-hdr">
-        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.9.1</span></span>
+        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.9.2</span></span>
         <span id="mmMenuRadioLbl" class="mm-dd-sub">Standby</span>
       </div>
       <button type="button" class="mm-nav-item active" data-mm-view="map">
@@ -1641,6 +1641,19 @@
       if (ev.data && ev.data.type === 'meshmaps-radio-switched') {
         _checkAndSyncRadioSwitch(true);
         setTimeout(() => _checkAndSyncRadioSwitch(true), 1500);
+      } else if (ev.data && ev.data.type === 'meshmaps-chats-updated') {
+        const fChat = document.getElementById('mmFrameChat');
+        if (fChat && fChat.contentWindow) {
+          try {
+            const src = String(fChat.getAttribute('src') || '');
+            if (src) {
+              const targetOrigin = new URL(src, window.location.href).origin;
+              if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(targetOrigin) || targetOrigin === window.location.origin) {
+                fChat.contentWindow.postMessage(ev.data, targetOrigin);
+              }
+            }
+          } catch (_) {}
+        }
       }
     });
     setInterval(() => _checkAndSyncRadioSwitch(false), 2500);
@@ -4265,13 +4278,13 @@
       const curY = pts[pts.length - 1][1];
       const linePts = pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
       const areaPts = `${pts[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} ${linePts} ${curX.toFixed(1)},${(padT + plotH).toFixed(1)}`;
-      const accentHex = (info.isSolar || activelyCharging) ? '#fbbf24' : (info.pct <= 20 ? '#ef4444' : '#38bdf8');
-      const socHex = (info.isSolar || activelyCharging) ? '#fbbf24' : (info.pct <= 20 ? '#f87171' : '#34d399');
+      const accentHex = info.isSolar ? '#fbbf24' : (info.pct <= 20 ? '#ef4444' : '#38bdf8');
+      const socHex = info.isSolar ? '#fbbf24' : (info.pct <= 20 ? '#f87171' : '#34d399');
 
       const endX = padL + plotW;
       const projPath = isIndefinite
-        ? `<polyline points="${curX.toFixed(1)},${curY.toFixed(1)} ${((curX + endX) / 2).toFixed(1)},${yForV((info.volts + projEndV) / 2).toFixed(1)} ${endX.toFixed(1)},${yForV(projEndV).toFixed(1)}" fill="none" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="3 2"></polyline>`
-        : `<line x1="${curX.toFixed(1)}" y1="${curY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${yForV(projEndV).toFixed(1)}" stroke="#38bdf8" stroke-width="1.3" stroke-dasharray="3 2"></line>`;
+        ? `<polyline points="${curX.toFixed(1)},${curY.toFixed(1)} ${((curX + endX) / 2).toFixed(1)},${yForV((info.volts + projEndV) / 2).toFixed(1)} ${endX.toFixed(1)},${yForV(projEndV).toFixed(1)}" fill="none" stroke="${accentHex}" stroke-width="1.2" stroke-dasharray="3 2"></polyline>`
+        : `<line x1="${curX.toFixed(1)}" y1="${curY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${yForV(projEndV).toFixed(1)}" stroke="${accentHex}" stroke-width="1.3" stroke-dasharray="3 2"></line>`;
 
       const slopeBadge = isIndefinite
         ? (recentSlopePctHr >= 0.1 ? `+${recentSlopePctHr.toFixed(1)}%/hr` : (info.extPwr ? 'FLOAT' : `${info.pct}%`))
@@ -4513,7 +4526,7 @@
           const battLastY = coordsPct[coordsPct.length - 1][1];
           const battTail = info.isSolar
             ? `<polyline points="${nowX.toFixed(1)},${battLastY.toFixed(1)} ${endX.toFixed(1)},${battLastY.toFixed(1)}" fill="none" stroke="${accentHex}" stroke-width="2.2" stroke-dasharray="4 2"></polyline>`
-            : `<line x1="${nowX.toFixed(1)}" y1="${battLastY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${syPct(Math.max(0, pctVals[pctVals.length - 1] - est.effDrainPctHr * 6)).toFixed(1)}" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="5 4"></line>`;
+            : `<line x1="${nowX.toFixed(1)}" y1="${battLastY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${syPct(Math.max(0, pctVals[pctVals.length - 1] - est.effDrainPctHr * 6)).toFixed(1)}" stroke="${accentHex}" stroke-width="2.2" stroke-dasharray="5 4"></line>`;
 
           const chPtsArr = [];
           const airPtsArr = [];
@@ -4547,7 +4560,7 @@
           if (vNormCoords.length === 1) vNormCoords.unshift([Math.max(padL, vNormCoords[0][0] - 24), vNormCoords[0][1]]);
           if (vNormCoords[vNormCoords.length - 1][0] < nowX - 0.5) vNormCoords.push([nowX, vNormCoords[vNormCoords.length - 1][1]]);
           const vNormLine = (isFlat100 || histVolts.length >= 2)
-            ? `<polyline points="${vNormCoords.map(pt => `${pt[0].toFixed(1)},${pt[1].toFixed(1)}`).join(' ')}" fill="none" stroke="#fbbf24" stroke-opacity="${isFlat100 ? '0.68' : '0.38'}" stroke-width="1.35" stroke-dasharray="2 2"></polyline>`
+            ? `<polyline points="${vNormCoords.map(pt => `${pt[0].toFixed(1)},${pt[1].toFixed(1)}`).join(' ')}" fill="none" stroke="${accentHex}" stroke-opacity="${isFlat100 ? '0.68' : '0.38'}" stroke-width="1.35" stroke-dasharray="2 2"></polyline>`
             : '';
 
           graphSvgHtml = `
@@ -4639,9 +4652,17 @@
         `;
 
         bodyEl.querySelectorAll('[data-pm-mode]').forEach(b => b.onclick = () => {
-          try { localStorage.setItem('mm_pwr_solar_' + info.idLow, b.getAttribute('data-pm-mode') === 'solar' ? '1' : '0'); } catch (_) {}
+          const nextSolar = b.getAttribute('data-pm-mode') === 'solar';
+          if (info.idLow) {
+            try { localStorage.setItem('mm_pwr_solar_' + info.idLow, nextSolar ? '1' : '0'); } catch (_) {}
+            try {
+              if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                window.dispatchEvent(new CustomEvent('mm-power-mode-changed', { detail: { id: info.idLow, isSolar: nextSolar } }));
+              }
+            } catch (_) {}
+          }
           refreshModal();
-          if (activePopup && selectedNodeId === n._id) activePopup.setDOMContent(buildNodeDropdownCard(n));
+          if (activePopup && selectedNodeId === (n._id || n.id)) activePopup.setDOMContent(buildNodeDropdownCard(n));
         });
         bodyEl.querySelectorAll('[data-pm-view]').forEach(b => b.onclick = () => { curView = b.getAttribute('data-pm-view'); refreshModal(); });
         bodyEl.querySelectorAll('[data-pm-hrs]').forEach(b => b.onclick = () => { curHours = Number(b.getAttribute('data-pm-hrs')); refreshModal(); });
@@ -4698,7 +4719,7 @@
           if (Number.isFinite(val) && val >= 100 && val <= 500000) {
             try { localStorage.setItem('mm_pwr_mah_' + info.idLow, String(val)); } catch (_) {}
             refreshModal();
-            if (activePopup && selectedNodeId === n._id) activePopup.setDOMContent(buildNodeDropdownCard(n));
+            if (activePopup && selectedNodeId === (n._id || n.id)) activePopup.setDOMContent(buildNodeDropdownCard(n));
           } else if (capIn) {
             capIn.style.setProperty('border-color', '#ef4444', 'important');
             capIn.focus();
@@ -4717,7 +4738,7 @@
           resetEl.onclick = () => {
             try { localStorage.removeItem('mm_pwr_mah_' + info.idLow); } catch (_) {}
             refreshModal();
-            if (activePopup && selectedNodeId === n._id) activePopup.setDOMContent(buildNodeDropdownCard(n));
+            if (activePopup && selectedNodeId === (n._id || n.id)) activePopup.setDOMContent(buildNodeDropdownCard(n));
           };
         }
       };
@@ -4916,7 +4937,7 @@
         kingSel.onchange = (e) => {
           e.stopPropagation();
           setKingOverride(n._id, kingSel.value);
-          if (activePopup && selectedNodeId === n._id) {
+          if (activePopup && selectedNodeId === (n._id || n.id)) {
             activePopup.setDOMContent(buildNodeDropdownCard(n));
           }
         };
@@ -4947,7 +4968,7 @@
         starBtn.onclick = (ev) => {
           ev.stopPropagation();
           toggleNodeStarred(n);
-          if (activePopup && selectedNodeId === n._id) {
+          if (activePopup && selectedNodeId === (n._id || n.id)) {
             activePopup.setDOMContent(buildNodeDropdownCard(n));
           }
         };
@@ -4976,7 +4997,7 @@
             }
             try { localStorage.setItem('mm_pwr_mah_' + curInfo.idLow, String(parsed)); } catch (e) {}
           }
-          if (activePopup && selectedNodeId === n._id) {
+          if (activePopup && selectedNodeId === (n._id || n.id)) {
             activePopup.setDOMContent(buildNodeDropdownCard(n));
           }
         };
@@ -5022,8 +5043,16 @@
         solBtn.onclick = (ev) => {
           ev.stopPropagation();
           const curInfo = _inferPowerProfile(n);
-          try { localStorage.setItem('mm_pwr_solar_' + curInfo.idLow, curInfo.isSolar ? '0' : '1'); } catch (e) {}
-          if (activePopup && selectedNodeId === n._id) {
+          const nextSolar = !curInfo.isSolar;
+          if (curInfo.idLow) {
+            try { localStorage.setItem('mm_pwr_solar_' + curInfo.idLow, nextSolar ? '1' : '0'); } catch (e) {}
+            try {
+              if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                window.dispatchEvent(new CustomEvent('mm-power-mode-changed', { detail: { id: curInfo.idLow, isSolar: nextSolar } }));
+              }
+            } catch (e) {}
+          }
+          if (activePopup && selectedNodeId === (n._id || n.id)) {
             activePopup.setDOMContent(buildNodeDropdownCard(n));
           }
         };
@@ -5175,8 +5204,10 @@
         prev.barEl.classList.remove('selected');
         prev.anchorEl.style.zIndex = markerZIndex(prev.node, prev.node._live, false, kingNodesMap.has(selectedNodeId));
       }
-      selectedNodeId = n._id;
-      const entry = meshMarkers.get(n._id);
+      if (!_targetKey) return;
+      if (!n._id) n._id = _targetKey;
+      selectedNodeId = _targetKey;
+      const entry = meshMarkers.get(_targetKey);
       const [dx, dy] = (entry && entry.offset) ? entry.offset : [0, 0];
       if (entry) {
         entry.barEl.classList.add('selected');
@@ -5203,10 +5234,10 @@
       pop.on('close', () => {
         if (activePopup === pop) {
           activePopup = null;
-          if (selectedNodeId === n._id) {
+          if (selectedNodeId === _targetKey) {
             if (entry) {
               entry.barEl.classList.remove('selected');
-              entry.anchorEl.style.zIndex = markerZIndex(entry.node, entry.node._live, false, kingNodesMap.has(n._id));
+              entry.anchorEl.style.zIndex = markerZIndex(entry.node, entry.node._live, false, kingNodesMap.has(_targetKey));
             }
             selectedNodeId = null;
             recomputeMeshTopology();
@@ -5354,7 +5385,15 @@
         const isPending = Boolean(n._live && rt && rt.mode === 'pending');
         const rCls = roleClass(n, n._live);
         const shortTxt = (n.shortName || (n.id ? n.id.slice(-4) : 'NODE')).slice(0, 6);
-        const popSig = `${n.name}|${n.snr}|${n.battery}|${n.voltage}|${isStarred}|${n.hopsAway}|${n._live}|${(rt || {}).mode}|${(rt || {}).updated}|${isKing}`;
+        const pHistArr = Array.isArray(n.powerHistory) ? n.powerHistory : [];
+        const pHistLastTs = pHistArr.length && pHistArr[pHistArr.length - 1] ? pHistArr[pHistArr.length - 1].ts : '';
+        let pwrSolarPref = '';
+        let pwrMahPref = '';
+        try {
+          pwrSolarPref = localStorage.getItem('mm_pwr_solar_' + keyLow) || '';
+          pwrMahPref = localStorage.getItem('mm_pwr_mah_' + keyLow) || '';
+        } catch (_) {}
+        const popSig = `${n.name}|${n.snr}|${n.battery}|${n.voltage}|${Boolean(n.extPower)}|${n.solarV ?? ''}|${n.currentMa ?? ''}|${pHistArr.length}:${pHistLastTs}|${pwrSolarPref}|${pwrMahPref}|${isStarred}|${n.hopsAway}|${n._live}|${(rt || {}).mode}|${(rt || {}).updated}|${isKing}`;
         visibleRenderedNodeIds.add(key);
         if (Number.isFinite(n.lat) && Number.isFinite(n.lon)) visibleCoordKeys.add(`${n.lon.toFixed(4)},${n.lat.toFixed(4)}`);
         const isSimDrop = simDroppedIds.has(key);
@@ -7242,9 +7281,9 @@
               <button type="button" id="mmUpCloseX" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;padding:0 4px" title="Not Now">&times;</button>
             </div>
             <div class="mm-up-vers">
-              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.9.1</b></span>
+              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.9.2</b></span>
               <span style="color:#475569">&rarr;</span>
-              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.9.1</b></span>
+              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.9.2</b></span>
               <span id="mmUpDate" style="margin-left:auto;font-size:11px;color:#64748b"></span>
             </div>
             <div id="mmUpNotes" class="mm-up-notes"></div>
@@ -7275,7 +7314,7 @@
       function showUpdateModal(info) {
         const bd = ensureModal();
         document.getElementById('mmUpTitle').textContent = `MeshMaps ${info.latestVersion} Available`;
-        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.9.1';
+        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.9.2';
         document.getElementById('mmUpNewVer').textContent = info.latestVersion;
         document.getElementById('mmUpDate').textContent = info.publishedAt || '';
         document.getElementById('mmUpNotes').textContent = info.releaseNotes || `New tagged release ${info.latestVersion} is ready to pull and build.`;
@@ -7755,6 +7794,18 @@
       const focusId = cal.focusNodeId !== undefined ? cal.focusNodeId : d.focusNodeId;
       const focusName = cal.focusNodeName || d.focusNodeName || focusId;
       syncViewshedUi(cal.mode === 'viewshed' ? focusId : (focusId || null), focusName);
+    }
+  });
+
+  window.addEventListener('storage', (ev) => {
+    const k = ev ? ev.key : null;
+    if (k === null || (typeof k === 'string' && (k.startsWith('mm_pwr_solar_') || k.startsWith('mm_pwr_mah_')))) {
+      if (typeof activePopup !== 'undefined' && activePopup && typeof selectedNodeId !== 'undefined' && selectedNodeId && Array.isArray(latestNodes)) {
+        const nd = latestNodes.find(x => x && (x._id === selectedNodeId || x.id === selectedNodeId));
+        if (nd && typeof buildNodeDropdownCard === 'function') {
+          activePopup.setDOMContent(buildNodeDropdownCard(nd));
+        }
+      }
     }
   });
 })();

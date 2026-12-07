@@ -258,6 +258,366 @@ console.log('POWER_MAH_HORIZON_OK');
         out = self._run_node(harness)
         self.assertIn("POWER_MAH_HORIZON_OK", out)
 
+    def test_solar_to_battery_toggle_turns_chart_blue_even_when_charging_or_ext_power(self):
+        harness = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+const html = fs.readFileSync(__HTML_PATH__, 'utf8');
+const startIdx = html.indexOf('const _OCV_CURVE');
+const endIdx = html.indexOf('function scheduleStackLayout');
+if (startIdx < 0 || endIdx <= startIdx) {
+  throw new Error('Could not locate power + dropdown functions slice in ui/index.html');
+}
+const snippets = html.slice(startIdx, endIdx);
+
+const store = new Map();
+const elements = {};
+const dispatchedEvents = [];
+
+function makeModalEl(id) {
+  let hrsBtns = [];
+  let modeBtns = [];
+  let viewBtns = [];
+  let capInput = null;
+  let saveBtn = null;
+  let resetBtn = null;
+  return {
+    id,
+    _html: '',
+    textContent: '',
+    onclick: null,
+    value: '',
+    style: { setProperty() {} },
+    focus() {},
+    addEventListener() {},
+    removeEventListener() {},
+    set innerHTML(v) {
+      this._html = String(v);
+      hrsBtns = [...this._html.matchAll(/data-pm-hrs="(\d+)"/g)].map(m => ({
+        getAttribute: () => m[1],
+        onclick: null,
+      }));
+      modeBtns = [...this._html.matchAll(/data-pm-mode="([^"]+)"/g)].map(m => ({
+        getAttribute: () => m[1],
+        onclick: null,
+      }));
+      viewBtns = [...this._html.matchAll(/data-pm-view="([^"]+)"/g)].map(m => ({
+        getAttribute: () => m[1],
+        onclick: null,
+      }));
+      const capM = this._html.match(/id="manualCapInput"[^>]*value="([^"]+)"/);
+      capInput = capM ? {
+        id: 'manualCapInput',
+        value: capM[1],
+        style: { setProperty() {} },
+        focus() {},
+        addEventListener() {},
+      } : null;
+      saveBtn = this._html.includes('id="mmPmCapSave"') ? { id: 'mmPmCapSave', onclick: null } : null;
+      resetBtn = this._html.includes('id="resetCapBtn"') ? { id: 'resetCapBtn', onclick: null } : null;
+    },
+    get innerHTML() { return this._html; },
+    querySelector(sel) {
+      if (sel === '#manualCapInput') return capInput;
+      if (sel === '#mmPmCapSave') return saveBtn;
+      if (sel === '#resetCapBtn') return resetBtn;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === '[data-pm-hrs]') return hrsBtns;
+      if (sel === '[data-pm-mode]') return modeBtns;
+      if (sel === '[data-pm-view]') return viewBtns;
+      return [];
+    },
+  };
+}
+['mmPowerModalTitle', 'mmPowerModalSub', 'mmPowerModalBody'].forEach(id => { elements[id] = makeModalEl(id); });
+
+function makeCardWrap() {
+  const mkBtn = () => ({ onclick: null, classList: { toggle() {} }, setAttribute() {}, addEventListener() {} });
+  let htmlStr = '';
+  let subNodes = {};
+  return {
+    className: '',
+    _attrs: {},
+    setAttribute(k, v) { this._attrs[k] = String(v); },
+    set innerHTML(v) {
+      htmlStr = String(v);
+      subNodes = {
+        '.nd-close': mkBtn(),
+        '.nd-king-dd': null,
+        '.nd-king-dd-btn': null,
+        '[data-king-role]': null,
+        '.b-viewshed': mkBtn(),
+        '.b-navto': mkBtn(),
+        '.nd-star-btn': mkBtn(),
+        '[data-pwr-mah]': htmlStr.includes('data-pwr-mah') ? mkBtn() : null,
+        '[data-mah-editor]': null,
+        '[data-pwr-solar]': htmlStr.includes('data-pwr-solar') ? mkBtn() : null,
+        '.b-start': mkBtn(),
+        '.b-end': mkBtn(),
+        '.pwr-box[data-open-power-modal]': htmlStr.includes('data-open-power-modal') ? mkBtn() : null,
+        '.los-box': null,
+        '.b-spof': null,
+        '.b-tr': null,
+      };
+    },
+    get innerHTML() { return htmlStr; },
+    querySelector(sel) { return subNodes[sel] || null; },
+    querySelectorAll() { return []; },
+  };
+}
+
+let lastPopupWrap = null;
+const ctx = {
+  Math, Number, String, Array, Boolean, Object, Date, JSON, RegExp, Set, Map,
+  localStorage: {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  },
+  document: {
+    getElementById: (id) => elements[id] || null,
+    createElement: () => makeCardWrap(),
+  },
+  window: {
+    dispatchEvent: (ev) => { dispatchedEvents.push(ev); return true; },
+  },
+  CustomEvent: class { constructor(type, opts) { this.type = type; this.detail = opts && opts.detail; } },
+  mmIcon: (name) => `<svg data-mm-ico="${name}"></svg>`,
+  escHtml: (s) => String(s ?? ''),
+  mmDistUnit: () => 'mi',
+  openMmModal: () => {},
+  isNodeStarred: () => false,
+  getReferenceOrigin: () => null,
+  haversineKm: () => 0,
+  fmtDistKm: () => '0.00 mi',
+  fmtDistShortKm: () => '0.00 mi',
+  shortLabelFor: (id) => String(id || ''),
+  fmtAgo: () => 'just now',
+  getKingOverride: () => 'auto',
+  kingNodesMap: new Map(),
+  computedRoutes: new Map(),
+  simDroppedIds: new Set(),
+  latestNodes: [],
+  activePopup: {
+    setDOMContent(dom) { lastPopupWrap = dom; },
+  },
+  selectedNodeId: null,
+};
+ctx.window.window = ctx.window;
+vm.createContext(ctx);
+vm.runInContext(snippets, ctx);
+
+const nowSec = Math.floor(Date.now() / 1000);
+
+function assertMiniChartColor(cardHtml, expectedStroke, expectedSoc, label) {
+  const polyMatches = [...cardHtml.matchAll(/<polyline[^>]*stroke="([^"]+)"/g)].map(m => m[1]);
+  const mainStroke = polyMatches[polyMatches.length - 1];
+  assert.equal(mainStroke, expectedStroke, `${label}: main polyline stroke expected ${expectedStroke}, got ${mainStroke}`);
+  const areaM = cardHtml.match(/<polygon[^>]*fill="([^"]+)"/);
+  assert.ok(areaM, `${label}: missing area polygon`);
+  assert.equal(areaM[1], expectedStroke, `${label}: area fill expected ${expectedStroke}, got ${areaM[1]}`);
+  const pwrTextM = cardHtml.match(/<text[^>]*fill="([^"]+)"[^>]*>PWR \/\//);
+  assert.ok(pwrTextM, `${label}: missing PWR // label`);
+  assert.equal(pwrTextM[1], expectedStroke, `${label}: PWR // label expected ${expectedStroke}, got ${pwrTextM[1]}`);
+  const socTextM = cardHtml.match(/<text[^>]*fill="([^"]+)"[^>]*>SOC /);
+  assert.ok(socTextM, `${label}: missing SOC label`);
+  assert.equal(socTextM[1], expectedSoc, `${label}: SOC label expected ${expectedSoc}, got ${socTextM[1]}`);
+}
+
+// Case 1 & 2: User's real-world node profiles (ThinkNode M6 base 8b2a & ThinkNode M5 handheld 3cf0)
+// both report extPower: true even after switching from Solar -> Battery.
+const testNodes = [
+  {
+    label: 'ThinkNode M6 Base (extPower=true, 100%)',
+    node: {
+      id: '!15bd0c0b',
+      _id: '!15bd0c0b',
+      name: "Prymz's Base station",
+      shortName: 'BASE',
+      hwModel: 'THINKNODE_M6',
+      role: 'CLIENT_BASE',
+      battery: 100,
+      voltage: 4.165,
+      extPower: true,
+      lastHeard: nowSec,
+      powerHistory: [
+        { ts: nowSec - 7200, pct: 100, v: 4.180, extPower: false, chUtil: 4.8, airUtilTx: 0.45 },
+        { ts: nowSec - 3600, pct: 100, v: 4.170, extPower: true, chUtil: 5.1, airUtilTx: 0.80 },
+        { ts: nowSec,        pct: 100, v: 4.165, extPower: true, chUtil: 5.5, airUtilTx: 0.96 },
+      ],
+    },
+  },
+  {
+    label: 'ThinkNode M5 Handheld (extPower=true, 75%)',
+    node: {
+      id: '!76bf3cf0',
+      _id: '!76bf3cf0',
+      name: "Prymz's Node",
+      shortName: 'HAND',
+      hwModel: 'THINKNODE_M5',
+      role: 'CLIENT',
+      isLocalActive: true,
+      battery: 75,
+      voltage: 3.943,
+      extPower: true,
+      lastHeard: nowSec,
+      powerHistory: [
+        { ts: nowSec - 7200, pct: 76, v: 3.950, extPower: false, chUtil: 1.9, airUtilTx: 0.14 },
+        { ts: nowSec - 3600, pct: 75, v: 3.947, extPower: true, chUtil: 1.2, airUtilTx: 0.14 },
+        { ts: nowSec,        pct: 75, v: 3.943, extPower: true, chUtil: 0.0, airUtilTx: 0.14 },
+      ],
+    },
+  },
+  {
+    label: 'Positive-slope node (extPower=false, recentSlopePctHr > 0.15)',
+    node: {
+      id: '!396bd276',
+      _id: '!396bd276',
+      name: 'RFC1',
+      shortName: 'RFC1',
+      hwModel: 'RAK4631',
+      role: 'CLIENT_BASE',
+      battery: 41,
+      voltage: 3.645,
+      extPower: false,
+      lastHeard: nowSec,
+      powerHistory: [
+        { ts: nowSec - 7200, pct: 39, v: 3.620, extPower: false },
+        { ts: nowSec,        pct: 41, v: 3.645, extPower: false },
+      ],
+    },
+  },
+  {
+    label: 'Sensor current + high voltage + solarV node',
+    node: {
+      id: '!aa11bb22',
+      _id: '!aa11bb22',
+      name: 'Solar Sensor Node',
+      shortName: 'SENS',
+      hwModel: 'RAK4631',
+      role: 'ROUTER',
+      battery: 101,
+      voltage: 4.28,
+      solarV: 5.15,
+      currentMa: 95,
+      extPower: true,
+      lastHeard: nowSec,
+      powerHistory: [
+        { ts: nowSec - 3600, pct: 98, v: 4.18, extPower: true },
+        { ts: nowSec,        pct: 100, v: 4.28, extPower: true },
+      ],
+    },
+  },
+];
+
+for (const tc of testNodes) {
+  const nd = tc.node;
+  ctx.selectedNodeId = nd._id;
+  store.clear();
+
+  // Initially auto-detected as Solar (amber)
+  const initialCard = ctx.buildNodeDropdownCard(nd);
+  assertMiniChartColor(initialCard.innerHTML, '#fbbf24', '#fbbf24', `${tc.label} initial solar`);
+  assert.ok(initialCard.innerHTML.includes('pwr-box mm-hud-box clickable solar'));
+
+  // Click inline Solar -> Batt toggle button
+  const solBtn = initialCard.querySelector('[data-pwr-solar]');
+  assert.ok(solBtn && typeof solBtn.onclick === 'function', `${tc.label}: missing [data-pwr-solar] handler`);
+  solBtn.onclick({ stopPropagation() {} });
+
+  assert.equal(store.get('mm_pwr_solar_' + nd.id.toLowerCase()), '0');
+  assert.ok(lastPopupWrap, `${tc.label}: popup did not refresh on toggle`);
+  assertMiniChartColor(lastPopupWrap.innerHTML, '#38bdf8', '#34d399', `${tc.label} switched to Battery`);
+  assert.ok(!lastPopupWrap.innerHTML.includes('pwr-box mm-hud-box clickable solar'));
+  assert.ok(lastPopupWrap.innerHTML.includes('>Batt</button>'));
+
+  // Modal view (both Voltage/Battery view and + ChUtil/AirUtil view) must also render blue #38bdf8
+  ctx.openPowerModalForNode(nd);
+  const modalBody = elements.mmPowerModalBody;
+  const modalPoly1 = modalBody.innerHTML.match(/<polyline[^>]*stroke="([^"]+)"/);
+  assert.ok(modalPoly1 && modalPoly1[1] === '#38bdf8', `${tc.label}: modal battery view must stroke #38bdf8`);
+  const utilBtn = modalBody.querySelectorAll('[data-pm-view]').find(b => b.getAttribute() === 'util');
+  utilBtn.onclick();
+  const utilBattPoly = modalBody.innerHTML.match(/<polyline points="[^"]+" fill="none" stroke="([^"]+)" stroke-width="2\.2" stroke-linecap="round">/);
+  assert.ok(utilBattPoly && utilBattPoly[1] === '#38bdf8', `${tc.label}: modal util view Batt line must stroke #38bdf8`);
+
+  // Switch back from Battery -> Solar inside modal and confirm popup card returns to amber #fbbf24
+  const solarModeBtn = modalBody.querySelectorAll('[data-pm-mode]').find(b => b.getAttribute() === 'solar');
+  solarModeBtn.onclick();
+  assert.equal(store.get('mm_pwr_solar_' + nd.id.toLowerCase()), '1');
+  assertMiniChartColor(lastPopupWrap.innerHTML, '#fbbf24', '#fbbf24', `${tc.label} switched back to Solar`);
+}
+
+// Case 3: Low battery (<= 20%) switched from Solar to Battery should show low-battery red (#ef4444), not amber (#fbbf24)
+const lowBattNode = {
+  id: '!12340015',
+  _id: '!12340015',
+  name: 'Low Batt Solar',
+  shortName: 'LOWB',
+  hwModel: 'THINKNODE_M5',
+  role: 'CLIENT',
+  battery: 15,
+  voltage: 3.46,
+  extPower: true,
+  lastHeard: nowSec,
+  powerHistory: [
+    { ts: nowSec - 3600, pct: 16, v: 3.48, extPower: true },
+    { ts: nowSec,        pct: 15, v: 3.46, extPower: true },
+  ],
+};
+store.set('mm_pwr_solar_!12340015', '0');
+const lowBattHtml = ctx.buildNodePowerSectionHtml(lowBattNode);
+assertMiniChartColor(lowBattHtml, '#ef4444', '#f87171', 'Low battery <= 20% in Battery mode');
+
+// Verify custom event fired during mode switches
+assert.ok(dispatchedEvents.some(e => e.type === 'mm-power-mode-changed' && e.detail && e.detail.isSolar === false));
+assert.ok(dispatchedEvents.some(e => e.type === 'mm-power-mode-changed' && e.detail && e.detail.isSolar === true));
+
+// Case 4: Node object with only `id` (missing `_id`) still refreshes popup on Solar->Batt and mAh Save/Reset
+const noUnderscoreNode = {
+  id: '!76bf3cf0',
+  name: "Prymz's Node",
+  shortName: '3cf0',
+  hwModel: 'THINKNODE_M5',
+  role: 'CLIENT',
+  battery: 100,
+  voltage: 4.145,
+  extPower: true,
+  lastHeard: nowSec,
+  powerHistory: [
+    { ts: nowSec - 3600, pct: 75, v: 3.944, extPower: false },
+    { ts: nowSec,        pct: 100, v: 4.145, extPower: true },
+  ],
+};
+store.clear();
+lastPopupWrap = null;
+ctx.selectedNodeId = '!76bf3cf0';
+ctx.openPowerModalForNode(noUnderscoreNode);
+elements.mmPowerModalBody.querySelectorAll('[data-pm-mode]').find(b => b.getAttribute() === 'batt').onclick();
+assert.ok(lastPopupWrap, 'Popup must refresh even when n._id is unset');
+assertMiniChartColor(lastPopupWrap.innerHTML, '#38bdf8', '#34d399', 'Node without _id switched to Battery');
+lastPopupWrap = null;
+elements.mmPowerModalBody.querySelector('#manualCapInput').value = '2400';
+elements.mmPowerModalBody.querySelector('#mmPmCapSave').onclick();
+assert.ok(lastPopupWrap && lastPopupWrap.innerHTML.includes('2400 mAh'), 'Popup must refresh on mAh save when n._id is unset');
+lastPopupWrap = null;
+elements.mmPowerModalBody.querySelector('#resetCapBtn').onclick();
+assert.ok(lastPopupWrap && lastPopupWrap.innerHTML.includes('1200 mAh'), 'Popup must refresh on mAh reset when n._id is unset');
+
+// Case 5: Verify selectNode populates _id/selectedNodeId and popSig tracks extPower + powerHistory + mm_pwr_solar_
+assert.ok(html.includes('if (!n._id) n._id = _targetKey;'));
+assert.ok(html.includes('mm_pwr_solar_') && html.includes('Boolean(n.extPower)'), 'popSig must include extPower and mm_pwr_solar_');
+
+console.log('SOLAR_BATTERY_COLOR_OK');
+""".replace("__HTML_PATH__", json.dumps(UI_INDEX))
+
+        out = self._run_node(harness)
+        self.assertIn("SOLAR_BATTERY_COLOR_OK", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

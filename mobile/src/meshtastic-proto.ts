@@ -429,8 +429,53 @@ export interface DecodedNeighborInfo {
   neighbors: Array<{ nodeId: number; snr?: number }>;
 }
 
+export const STORE_FORWARD_RR = {
+  UNSET: 0,
+  ROUTER_ERROR: 1,
+  ROUTER_HEARTBEAT: 2,
+  ROUTER_PING: 3,
+  ROUTER_PONG: 4,
+  ROUTER_BUSY: 5,
+  ROUTER_HISTORY: 6,
+  ROUTER_STATS: 7,
+  ROUTER_TEXT_DIRECT: 8,
+  ROUTER_TEXT_BROADCAST: 9,
+  CLIENT_ERROR: 64,
+  CLIENT_HISTORY: 65,
+  CLIENT_STATS: 66,
+  CLIENT_PING: 67,
+  CLIENT_PONG: 68,
+  CLIENT_ABORT: 106,
+} as const;
+
+export interface DecodedStoreForwardStats {
+  messagesTotal?: number;
+  messagesSaved?: number;
+  messagesMax?: number;
+  upTime?: number;
+  requests?: number;
+  requestsHistory?: number;
+  heartbeat?: boolean;
+  returnMax?: number;
+  returnWindow?: number;
+}
+
+export interface DecodedStoreForwardHistory {
+  historyMessages?: number;
+  window?: number;
+  lastRequest?: number;
+}
+
+export interface DecodedStoreForwardHeartbeat {
+  period?: number;
+  secondary?: number;
+}
+
 export interface DecodedStoreForward {
   rr: number;
+  stats?: DecodedStoreForwardStats;
+  history?: DecodedStoreForwardHistory;
+  heartbeat?: DecodedStoreForwardHeartbeat;
   text?: string;
 }
 
@@ -873,15 +918,65 @@ function decodeMeshPacket(bytes: Uint8Array): DecodedMeshPacket {
         } else if (pkt.portnum === PORTNUM.STORE_FORWARD_APP) {
           const sfr = new ProtoReader(payload);
           let rr = 0;
+          let sfStats: DecodedStoreForwardStats | undefined;
+          let sfHistory: DecodedStoreForwardHistory | undefined;
+          let sfHeartbeat: DecodedStoreForwardHeartbeat | undefined;
           let sfText: string | undefined;
           while (!sfr.eof()) {
             const sft = sfr.readTag();
-            if (sft.fieldNo === 1 && sft.wireType === 0) rr = sfr.readVarint32();
-            else if (sft.fieldNo === 5 && sft.wireType === 2) {
+            if (sft.fieldNo === 1 && sft.wireType === 0) {
+              rr = sfr.readVarint32();
+            } else if (sft.fieldNo === 2 && sft.wireType === 2) {
+              const sr = new ProtoReader(sfr.readBytes());
+              const st: DecodedStoreForwardStats = {};
+              while (!sr.eof()) {
+                const t = sr.readTag();
+                if (t.fieldNo === 1 && t.wireType === 0) st.messagesTotal = sr.readVarint32();
+                else if (t.fieldNo === 2 && t.wireType === 0) st.messagesSaved = sr.readVarint32();
+                else if (t.fieldNo === 3 && t.wireType === 0) st.messagesMax = sr.readVarint32();
+                else if (t.fieldNo === 4 && t.wireType === 0) st.upTime = sr.readVarint32();
+                else if (t.fieldNo === 5 && t.wireType === 0) st.requests = sr.readVarint32();
+                else if (t.fieldNo === 6 && t.wireType === 0) st.requestsHistory = sr.readVarint32();
+                else if (t.fieldNo === 7 && t.wireType === 0) st.heartbeat = sr.readVarint32() !== 0;
+                else if (t.fieldNo === 8 && t.wireType === 0) st.returnMax = sr.readVarint32();
+                else if (t.fieldNo === 9 && t.wireType === 0) st.returnWindow = sr.readVarint32();
+                else sr.skip(t.wireType);
+              }
+              sfStats = st;
+            } else if (sft.fieldNo === 3 && sft.wireType === 2) {
+              const hr = new ProtoReader(sfr.readBytes());
+              const h: DecodedStoreForwardHistory = {};
+              while (!hr.eof()) {
+                const t = hr.readTag();
+                if (t.fieldNo === 1 && t.wireType === 0) h.historyMessages = hr.readVarint32();
+                else if (t.fieldNo === 2 && t.wireType === 0) h.window = hr.readVarint32();
+                else if (t.fieldNo === 3 && t.wireType === 0) h.lastRequest = hr.readVarint32();
+                else hr.skip(t.wireType);
+              }
+              sfHistory = h;
+            } else if (sft.fieldNo === 4 && sft.wireType === 2) {
+              const hbr = new ProtoReader(sfr.readBytes());
+              const hb: DecodedStoreForwardHeartbeat = {};
+              while (!hbr.eof()) {
+                const t = hbr.readTag();
+                if (t.fieldNo === 1 && t.wireType === 0) hb.period = hbr.readVarint32();
+                else if (t.fieldNo === 2 && t.wireType === 0) hb.secondary = hbr.readVarint32();
+                else hbr.skip(t.wireType);
+              }
+              sfHeartbeat = hb;
+            } else if (sft.fieldNo === 5 && sft.wireType === 2) {
               sfText = new TextDecoder("utf-8", { fatal: false }).decode(sfr.readBytes());
-            } else sfr.skip(sft.wireType);
+            } else {
+              sfr.skip(sft.wireType);
+            }
           }
-          pkt.storeForward = { rr, text: sfText };
+          pkt.storeForward = {
+            rr,
+            ...(sfStats ? { stats: sfStats } : {}),
+            ...(sfHistory ? { history: sfHistory } : {}),
+            ...(sfHeartbeat ? { heartbeat: sfHeartbeat } : {}),
+            ...(sfText !== undefined ? { text: sfText } : {}),
+          };
         } else if (pkt.portnum === PORTNUM.ADMIN_APP) {
           pkt.adminMessage = decodeAdminResponse(payload);
         } else if (pkt.portnum === PORTNUM.ROUTING_APP) {
@@ -967,16 +1062,22 @@ export function encodeStoreForwardHistoryRequest(
   fromNum: number,
   packetId: number,
   windowMin = 1440,
-  maxMessages = 100
+  maxMessages = 100,
+  channel = 0,
+  destNum = 0xffffffff,
+  lastRequest = 0
 ): Uint8Array {
-  // StoreAndForward.History { history_messages: 1, window: 2 }
+  // StoreAndForward.History { history_messages: 1, window: 2, last_request: 3 }
   const histW = new ProtoWriter();
-  histW.writeVarintField(1, maxMessages);
-  histW.writeVarintField(2, windowMin);
+  histW.writeVarintField(1, Math.max(0, Math.round(maxMessages)) >>> 0);
+  histW.writeVarintField(2, Math.max(0, Math.round(windowMin)) >>> 0);
+  if (lastRequest > 0) {
+    histW.writeVarintField(3, lastRequest >>> 0);
+  }
 
   // StoreAndForward { rr: CLIENT_HISTORY (65), history: 3 }
   const sfW = new ProtoWriter();
-  sfW.writeVarintField(1, 65);
+  sfW.writeVarintField(1, STORE_FORWARD_RR.CLIENT_HISTORY);
   sfW.writeBytesField(3, histW.finish());
 
   const dataW = new ProtoWriter();
@@ -986,7 +1087,8 @@ export function encodeStoreForwardHistoryRequest(
 
   const pktW = new ProtoWriter();
   if (fromNum > 0) pktW.writeFixed32Field(1, fromNum >>> 0);
-  pktW.writeFixed32Field(2, 0xffffffff);
+  pktW.writeFixed32Field(2, (destNum >>> 0) || 0xffffffff);
+  if (channel > 0) pktW.writeVarintField(3, channel >>> 0);
   pktW.writeBytesField(4, dataW.finish());
   pktW.writeFixed32Field(6, packetId >>> 0);
   pktW.writeVarintField(9, 3);
