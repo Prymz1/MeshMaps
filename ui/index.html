@@ -771,7 +771,7 @@
     </button>
     <div id="mmNavDropdown">
       <div class="mm-dd-hdr">
-        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.9.0</span></span>
+        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.9.1</span></span>
         <span id="mmMenuRadioLbl" class="mm-dd-sub">Standby</span>
       </div>
       <button type="button" class="mm-nav-item active" data-mm-view="map">
@@ -3875,6 +3875,8 @@
       else if (hw.includes('TBEAM')) { defaultMah = 3000; baseDrawMa = 66; }
       else if (hw.includes('STATION_G')) { defaultMah = 5000; baseDrawMa = 105; }
       else if (hw.includes('PAPER')) { defaultMah = 1200; baseDrawMa = 46; }
+      else if (hw.includes('THINKNODE_M1') || hw.includes('THINKNODE_M3') || hw.includes('THINKNODE_M6')) { defaultMah = 1200; baseDrawMa = 11.5; }
+      else if (hw.includes('THINKNODE')) { defaultMah = 1200; baseDrawMa = 58; }
       else if (hw.includes('HELTEC') || hw.includes('XIAO_S3') || hw.includes('TLORA')) {
         defaultMah = isInfra ? 3000 : 1200;
         baseDrawMa = 74;
@@ -3883,7 +3885,8 @@
       }
 
       const txBoost = (typeof n.airUtilTx === 'number' && n.airUtilTx > 0) ? (n.airUtilTx * 2.2) : 0;
-      const drawMa = (typeof n.currentMa === 'number' && Math.abs(n.currentMa) > 1)
+      const hasSensorCurrent = Boolean(typeof n.currentMa === 'number' && Math.abs(n.currentMa) > 1);
+      const drawMa = hasSensorCurrent
         ? Math.abs(n.currentMa)
         : (baseDrawMa + txBoost);
 
@@ -3941,6 +3944,7 @@
         ? Number(rawVolt)
         : (pct !== null ? (extPwr ? 4.22 : _pctToOcv(pct)) : null);
 
+      const realHist = hist.map(s => ({ ...s }));
       const liveCh = typeof n.channelUtilization === 'number' ? n.channelUtilization : (typeof n.chUtil === 'number' ? n.chUtil : null);
       const liveAir = typeof n.airUtilTx === 'number' ? n.airUtilTx : (typeof n.txUtil === 'number' ? n.txUtil : null);
       const anchorTs = (typeof n.lastHeard === 'number' && n.lastHeard > 1500000000 && n.lastHeard <= nowSec + 60)
@@ -3949,19 +3953,35 @@
       if (pct !== null && volts !== null) {
         if (hist.length === 0) {
           hist.push({ ts: anchorTs, pct, v: volts, chUtil: liveCh, airUtilTx: liveAir, extPower: extPwr });
+          realHist.push({ ts: anchorTs, pct, v: volts, chUtil: liveCh, airUtilTx: liveAir, extPower: extPwr });
         } else {
           const lastH = hist[hist.length - 1];
+          const realLast = realHist[realHist.length - 1];
           const vDiff = Math.abs((typeof lastH.v === 'number' ? lastH.v : volts) - volts);
           const pDiff = Math.abs((typeof lastH.pct === 'number' ? lastH.pct : pct) - pct);
           const effTs = Math.max(anchorTs, nowSec - 60);
           if (effTs - lastH.ts >= 45 || vDiff >= 0.005 || pDiff >= 1) {
             hist.push({ ts: Math.max(lastH.ts + 1, nowSec), pct, v: volts, chUtil: liveCh, airUtilTx: liveAir, extPower: extPwr });
+            if (anchorTs > realLast.ts && (vDiff >= 0.005 || pDiff >= 1 || anchorTs - realLast.ts >= 45)) {
+              realHist.push({ ts: anchorTs, pct, v: volts, chUtil: liveCh, airUtilTx: liveAir, extPower: extPwr });
+            } else {
+              realLast.pct = pct;
+              realLast.v = volts;
+              if (liveCh !== null) realLast.chUtil = liveCh;
+              if (liveAir !== null) realLast.airUtilTx = liveAir;
+              realLast.extPower = extPwr;
+            }
           } else {
             lastH.pct = pct;
             lastH.v = volts;
             if (liveCh !== null) lastH.chUtil = liveCh;
             if (liveAir !== null) lastH.airUtilTx = liveAir;
             lastH.extPower = extPwr;
+            realLast.pct = pct;
+            realLast.v = volts;
+            if (liveCh !== null) realLast.chUtil = liveCh;
+            if (liveAir !== null) realLast.airUtilTx = liveAir;
+            realLast.extPower = extPwr;
           }
         }
       }
@@ -3986,7 +4006,113 @@
       );
       const isSolar = solarPref !== null ? solarPref : autoSolar;
 
-      return { idLow, capMah, defaultMah, hasCustomMah: customMah > 0, drawMa, pct, volts, extPwr, extPower: extPwr, isSolar, hist, nowSec };
+      return { idLow, capMah, defaultMah, hasCustomMah: customMah > 0, hasSensorCurrent, drawMa, pct, volts, extPwr, extPower: extPwr, isSolar, hist, realHist, nowSec };
+    }
+
+    // Timeframe-invariant battery runtime & draw estimator scaled directly by user mAh capacity.
+    function _computePowerEstimate(info, n) {
+      const capMah = Math.max(100, Number(info.capMah) || Number(info.defaultMah) || 2000);
+      const defaultMah = Math.max(100, Number(info.defaultMah) || 2000);
+      const pctVal = info.pct != null ? Math.max(0, Math.min(100, info.pct)) : 0;
+      const remMah = Math.round((pctVal / 100) * capMah);
+
+      const rHist = (Array.isArray(info.realHist) && info.realHist.length)
+        ? info.realHist
+        : (Array.isArray(info.hist) ? info.hist : []);
+      const realSpanSec = rHist.length >= 2 ? Math.max(0, rHist[rHist.length - 1].ts - rHist[0].ts) : 0;
+      const realSpanHrs = realSpanSec / 3600;
+
+      let netSlopePctHr = 0;
+      let recentSlopePctHr = 0;
+      let netVoltDelta = 0;
+      let segHrs = 0;
+      let segDeltaPct = 0;
+      let segSlopePctHr = 0;
+
+      if (rHist.length >= 2 && realSpanHrs >= 0.05) {
+        const lastSample = rHist[rHist.length - 1];
+        const vFirst = _sampleVoltage(rHist[0], info.volts);
+        const vLast = _sampleVoltage(lastSample, info.volts);
+        netVoltDelta = vLast - vFirst;
+        const pFirst = rHist[0].pct != null ? rHist[0].pct : pctVal;
+        const pLast = lastSample.pct != null ? lastSample.pct : pctVal;
+        netSlopePctHr = (pLast - pFirst) / realSpanHrs;
+        if (Math.abs(pLast - pFirst) < 0.5 && Math.abs(netVoltDelta) >= 0.008) {
+          netSlopePctHr = (_ocvToPct(vLast) - _ocvToPct(vFirst)) / realSpanHrs;
+        }
+
+        const cutoffTs = lastSample.ts - 10800;
+        let rIdx = 0;
+        for (let i = rHist.length - 2; i >= 0; i--) {
+          rIdx = i;
+          if (rHist[i].ts <= cutoffTs) break;
+        }
+        const rHrs = (lastSample.ts - rHist[rIdx].ts) / 3600;
+        const pR = rHist[rIdx].pct != null ? rHist[rIdx].pct : pctVal;
+        const vR = _sampleVoltage(rHist[rIdx], info.volts);
+        recentSlopePctHr = rHrs >= 0.04 ? ((pLast - pR) / rHrs) : netSlopePctHr;
+        if (rHrs >= 0.04 && Math.abs(pLast - pR) < 0.5 && Math.abs(vLast - vR) >= 0.008) {
+          recentSlopePctHr = (_ocvToPct(vLast) - _ocvToPct(vR)) / rHrs;
+        }
+
+        // Isolate the latest continuous non-charging discharge window (up to 24h)
+        let segStartIdx = rHist.length - 1;
+        for (let i = rHist.length - 1; i >= 1; i--) {
+          if ((lastSample.ts - rHist[i - 1].ts) > 86400) break;
+          const pCur = rHist[i].pct != null ? rHist[i].pct : pctVal;
+          const pPrev = rHist[i - 1].pct != null ? rHist[i - 1].pct : pCur;
+          const vCur = _sampleVoltage(rHist[i], info.volts);
+          const vPrev = _sampleVoltage(rHist[i - 1], info.volts);
+          if ((pCur - pPrev) >= 2 || (vCur - vPrev) >= 0.035 || rHist[i].extPower) break;
+          segStartIdx = i - 1;
+        }
+        segHrs = Math.max(0, (lastSample.ts - rHist[segStartIdx].ts) / 3600);
+        const pSegStart = rHist[segStartIdx].pct != null ? rHist[segStartIdx].pct : pLast;
+        const vSegStart = _sampleVoltage(rHist[segStartIdx], info.volts);
+        segDeltaPct = pLast - pSegStart;
+        if (Math.abs(segDeltaPct) < 0.5 && (vLast - vSegStart) <= -0.015) {
+          segDeltaPct = _ocvToPct(vLast) - _ocvToPct(vSegStart);
+        }
+        if (segHrs >= 0.25) {
+          segSlopePctHr = segDeltaPct / segHrs;
+        }
+      }
+
+      const activelyCharging = Boolean(info.extPwr || recentSlopePctHr > 0.15 || (n && typeof n.currentMa === 'number' && n.currentMa > 3));
+      let effDrawMa = Math.max(1, Number(info.drawMa) || 26);
+      if (!info.hasSensorCurrent && !activelyCharging && segHrs >= 0.5 && segDeltaPct <= -2.0 && segSlopePctHr < -0.08) {
+        const obsDrawMa = Math.max(effDrawMa * 0.45, Math.min(effDrawMa * 3.0, (Math.abs(segSlopePctHr) / 100) * defaultMah));
+        const empW = Math.min(0.65, segHrs / 3.0);
+        effDrawMa = obsDrawMa * empW + effDrawMa * (1 - empW);
+      }
+
+      const hasSolarDeficit = Boolean(info.isSolar && segHrs >= 6.0 && segSlopePctHr < -0.25 && !activelyCharging);
+      const drainDrawMa = hasSolarDeficit
+        ? Math.max(1, (Math.abs(segSlopePctHr) / 100) * defaultMah)
+        : effDrawMa;
+      const effDrainPctHr = (drainDrawMa / capMah) * 100;
+      const isIndefinite = Boolean(info.isSolar && !hasSolarDeficit);
+      const hrsLeft = pctVal <= 0 ? 0 : (remMah / Math.max(0.5, drainDrawMa));
+
+      return {
+        remMah,
+        capMah,
+        defaultMah,
+        effDrawMa,
+        drainDrawMa,
+        effDrainPctHr,
+        hrsLeft,
+        estHrsRounded: Math.max(0, Math.round(hrsLeft)),
+        isIndefinite,
+        hasSolarDeficit,
+        activelyCharging,
+        netSlopePctHr,
+        recentSlopePctHr,
+        netVoltDelta,
+        realSpanHrs,
+        segHrs,
+        segSlopePctHr,
+      };
     }
 
     function _computeVoltageScale(voltsArr) {
@@ -4073,80 +4199,39 @@
           </div>`;
       }
 
-      const remMah = Math.round((info.pct / 100) * info.capMah);
       const hist = info.hist;
-      const spanSec = hist.length >= 2 ? Math.max(0, hist[hist.length - 1].ts - hist[0].ts) : 0;
-      const spanHrs = spanSec / 3600;
+      const est = _computePowerEstimate(info, n);
+      const remMah = est.remMah;
+      const spanHrs = est.realSpanHrs;
+      const recentSlopePctHr = est.recentSlopePctHr;
+      const netVoltDelta = est.netVoltDelta;
+      const activelyCharging = est.activelyCharging;
 
-      // Overall & recent (last 3h) battery % & voltage slopes (with OCV fallback when firmware clamps SOC at 100%)
-      let netSlopePctHr = 0;
-      let recentSlopePctHr = 0;
-      let netVoltDelta = 0;
-      if (hist.length >= 2 && spanHrs >= 0.05) {
-        const vFirst = _sampleVoltage(hist[0], info.volts);
-        const vLast = _sampleVoltage(hist[hist.length - 1], info.volts);
-        netVoltDelta = vLast - vFirst;
-        const pFirst = hist[0].pct != null ? hist[0].pct : info.pct;
-        const pLast = hist[hist.length - 1].pct != null ? hist[hist.length - 1].pct : info.pct;
-        netSlopePctHr = (pLast - pFirst) / spanHrs;
-        if (Math.abs(pLast - pFirst) < 0.5 && Math.abs(netVoltDelta) >= 0.008) {
-          netSlopePctHr = (_ocvToPct(vLast) - _ocvToPct(vFirst)) / spanHrs;
-        }
-        const cutoffTs = hist[hist.length - 1].ts - 10800;
-        let rIdx = 0;
-        for (let i = hist.length - 2; i >= 0; i--) {
-          rIdx = i;
-          if (hist[i].ts <= cutoffTs) break;
-        }
-        const rHrs = (hist[hist.length - 1].ts - hist[rIdx].ts) / 3600;
-        const pR = hist[rIdx].pct != null ? hist[rIdx].pct : info.pct;
-        const vR = _sampleVoltage(hist[rIdx], info.volts);
-        recentSlopePctHr = rHrs >= 0.04 ? ((pLast - pR) / rHrs) : netSlopePctHr;
-        if (rHrs >= 0.04 && Math.abs(pLast - pR) < 0.5 && Math.abs(vLast - vR) >= 0.006) {
-          recentSlopePctHr = (_ocvToPct(vLast) - _ocvToPct(vR)) / rHrs;
-        }
-      }
-
-      const physicsDrainPctHr = (info.drawMa / Math.max(100, info.capMah)) * 100;
       let estLabel = '';
       let estSub = '';
       let projEndPct = info.pct;
-      let isIndefinite = false;
-      const activelyCharging = Boolean(info.extPwr || recentSlopePctHr > 0.15 || (typeof n.currentMa === 'number' && n.currentMa > 3));
+      const isIndefinite = est.isIndefinite;
 
-      if (info.isSolar || activelyCharging) {
-        const hasLongDeficit = spanHrs >= 6.0 && netSlopePctHr < -0.25 && !activelyCharging;
-        const chargingWell = activelyCharging || netSlopePctHr >= -0.15 || (spanHrs < 6.0 && info.pct >= 45);
-        if (chargingWell || !hasLongDeficit) {
-          isIndefinite = true;
-          estLabel = `<span style="color:#34d399;font-weight:800">Unlimited (Solar)</span>`;
-          if (Math.abs(netVoltDelta) >= 0.01) {
-            const vSign = netVoltDelta >= 0 ? '+' : '';
-            estSub = `${vSign}${netVoltDelta.toFixed(2)} V/${spanHrs >= 1 ? Math.round(spanHrs) + 'h' : 'live'} &middot; Tap to edit`;
-          } else if (info.extPwr) {
-            estSub = `Float ${info.volts.toFixed(2)}V &middot; Tap to edit`;
-          } else {
-            estSub = `${remMah}/${info.capMah} mAh &middot; Tap to edit`;
-          }
-          projEndPct = Math.min(100, Math.max(info.pct, info.pct + Math.max(4, recentSlopePctHr * 3)));
+      if (isIndefinite) {
+        estLabel = `<span style="color:#34d399;font-weight:800">Unlimited (Solar)</span>`;
+        if (Math.abs(netVoltDelta) >= 0.01) {
+          const vSign = netVoltDelta >= 0 ? '+' : '';
+          estSub = `${vSign}${netVoltDelta.toFixed(2)} V/${spanHrs >= 1 ? Math.round(spanHrs) + 'h' : 'live'} &middot; Tap to edit`;
+        } else if (info.extPwr) {
+          estSub = `Float ${info.volts.toFixed(2)}V &middot; Tap to edit`;
         } else {
-          const drainRate = Math.abs(netSlopePctHr);
-          const hrsLeft = info.pct / Math.max(0.08, drainRate);
-          estLabel = `<span style="color:#fbbf24;font-weight:800">${_fmtDurationHrs(hrsLeft)}</span>`;
-          estSub = `Deficit (-${drainRate.toFixed(2)}%/hr) &middot; Tap to edit`;
-          projEndPct = Math.max(0, info.pct - drainRate * 12);
+          estSub = `${remMah}/${est.capMah} mAh &middot; Tap to edit`;
         }
+        projEndPct = Math.min(100, Math.max(info.pct, info.pct + Math.max(4, recentSlopePctHr * 3)));
+      } else if (est.hasSolarDeficit) {
+        estLabel = `<span style="color:#fbbf24;font-weight:800">${_fmtDurationHrs(est.hrsLeft)}</span>`;
+        estSub = `Deficit (-${est.effDrainPctHr.toFixed(2)}%/hr) &middot; Tap to edit`;
+        projEndPct = Math.max(0, info.pct - est.effDrainPctHr * 12);
       } else {
-        let effDrainPctHr = physicsDrainPctHr;
-        if (spanHrs >= 0.18 && netSlopePctHr < -0.04) {
-          const empiricalW = Math.min(0.88, spanHrs / 2.0);
-          effDrainPctHr = Math.abs(netSlopePctHr) * empiricalW + physicsDrainPctHr * (1 - empiricalW);
-        }
-        const hrsLeft = info.pct <= 0 ? 0 : (info.pct / Math.max(0.05, effDrainPctHr));
-        const col = hrsLeft < 8 ? '#f87171' : (hrsLeft < 24 ? '#fbbf24' : '#38bdf8');
-        estLabel = `<span style="color:${col};font-weight:800">${_fmtDurationHrs(hrsLeft)}</span>`;
-        estSub = `~${Math.round(info.drawMa)}mA avg &middot; Tap to edit`;
-        projEndPct = Math.max(0, info.pct - effDrainPctHr * Math.min(12, Math.max(3, hrsLeft * 0.45)));
+        const col = est.hrsLeft < 8 ? '#f87171' : (est.hrsLeft < 24 ? '#fbbf24' : '#38bdf8');
+        estLabel = `<span style="color:${col};font-weight:800">${_fmtDurationHrs(est.hrsLeft)}</span>`;
+        estSub = `~${Math.round(est.effDrawMa)}mA avg &middot; Tap to edit`;
+        projEndPct = Math.max(0, info.pct - est.effDrainPctHr * Math.min(12, Math.max(3, est.hrsLeft * 0.45)));
       }
 
       // Stitch Voltage-over-time Power Card (viewBox 0 0 260 64)
@@ -4188,9 +4273,9 @@
         ? `<polyline points="${curX.toFixed(1)},${curY.toFixed(1)} ${((curX + endX) / 2).toFixed(1)},${yForV((info.volts + projEndV) / 2).toFixed(1)} ${endX.toFixed(1)},${yForV(projEndV).toFixed(1)}" fill="none" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="3 2"></polyline>`
         : `<line x1="${curX.toFixed(1)}" y1="${curY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${yForV(projEndV).toFixed(1)}" stroke="#38bdf8" stroke-width="1.3" stroke-dasharray="3 2"></line>`;
 
-      const slopeBadge = (info.isSolar || activelyCharging)
+      const slopeBadge = isIndefinite
         ? (recentSlopePctHr >= 0.1 ? `+${recentSlopePctHr.toFixed(1)}%/hr` : (info.extPwr ? 'FLOAT' : `${info.pct}%`))
-        : `-${Math.max(0.1, Math.abs(netSlopePctHr || physicsDrainPctHr)).toFixed(1)}%/hr`;
+        : `-${Math.max(0.1, est.effDrainPctHr).toFixed(1)}%/hr`;
 
       return `
         <div class="pwr-box mm-hud-box clickable${info.isSolar ? ' solar' : ''}" data-open-power-modal="1" title="Click to open detailed Node Power &amp; ChUtil Telemetry">
@@ -4246,6 +4331,7 @@
       let curHours = 24;
       const refreshModal = () => {
         const info = _inferPowerProfile(n);
+        const est = _computePowerEstimate(info, n);
         const nodeLabel = n.name || n.shortName || n.id || 'Node';
         if (titleEl) titleEl.textContent = 'Node Power Tab';
         if (subEl) subEl.textContent = `${nodeLabel} \u00B7 ${n.id || ''}`;
@@ -4255,43 +4341,48 @@
         const winEnd = Math.max(nowS, allHist.length ? allHist[allHist.length - 1].ts : nowS);
         let winStart;
         let hist;
+        let winRealHist;
         if (curHours > 0) {
           winStart = winEnd - curHours * 3600;
           hist = allHist.filter(h => (h.ts || 0) >= winStart);
+          winRealHist = hist.slice();
           const pre = allHist.filter(h => (h.ts || 0) < winStart);
           if (pre.length > 0 && (!hist.length || hist[0].ts > winStart)) {
             const p0 = pre[pre.length - 1];
             hist = [{ ...p0, ts: winStart }, ...hist];
+            winRealHist = [p0, ...winRealHist];
           }
           if (hist.length === 0 && allHist.length > 0) {
             const lastKnown = allHist[allHist.length - 1];
             hist = [{ ...lastKnown, ts: winEnd }];
+            winRealHist = [lastKnown];
           }
         } else {
           hist = allHist.slice();
+          winRealHist = allHist.slice();
           winStart = hist.length >= 2 ? Math.min(hist[0].ts, winEnd - 300) : (winEnd - 3600);
         }
         if (hist.length === 0 && info.pct !== null) {
           hist = [{ ts: Math.max(winStart, winEnd - 1800), pct: info.pct, v: info.volts || 3.9 }, { ts: winEnd, pct: info.pct, v: info.volts || 3.9 }];
+          winRealHist = hist.slice();
         }
         const winSpan = Math.max(300, winEnd - winStart);
 
-        const spanSec = hist.length >= 2 ? Math.max(30, hist[hist.length - 1].ts - hist[0].ts) : winSpan;
-        const spanHrs = spanSec / 3600;
-        const pFirst = hist[0].pct != null ? hist[0].pct : (info.pct || 0);
-        const pLast = hist[hist.length - 1].pct != null ? hist[hist.length - 1].pct : (info.pct || 0);
         const histVolts = hist.map(h => _sampleVoltage(h, info.volts));
-        const vFirstH = histVolts.length ? histVolts[0] : (info.volts || 3.9);
-        const vLastH = histVolts.length ? histVolts[histVolts.length - 1] : (info.volts || 3.9);
+        const pFirst = winRealHist[0].pct != null ? winRealHist[0].pct : (info.pct || 0);
+        const pLast = winRealHist[winRealHist.length - 1].pct != null ? winRealHist[winRealHist.length - 1].pct : (info.pct || 0);
+        const realSpanSec = winRealHist.length >= 2 ? Math.max(0, winRealHist[winRealHist.length - 1].ts - winRealHist[0].ts) : 0;
+        const realSpanHrs = realSpanSec / 3600;
+        const vFirstH = _sampleVoltage(winRealHist[0], info.volts);
+        const vLastH = _sampleVoltage(winRealHist[winRealHist.length - 1], info.volts);
         const netVoltDelta = vLastH - vFirstH;
-        let netPctHr = (hist.length >= 2 && spanSec >= 60) ? ((pLast - pFirst) / Math.max(0.05, spanHrs)) : 0;
-        if (hist.length >= 2 && Math.abs(pLast - pFirst) < 0.5 && Math.abs(netVoltDelta) >= 0.008) {
-          netPctHr = (_ocvToPct(vLastH) - _ocvToPct(vFirstH)) / Math.max(0.05, spanHrs);
+        let netPctHr = (winRealHist.length >= 2 && realSpanSec >= 60) ? ((pLast - pFirst) / Math.max(0.05, realSpanHrs)) : 0;
+        if (winRealHist.length >= 2 && realSpanSec >= 60 && Math.abs(pLast - pFirst) < 0.5 && Math.abs(netVoltDelta) >= 0.008) {
+          netPctHr = (_ocvToPct(vLastH) - _ocvToPct(vFirstH)) / Math.max(0.05, realSpanHrs);
         }
-        const physicsDrainHr = (info.drawMa / Math.max(100, info.capMah)) * 100;
-        const drainRateHr = netPctHr < -0.04 ? Math.abs(netPctHr) : physicsDrainHr;
-        const estHrsLeft = info.pct != null ? Math.max(0, Math.round(info.pct / Math.max(0.05, drainRateHr))) : 0;
-        const reserveTxt = info.isSolar ? 'Solar (Indef)' : `${estHrsLeft}h`;
+        const estHrsLeft = est.estHrsRounded;
+        const reserveHoursTxt = (est.hrsLeft > 0 && est.hrsLeft < 1) ? _fmtDurationHrs(est.hrsLeft) : `${estHrsLeft}h`;
+        const reserveTxt = est.isIndefinite ? 'Solar (Indef)' : reserveHoursTxt;
 
         const chVal = typeof n.channelUtilization === 'number' ? n.channelUtilization : (typeof n.chUtil === 'number' ? n.chUtil : null);
         const airVal = typeof n.airUtilTx === 'number' ? n.airUtilTx : (typeof n.txUtil === 'number' ? n.txUtil : null);
@@ -4299,9 +4390,11 @@
 
         const peakV = histVolts.length ? Math.max(...histVolts) : (info.volts || 0);
         const minVHist = histVolts.length ? Math.min(...histVolts) : (info.volts || 0);
+        const curPctVal = info.pct != null ? info.pct : 0;
+        const projEndPct6h = Math.max(0, curPctVal - est.effDrainPctHr * 6);
         const futureEndV = info.isSolar
           ? Math.max(info.volts || 3.9, Math.min(Math.max(4.2, (info.volts || 3.9) + 0.04), peakV))
-          : Math.max(3.35, Math.min(info.volts || 3.9, (info.volts || 3.9) - 0.28));
+          : Math.max(3.20, Math.min(info.volts || 3.9, _pctToOcv(projEndPct6h)));
         const vScale = _computeVoltageScale(histVolts.concat([info.volts || 3.9, futureEndV]));
 
         const W = 320, H = 100;
@@ -4353,13 +4446,13 @@
             <line x1="${nowX.toFixed(1)}" y1="${padT}" x2="${nowX.toFixed(1)}" y2="${padT + plotH}" stroke="#38bdf8" stroke-opacity="0.35" stroke-dasharray="2 2"></line>
             <line x1="${nowX.toFixed(1)}" y1="${nowY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${drainEndY.toFixed(1)}" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="5 4"></line>
             <circle cx="${endX.toFixed(1)}" cy="${drainEndY.toFixed(1)}" r="3" fill="#38bdf8"></circle>
-            <text x="${((nowX + endX) / 2).toFixed(1)}" y="${Math.max(padT + 14, (nowY + drainEndY) / 2 - 4).toFixed(1)}" text-anchor="middle" fill="#38bdf8" font-size="8" font-weight="700" font-family="monospace">EST ${estHrsLeft}H</text>
+            <text x="${((nowX + endX) / 2).toFixed(1)}" y="${Math.max(padT + 14, (nowY + drainEndY) / 2 - 4).toFixed(1)}" text-anchor="middle" fill="#38bdf8" font-size="8" font-weight="700" font-family="monospace">EST ${reserveHoursTxt.toUpperCase()}</text>
           `;
           const rateHud = info.isSolar
             ? (Math.abs(netVoltDelta) >= 0.01 && Math.abs(pLast - pFirst) < 0.5
                 ? `${netVoltDelta >= 0 ? '+' : ''}${netVoltDelta.toFixed(2)}V // ${horizonLbl}`
                 : `${netPctHr >= 0 ? '+' : ''}${netPctHr.toFixed(1)}%/HR`)
-            : `-${drainRateHr.toFixed(1)}%/HR`;
+            : `-${est.effDrainPctHr.toFixed(1)}%/HR`;
           const curVLabel = info.volts != null ? `${info.volts.toFixed(2)}V` : '--V';
           const curPctLabel = info.pct != null ? `${info.pct}%` : '--%';
 
@@ -4397,10 +4490,10 @@
             ? (Math.abs(netVoltDelta) >= 0.01 && Math.abs(pLast - pFirst) < 0.5
                 ? `Voltage ${netVoltDelta >= 0 ? '+' : ''}${netVoltDelta.toFixed(2)}V (${netPctHr >= 0 ? '+' : ''}${netPctHr.toFixed(1)}%/hr eq)`
                 : `Net ${netPctHr >= 0 ? '+' : ''}${netPctHr.toFixed(1)}%/hr`)
-            : `Drain -${drainRateHr.toFixed(1)}%/hr`;
+            : `Drain -${est.effDrainPctHr.toFixed(1)}%/hr`;
           const peakSummaryTxt = info.isSolar
             ? `Peak ${peakV.toFixed(2)} V (Min ${minVHist.toFixed(2)} V)`
-            : `Est. ${estHrsLeft}h left`;
+            : `Est. ${reserveHoursTxt} left`;
           summaryHtml = `
             <div class="mm-pwr-legend-row">
               <span style="color:${accentHex};font-weight:700">${rateSummaryTxt}</span>
@@ -4420,7 +4513,7 @@
           const battLastY = coordsPct[coordsPct.length - 1][1];
           const battTail = info.isSolar
             ? `<polyline points="${nowX.toFixed(1)},${battLastY.toFixed(1)} ${endX.toFixed(1)},${battLastY.toFixed(1)}" fill="none" stroke="${accentHex}" stroke-width="2.2" stroke-dasharray="4 2"></polyline>`
-            : `<line x1="${nowX.toFixed(1)}" y1="${battLastY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${syPct(Math.max(0, pctVals[pctVals.length - 1] - 35)).toFixed(1)}" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="5 4"></line>`;
+            : `<line x1="${nowX.toFixed(1)}" y1="${battLastY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${syPct(Math.max(0, pctVals[pctVals.length - 1] - est.effDrainPctHr * 6)).toFixed(1)}" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="5 4"></line>`;
 
           const chPtsArr = [];
           const airPtsArr = [];
@@ -4506,7 +4599,7 @@
             </div>
             <div>
               <div class="nd-telem-lbl">Avg Draw</div>
-              <div class="nd-telem-val">${Math.round(info.drawMa)} mA</div>
+              <div class="nd-telem-val">${Math.round(est.effDrawMa)} mA</div>
             </div>
             <div>
               <div class="nd-telem-lbl">Reserve</div>
@@ -4535,7 +4628,7 @@
           <div class="mm-pwr-cap-box">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
               <label for="manualCapInput" class="nd-telem-lbl" style="color:var(--mm-text-dim)">Battery Pack Capacity (mAh)</label>
-              <span class="mm-mono" style="font-size:10px;color:#64748b">Default: ${info.defaultMah} mAh</span>
+              <span class="mm-mono" style="font-size:10px;color:#64748b">Stored: ${est.remMah.toLocaleString()} / ${est.capMah.toLocaleString()} mAh &middot; Default: ${info.defaultMah}</span>
             </div>
             <div class="mm-pwr-cap-row">
               <input id="manualCapInput" type="number" min="100" max="500000" step="50" value="${info.capMah}" class="mm-pwr-cap-input" />
@@ -7149,9 +7242,9 @@
               <button type="button" id="mmUpCloseX" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;padding:0 4px" title="Not Now">&times;</button>
             </div>
             <div class="mm-up-vers">
-              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.9.0</b></span>
+              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.9.1</b></span>
               <span style="color:#475569">&rarr;</span>
-              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.9.0</b></span>
+              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.9.1</b></span>
               <span id="mmUpDate" style="margin-left:auto;font-size:11px;color:#64748b"></span>
             </div>
             <div id="mmUpNotes" class="mm-up-notes"></div>
@@ -7182,7 +7275,7 @@
       function showUpdateModal(info) {
         const bd = ensureModal();
         document.getElementById('mmUpTitle').textContent = `MeshMaps ${info.latestVersion} Available`;
-        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.9.0';
+        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.9.1';
         document.getElementById('mmUpNewVer').textContent = info.latestVersion;
         document.getElementById('mmUpDate').textContent = info.publishedAt || '';
         document.getElementById('mmUpNotes').textContent = info.releaseNotes || `New tagged release ${info.latestVersion} is ready to pull and build.`;

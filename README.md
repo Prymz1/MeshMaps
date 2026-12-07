@@ -2,7 +2,7 @@
 
 MeshMaps is an offline-capable all-in-one topology mapper, **906.875 MHz 3D Terrain RF & Fresnel coverage engine**, **multi-radio switcher** (Bluetooth LE, USB Serial, and Wi-Fi/TCP), **Optimal KING Relay Site Planner**, and native **Tactical Client & Chat** for **Meshtastic** networks.
 
-📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.0`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
+📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.1`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
 
 [![License: UFL-3.8 Noncommercial](https://img.shields.io/badge/license-UFL--3.8%20Noncommercial-blue)](LICENSE) [![Scope: UFL-N-1a](https://img.shields.io/badge/scope-UFL--N--1a-informational)](LICENSE) [![SPDX: LicenseRef-UFL-3.8-N](https://img.shields.io/badge/SPDX-LicenseRef--UFL--3.8--N-lightgrey)](LICENSE)
 
@@ -19,6 +19,11 @@ Each platform is packaged independently so you never have to download binaries o
 | **🖥️ Windows / Linux / macOS Desktop**<br>*(Local Host BLE + Docker Stack)* | `git clone` or **Download ZIP** + `Start-MeshMaps.bat` / `start-meshmaps.sh` *(zero `.apk` binaries in Git)* | Source repo only | Bluetooth LE (Windows), USB Serial & Wi-Fi/TCP |
 
 ---
+
+## What's New in `v3.9.1`
+
+* **Node Power Tab mAh Runtime Scaling & Timeframe-Invariant Reserve:** Battery life (`Reserve` and `+6h` discharge projection) now separates radio average current draw from user-configured battery pack capacity (`remMah / effDrawMa`), so editing mAh scales runtime cleanly across both the Node popup card and `#mmPowerModal` (with live `Stored: X / Y mAh` readout), and switching chart zoom horizons (`6hrs`, `12hrs`, `24hrs`, `1 week`, `All time`) no longer shifts the estimated hours left.
+* **Self-Updater & Startup Polish:** Removed hardcoded container service names from `scripts/self_update.ps1` / `scripts/self_update.sh` (`--remove-orphans`), added monotonic TTL expiration (`6h` online / `5m` offline) in `bridge/updater.py`, and hardened TCP target validation in `bridge/meshweb_hub.py`.
 
 ## Highlights (`v3.9.0`)
 
