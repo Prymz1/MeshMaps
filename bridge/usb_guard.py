@@ -20,7 +20,8 @@ _RE_USB_FAIL = re.compile(r"Could not open USB .*?\((COM\d+|/dev/tty\w+)\)|Conne
 def _load_quarantine():
     if os.path.exists(_QUAR_PATH):
         try:
-            data = json.load(open(_QUAR_PATH, "r", encoding="utf-8"))
+            with open(_QUAR_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
             if isinstance(data, list):
                 with _q_lock:
                     _quarantined.update(str(x).upper() for x in data if x)
@@ -200,8 +201,21 @@ def wrap_http_handler(cls, main_mod):
         if body_bytes:
             self.wfile.write(body_bytes)
 
+    _MAX_UG_BODY = 262144
+
+    def _ug_send_err(h, code, msg_bytes):
+        h.close_connection = True
+        h.send_response(code)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(msg_bytes)))
+        h.send_header("X-Content-Type-Options", "nosniff")
+        h.end_headers()
+        h.wfile.write(msg_bytes)
+
     def do_GET(self):
         global _last_status_bytes
+        if str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            return _ug_send_err(self, 403, b'{"ok":false,"error":"Cross-site request blocked"}')
         p = urllib.parse.urlsplit(self.path).path
         if p == "/api/status":
             lk = getattr(main_mod, "lock", None)
@@ -212,7 +226,7 @@ def wrap_http_handler(cls, main_mod):
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(_last_status_bytes)))
                     self.send_header("Cache-Control", "no-store")
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     self.wfile.write(_last_status_bytes)
                     return
@@ -233,18 +247,36 @@ def wrap_http_handler(cls, main_mod):
         return orig_get(self)
 
     def do_POST(self):
+        if str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            return _ug_send_err(self, 403, b'{"ok":false,"error":"Cross-site request blocked"}')
+        ctype = str(self.headers.get("Content-Type") or "").strip().lower()
+        if bool(ctype) and ctype.startswith(("text/plain", "application/x-www-form-urlencoded", "multipart/form-data")):
+            return _ug_send_err(self, 415, b'{"ok":false,"error":"JSON Content-Type required"}')
         p = urllib.parse.urlsplit(self.path).path
         if p == "/api/connect":
-            ln = int(self.headers.get("Content-Length") or 0)
+            raw_cl = self.headers.get("Content-Length")
+            try:
+                ln = int(raw_cl or 0)
+            except (ValueError, TypeError):
+                ln = -1
+            if ln < 0:
+                return _ug_send_err(self, 400, b'{"ok":false,"error":"Invalid Content-Length"}')
+            if ln > _MAX_UG_BODY:
+                return _ug_send_err(self, 413, b'{"ok":false,"error":"Payload too large"}')
             raw_body = self.rfile.read(ln) if ln > 0 else b""
+            orig_rfile = self.rfile
             self.rfile = io.BytesIO(raw_body)
             try:
-                req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-                addr = str(req.get("address") or req.get("addr") or req.get("port") or "").strip().upper()
-                if re.match(r"^COM\d+$", addr) or addr.startswith("/DEV/TTY"):
-                    allow_manual_port(addr)
-            except Exception:
-                pass
+                try:
+                    req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    addr = str(req.get("address") or req.get("addr") or req.get("port") or "").strip().upper()
+                    if re.match(r"^COM\d+$", addr) or addr.startswith("/DEV/TTY"):
+                        allow_manual_port(addr)
+                except Exception:
+                    pass
+                return orig_post(self) if orig_post else None
+            finally:
+                self.rfile = orig_rfile
         return orig_post(self) if orig_post else None
 
     cls.do_GET = do_GET

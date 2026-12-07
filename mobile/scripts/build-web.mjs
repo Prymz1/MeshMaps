@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,52 +9,12 @@ const repoRoot = path.resolve(mobileRoot, "..");
 const uiSrc = path.resolve(repoRoot, "ui");
 const staticSrc = path.resolve(mobileRoot, "static");
 const wwwOut = path.resolve(mobileRoot, "www");
-const meshwebIndex = path.resolve(mobileRoot, "android", "app", "src", "main", "assets", "meshweb", "index.html");
-const stagePy = path.resolve(__dirname, "stage-meshtastic-web.py");
-const autoconnectSrc = path.resolve(repoRoot, "meshtastic-web", "meshmaps-autoconnect.js");
 
 function writeNormalizedLf(filePath, content) {
   const normalized = content.replace(/\r\n/g, "\n");
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, normalized, { encoding: "utf8" });
 }
-
-function ensureMeshwebAssetsStaged() {
-  let needsStage = !fs.existsSync(meshwebIndex);
-  if (!needsStage) {
-    const idxMtime = fs.statSync(meshwebIndex).mtimeMs;
-    if (
-      (fs.existsSync(stagePy) && fs.statSync(stagePy).mtimeMs > idxMtime) ||
-      (fs.existsSync(autoconnectSrc) && fs.statSync(autoconnectSrc).mtimeMs > idxMtime)
-    ) {
-      needsStage = true;
-    }
-  }
-  if (!needsStage) return;
-
-  const candidates = [
-    path.join(repoRoot, ".venv", "Scripts", "python.exe"),
-    process.platform === "win32" ? "python" : "python3",
-    "python",
-  ];
-  let pyCmd = "python";
-  for (const c of candidates) {
-    if (c.includes(path.sep) ? fs.existsSync(c) : true) {
-      const probe = spawnSync(c, ["--version"], { stdio: "ignore" });
-      if (probe.status === 0) {
-        pyCmd = c;
-        break;
-      }
-    }
-  }
-  console.log(`[build:web] Staging @meshtastic/web offline assets via ${pyCmd} ...`);
-  const res = spawnSync(pyCmd, [stagePy], { cwd: mobileRoot, stdio: "inherit" });
-  if (res.status !== 0 || !fs.existsSync(meshwebIndex)) {
-    throw new Error("[build:web] Failed to stage android/app/src/main/assets/meshweb/index.html");
-  }
-}
-
-ensureMeshwebAssetsStaged();
 
 function copyRecursive(src, dest) {
   if (!fs.existsSync(src)) return;

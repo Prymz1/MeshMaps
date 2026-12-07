@@ -4,17 +4,26 @@ import trace_history
 trace_history.install()
 # MESHMAPS_TOP_BLE_GUARD
 import os as _mm_os, sys as _mm_sys, time as _mm_time
+class _NullStream:
+    encoding = "utf-8"
+    def write(self, _data): return 0
+    def writelines(self, _lines): return None
+    def flush(self): return None
+    def isatty(self): return False
 if _mm_sys.stdout is None:
-    _mm_sys.stdout = open(_mm_os.devnull, "w", encoding="utf-8")
+    _mm_sys.stdout = _NullStream()
 if _mm_sys.stderr is None:
-    _mm_sys.stderr = open(_mm_os.devnull, "w", encoding="utf-8")
+    _mm_sys.stderr = _NullStream()
 
 _RUNTIME_MODE = _mm_os.environ.get("MESHMAPS_RUNTIME", "host")
-_HAS_BLE_ADAPTER = not (
-    _mm_sys.platform.startswith("linux")
-    and not _mm_os.path.exists("/var/run/dbus/system_bus_socket")
-    and not _mm_os.path.exists("/run/dbus/system_bus_socket")
+_IS_LINUX_HOST = _mm_sys.platform.startswith("linux")
+_DBUS_SOCKET_EXISTS = (
+    _mm_os.path.exists("/var/run/dbus/system_bus_socket")
+    or _mm_os.path.exists("/run/dbus/system_bus_socket")
 )
+_HAS_BLE_ADAPTER = not (_IS_LINUX_HOST and not _DBUS_SOCKET_EXISTS)
+_BLE_REASON = "" if _HAS_BLE_ADAPTER else "Linux D-Bus socket (/var/run/dbus/system_bus_socket) is not mounted in container"
+_LAST_SCAN_ERROR = ""
 BLE_ADAPTER = _mm_os.environ.get("MESHMAPS_BLE_ADAPTER", "").strip() or None
 _ALLOW_BLE_SCAN_UNTIL = 0.0
 
@@ -24,6 +33,8 @@ def _open_ble_window(sec=5.0):
 
 try:
     import inspect as _mm_inspect
+    import warnings as _mm_warnings
+    _mm_warnings.filterwarnings("ignore", message=".*'adapter' keyword argument is deprecated.*", category=DeprecationWarning)
     import bleak as _mm_bleak
     from bleak.backends.device import BLEDevice as _mm_BLEDevice
     _OrigBleakScanner = _mm_bleak.BleakScanner
@@ -73,40 +84,113 @@ try:
                 continue
         return None
 
+    async def _bluez_fallback_find_device(addr: str):
+        if not _IS_LINUX_HOST or not _DBUS_SOCKET_EXISTS:
+            return None
+        s = str(addr or "").strip().upper()
+        if len(s) != 17 or s.count(":") != 5:
+            return None
+        bus = None
+        try:
+            from dbus_fast import BusType
+            from dbus_fast.aio import MessageBus
+            bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+            intro = await bus.introspect("org.bluez", "/")
+            om = bus.get_proxy_object("org.bluez", "/", intro).get_interface("org.freedesktop.DBus.ObjectManager")
+            managed = await om.call_get_managed_objects()
+            pref_prefix = f"/org/bluez/{BLE_ADAPTER}/" if BLE_ADAPTER else ""
+            match_path = None
+            match_props = None
+            for path, ifaces in (managed or {}).items():
+                d_raw = ifaces.get("org.bluez.Device1") if isinstance(ifaces, dict) else None
+                if not d_raw:
+                    continue
+                unwrapped = {k: (v.value if hasattr(v, "value") else v) for k, v in d_raw.items()}
+                if str(unwrapped.get("Address") or "").strip().upper() == s:
+                    if pref_prefix and str(path).startswith(pref_prefix):
+                        match_path, match_props = path, unwrapped
+                        break
+                    if match_path is None:
+                        match_path, match_props = path, unwrapped
+            if not match_path:
+                return None
+            nm = str((match_props or {}).get("Name") or (match_props or {}).get("Alias") or s)
+            rssi_v = (match_props or {}).get("RSSI", -60)
+            details_obj = {"path": match_path, "props": match_props or {}}
+            sig_params = _mm_inspect.signature(_mm_BLEDevice.__init__).parameters
+            if "rssi" in sig_params:
+                return _mm_BLEDevice(s, nm, details_obj, rssi=int(rssi_v) if rssi_v is not None else -60)
+            return _mm_BLEDevice(s, nm, details_obj)
+        except Exception:
+            return None
+        finally:
+            if bus is not None:
+                try:
+                    bus.disconnect()
+                except Exception:
+                    pass
+
     class _WifiSafeBleScanner(_OrigBleakScanner):
         def __init__(self, *a, **kw):
-            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw:
+            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw and "bluez" not in kw:
                 kw["adapter"] = BLE_ADAPTER
             if _HAS_BLE_ADAPTER and _mm_time.time() <= _ALLOW_BLE_SCAN_UNTIL:
-                super().__init__(*a, **kw)
+                try:
+                    super().__init__(*a, **kw)
+                except Exception:
+                    if _mm_sys.platform.startswith("linux") and "adapter" in kw:
+                        kw2 = dict(kw)
+                        kw2.pop("adapter", None)
+                        super().__init__(*a, **kw2)
+                    else:
+                        raise
         @classmethod
         async def discover(cls, *a, **kw):
             if not _HAS_BLE_ADAPTER or _mm_time.time() > _ALLOW_BLE_SCAN_UNTIL:
                 return {} if kw.get("return_adv") else []
-            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw:
+            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw and "bluez" not in kw:
                 kw["adapter"] = BLE_ADAPTER
-            return await _OrigBleakScanner.discover(*a, **kw)
+            try:
+                return await _OrigBleakScanner.discover(*a, **kw)
+            except Exception:
+                if _mm_sys.platform.startswith("linux") and "adapter" in kw:
+                    kw2 = dict(kw)
+                    kw2.pop("adapter", None)
+                    return await _OrigBleakScanner.discover(*a, **kw2)
+                raise
         @classmethod
         async def find_device_by_address(cls, addr, *a, **kw):
             if not _HAS_BLE_ADAPTER or _mm_time.time() > _ALLOW_BLE_SCAN_UNTIL:
                 return None
-            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw:
+            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw and "bluez" not in kw:
                 kw["adapter"] = BLE_ADAPTER
-            found = await _OrigBleakScanner.find_device_by_address(addr, *a, **kw)
+            try:
+                found = await _OrigBleakScanner.find_device_by_address(addr, *a, **kw)
+            except Exception:
+                if _mm_sys.platform.startswith("linux") and "adapter" in kw:
+                    kw2 = dict(kw)
+                    kw2.pop("adapter", None)
+                    found = await _OrigBleakScanner.find_device_by_address(addr, *a, **kw2)
+                else:
+                    raise
             if found is not None:
                 return found
+            if _IS_LINUX_HOST:
+                return await _bluez_fallback_find_device(addr)
             return await _winrt_fallback_find_device(addr)
     _mm_bleak.BleakScanner = _WifiSafeBleScanner
 
     _OrigBleakClient = _mm_bleak.BleakClient
     class _AdapterBleakClient(_OrigBleakClient):
         def __init__(self, *a, **kw):
-            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw:
+            if _mm_sys.platform.startswith("linux") and BLE_ADAPTER and "adapter" not in kw and "bluez" not in kw:
                 kw["adapter"] = BLE_ADAPTER
             super().__init__(*a, **kw)
     _mm_bleak.BleakClient = _AdapterBleakClient
-except Exception:
-    pass
+except Exception as _bleak_imp_err:
+    if _HAS_BLE_ADAPTER and "_OrigBleakScanner" not in globals():
+        _HAS_BLE_ADAPTER = False
+        _BLE_REASON = f"Bleak BLE library unavailable: {_bleak_imp_err}"
 # END_MESHMAPS_TOP_BLE_GUARD
 import random
 import math
@@ -153,30 +237,37 @@ def _push_log_chunk(data):
 
 _seed_log_ring(_LOG_PATH)
 
+_LOG_FILE_LOCK = threading.Lock()
+
 class _Tee:
     def __init__(self, orig, path, capture=False):
         self._o = orig
+        self._path = path
         self._cap = capture
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        self._f = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
     def write(self, data):
         if self._cap:
             try:
                 _push_log_chunk(data)
             except Exception:
                 pass
-        for dst in (self._o, self._f):
+        try:
+            self._o.write(data)
+            self._o.flush()
+        except Exception:
+            pass
+        if data:
             try:
-                dst.write(data)
-                dst.flush()
+                with _LOG_FILE_LOCK:
+                    with open(self._path, "a", encoding="utf-8", errors="replace") as lf:
+                        lf.write(data)
             except Exception:
                 pass
     def flush(self):
-        for dst in (self._o, self._f):
-            try:
-                dst.flush()
-            except Exception:
-                pass
+        try:
+            self._o.flush()
+        except Exception:
+            pass
 
 sys.stdout = _Tee(sys.stdout, _LOG_PATH, capture=True)
 sys.stderr = _Tee(sys.stderr, _LOG_PATH, capture=True)
@@ -198,7 +289,7 @@ if os.name == "nt":
     ThreadingHTTPServer.server_bind = _mm_exclusive_server_bind
 import meshtastic.ble_interface as mb
 import meshtastic.serial_interface as ms
-from meshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2, storeforward_pb2, config_pb2
+from meshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2, storeforward_pb2, config_pb2, module_config_pb2, admin_pb2
 from meshtastic.util import findPorts
 
 try:
@@ -210,13 +301,63 @@ if "SerialInterface" in globals():
     _OrigSerialInterface = SerialInterface
     def SerialInterface(devPath=None, *args, **kwargs):
         s = str(devPath or "")
-        if TCPInterface is not None and (s.startswith("/dev/tcp/") or s.lower().startswith("tcp:")):
-            raw = s[9:] if s.startswith("/dev/tcp/") else s[4:]
+        if TCPInterface is not None and (s.lower().startswith("/dev/tcp/") or s.lower().startswith("tcp:")):
+            ok_tcp, err_tcp = _validate_tcp_target(s)
+            if not ok_tcp:
+                raise ValueError(err_tcp or "Unsafe TCP target rejected")
+            raw = s[9:] if s.lower().startswith("/dev/tcp/") else s[4:]
             hp = raw.rsplit(":", 1)
             host = hp[0]
             port = int(hp[1]) if len(hp) > 1 and hp[1].isdigit() else 4403
             return TCPInterface(hostname=host, portNumber=port)
         return _OrigSerialInterface(devPath=devPath, *args, **kwargs)
+
+MAX_HTTP_BODY_BYTES = 262144
+_BLOCKED_LOOPBACK_PORTS = {80, 443, 3000, 8080, 8451, 8460, 8513, 8651}
+_BLOCKED_INTERNAL_HOSTS = {"meshmaps-ui", "meshmaps-bridge", "meshmaps-rf", "meshmaps-tiles", "metadata.google.internal"}
+
+def _validate_tcp_target(addr_str):
+    s = str(addr_str or "").strip()
+    low = s.lower()
+    if low.startswith("/dev/tcp/"):
+        raw = s[9:]
+    elif low.startswith("tcp:"):
+        raw = s[4:]
+    else:
+        return True, ""
+    if not raw or any(c.isspace() for c in raw) or "://" in raw:
+        return False, "Invalid TCP address syntax"
+    if raw.startswith("["):
+        end_br = raw.find("]")
+        if end_br < 0:
+            return False, "Invalid bracketed IPv6 host"
+        host = raw[1:end_br].strip()
+        rest = raw[end_br + 1:]
+        if rest and not rest.startswith(":"):
+            return False, "Invalid TCP host/port"
+        port_s = rest[1:] if rest.startswith(":") else "4403"
+    elif ":" in raw:
+        host, port_s = raw.rsplit(":", 1)
+        host = host.strip()
+    else:
+        host, port_s = raw, "4403"
+    if not host or not port_s.isdigit():
+        return False, "Valid TCP host and numeric port required"
+    port = int(port_s)
+    if port < 1 or port > 65535:
+        return False, "TCP port out of range (1-65535)"
+    hlow = host.lower().rstrip(".")
+    if hlow in _BLOCKED_INTERNAL_HOSTS or hlow == "0.0.0.0":
+        return False, f"Blocked internal host: {host}"
+    if hlow.startswith("169.254.") or hlow.startswith("fe80:"):
+        return False, f"Blocked link-local/metadata host: {host}"
+    is_loop = hlow in ("localhost", "::1", "host.docker.internal") or hlow.startswith("127.")
+    if is_loop:
+        blocked = set(_BLOCKED_LOOPBACK_PORTS)
+        blocked.add(int(globals().get("HTTP_PORT", 8451)))
+        if port in blocked:
+            return False, f"Loopback HTTP/service port {port} blocked (use Meshtastic TCP port 4403)"
+    return True, ""
 
 NODES_OUT = os.path.join(_DATA_DIR, "mesh-nodes.json")
 GPS_OUT = os.path.join(_DATA_DIR, "local-gps.json")
@@ -234,7 +375,16 @@ _LAST_NODEDB_SYNC = {}
 NEIGHBOR_LINKS = {}
 _LATEST_MAP_STATE = {"updated": 0, "nodes": [], "localGps": {}}
 TRACES_FILE = os.path.join(UI_DIR, "mesh-traces.json")
-LIVE_PACKET_META = {}  # node_num_int -> {"hops": int, "relay": int, "ts": int}
+POWER_HISTORY_FILE = os.path.join(UI_DIR, "power-history.json")
+LIVE_PACKET_META = {}  # node_num_int -> {"hops": int, "relay": int, "snr": float|None, "rssi": int|None, "ts": int}
+POWER_METRICS_LIVE = {}  # node_num_int -> {"voltage": float|None, "solarV": float|None, "currentMa": float|None, "channelUtilization": float|None, "airUtilTx": float|None, "uptimeSeconds": int|None, "battery": int|None, "extPower": bool, "ts": int}
+ENV_METRICS_LIVE = {}  # node_num_int -> {"ts": int, "temperature": float|None, "relativeHumidity": float|None, "barometricPressure": float|None, "gasResistance": float|None, "iaq": int|None, "lux": float|None, "windSpeed": float|None, "windDirection": int|None, "voltage": float|None, "current": float|None}
+_PWR_LOCK = threading.Lock()
+_POWER_HISTORY_MAX = 96
+_POWER_HISTORY_DATA = {}  # radio_key -> { node_id_low -> [sample, ...] }
+_POWER_HISTORY_LOADED = False
+_POWER_HISTORY_DIRTY = False
+_POWER_HISTORY_LAST_FLUSH = 0.0
 
 ROLE_NAMES = {
     0: "CLIENT", 1: "CLIENT_MUTE", 2: "ROUTER", 3: "ROUTER_CLIENT",
@@ -288,7 +438,8 @@ class TraceStore:
     def _load(self):
         if os.path.exists(self.path):
             try:
-                d = json.load(open(self.path, encoding="utf-8"))
+                with open(self.path, "r", encoding="utf-8") as f:
+                    d = json.load(f)
                 if isinstance(d, dict) and isinstance(d.get("traces"), dict):
                     self.traces = {
                         k: v for k, v in d["traces"].items()
@@ -485,7 +636,9 @@ def norm_addr(addr, rtype="ble"):
     if not addr:
         return ""
     s = addr.strip()
-    return s.upper() if (rtype == "ble" or ":" in s) else s
+    if s.lower().startswith("/dev/tcp/") or s.lower().startswith("tcp:"):
+        return s
+    return s.upper() if (rtype == "ble" or (rtype != "usb" and ":" in s)) else s
 
 def write_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -503,10 +656,330 @@ def write_json(path, data):
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f)
 
+def _normalize_battery(raw_b):
+    if raw_b is None or isinstance(raw_b, bool):
+        return None, False
+    try:
+        val = int(round(float(raw_b)))
+    except Exception:
+        return None, False
+    if val < 0:
+        return None, False
+    return min(100, val), (val > 100)
+
+def _extract_power_metrics_fields(pm):
+    if pm is None:
+        return None, None, None
+    v_vals = []
+    i_vals = []
+    for ch_i in range(1, 9):
+        if isinstance(pm, dict):
+            vv = pm.get(f"ch{ch_i}Voltage", pm.get(f"ch{ch_i}_voltage"))
+            ii = pm.get(f"ch{ch_i}Current", pm.get(f"ch{ch_i}_current"))
+        else:
+            vf = f"ch{ch_i}_voltage"
+            cf = f"ch{ch_i}_current"
+            vv = getattr(pm, vf, None) if hasattr(pm, vf) else None
+            ii = getattr(pm, cf, None) if hasattr(pm, cf) else None
+            try:
+                if vv is not None and hasattr(pm, "HasField") and not pm.HasField(vf):
+                    vv = None
+            except Exception:
+                pass
+            try:
+                if ii is not None and hasattr(pm, "HasField") and not pm.HasField(cf):
+                    ii = None
+            except Exception:
+                pass
+        if isinstance(vv, (int, float)) and math.isfinite(vv) and vv > 0.5:
+            v_vals.append(float(vv))
+        if isinstance(ii, (int, float)) and math.isfinite(ii) and abs(ii) > 0.05:
+            i_vals.append(float(ii))
+    solar_v = next((round(v, 2) for v in v_vals if v >= 4.45), None)
+    batt_bus_v = next((round(v, 3) for v in v_vals if 2.7 <= v < 4.45), None)
+    current_ma = round(i_vals[0], 1) if i_vals else None
+    return solar_v, batt_bus_v, current_ma
+
+_ENV_METRIC_SPEC = (
+    ("temperature", "temperature", "float2"),
+    ("relative_humidity", "relativeHumidity", "float2"),
+    ("barometric_pressure", "barometricPressure", "float2"),
+    ("gas_resistance", "gasResistance", "float2"),
+    ("iaq", "iaq", "int"),
+    ("lux", "lux", "float2"),
+    ("wind_speed", "windSpeed", "float2"),
+    ("wind_direction", "windDirection", "int"),
+    ("voltage", "voltage", "float3"),
+    ("current", "current", "float3"),
+)
+
+def _normalize_public_key(val):
+    if val is None or val == "":
+        return None
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        raw_b = bytes(val)
+        return base64.b64encode(raw_b).decode("ascii") if raw_b else None
+    if isinstance(val, str):
+        s = val.strip()
+        return s or None
+    return None
+
+def _proto_has_field(msg, field_name):
+    if msg is None or not hasattr(msg, field_name):
+        return False
+    desc = getattr(msg, "DESCRIPTOR", None)
+    fields = getattr(desc, "fields_by_name", None) if desc is not None else None
+    fd = fields.get(field_name) if fields is not None else None
+    if fd is not None and getattr(fd, "has_presence", False):
+        try:
+            return bool(msg.HasField(field_name))
+        except ValueError:
+            pass
+    val = getattr(msg, field_name, None)
+    if val is None or isinstance(val, bool):
+        return False
+    return val != 0
+
+def _normalize_env_dict(raw):
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    out = {}
+    raw_ts = raw.get("ts")
+    if raw_ts is not None and not isinstance(raw_ts, bool):
+        try:
+            ts_v = int(raw_ts)
+            if ts_v > 0:
+                out["ts"] = ts_v
+        except Exception:
+            pass
+    for p_field, j_key, kind in _ENV_METRIC_SPEC:
+        val = raw.get(j_key) if j_key in raw else raw.get(p_field)
+        if val is None or isinstance(val, bool):
+            continue
+        if kind == "int":
+            try:
+                out[j_key] = int(val)
+            except Exception:
+                continue
+        else:
+            try:
+                fv = float(val)
+            except Exception:
+                continue
+            if not math.isfinite(fv):
+                continue
+            out[j_key] = round(fv, 3 if kind == "float3" else 2)
+    return out
+
+def _merge_env_metrics(prev_em, inc_em=None, live_em=None):
+    merged = _normalize_env_dict(prev_em)
+    inc_norm = _normalize_env_dict(inc_em)
+    live_norm = _normalize_env_dict(live_em)
+    inc_ts = int(inc_norm.get("ts") or 0)
+    live_ts = int(live_norm.get("ts") or 0)
+    if inc_ts > live_ts:
+        merged.update(live_norm)
+        merged.update(inc_norm)
+    else:
+        merged.update(inc_norm)
+        merged.update(live_norm)
+    has_metric = any(k != "ts" for k in merged)
+    return merged if has_metric else None
+
+def _sanitize_power_samples(arr):
+    valid = []
+    for idx, s in enumerate(arr or ()):
+        if not isinstance(s, dict):
+            continue
+        try:
+            ts_v = int(s.get("ts") or 0)
+        except Exception:
+            ts_v = 0
+        if ts_v <= 1500000000:
+            continue
+        valid.append((ts_v, idx, s))
+    valid.sort(key=lambda x: (x[0], x[1]))
+    dedup = []
+    for ts_v, _, s in valid:
+        v_raw = s.get("v")
+        pct_raw = s.get("pct")
+        if v_raw is None and pct_raw is None:
+            continue
+        clean_s = {
+            "ts": ts_v,
+            "pct": pct_raw,
+            "v": v_raw,
+            "chUtil": s.get("chUtil"),
+            "airUtilTx": s.get("airUtilTx"),
+            "currentMa": s.get("currentMa"),
+            "solarV": s.get("solarV"),
+            "extPower": bool(s.get("extPower")),
+        }
+        if dedup and ts_v <= dedup[-1]["ts"]:
+            prev = dedup[-1]
+            for fk in ("pct", "v", "chUtil", "airUtilTx", "currentMa", "solarV"):
+                if clean_s[fk] is not None:
+                    prev[fk] = clean_s[fk]
+            if clean_s["extPower"]:
+                prev["extPower"] = True
+        else:
+            dedup.append(clean_s)
+    if len(dedup) > _POWER_HISTORY_MAX:
+        dedup = dedup[-_POWER_HISTORY_MAX:]
+    return dedup
+
+def _load_power_history_locked():
+    global _POWER_HISTORY_LOADED, _POWER_HISTORY_DATA, _POWER_HISTORY_DIRTY
+    if _POWER_HISTORY_LOADED:
+        return
+    _POWER_HISTORY_LOADED = True
+    if os.path.exists(POWER_HISTORY_FILE):
+        try:
+            with open(POWER_HISTORY_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                clean = {}
+                repaired = False
+                for rkey, rmap in raw.items():
+                    if isinstance(rmap, dict):
+                        rk = str(rkey).strip().upper() or "GLOBAL"
+                        rmap_clean = {}
+                        for nid, arr in rmap.items():
+                            if isinstance(arr, list):
+                                san = _sanitize_power_samples(arr)
+                                if len(san) != len(arr):
+                                    repaired = True
+                                rmap_clean[str(nid).strip().lower()] = san
+                        clean[rk] = rmap_clean
+                _POWER_HISTORY_DATA = clean
+                if repaired:
+                    _POWER_HISTORY_DIRTY = True
+        except Exception:
+            _POWER_HISTORY_DATA = {}
+
+def _flush_power_history(force=False):
+    global _POWER_HISTORY_DIRTY, _POWER_HISTORY_LAST_FLUSH
+    with _PWR_LOCK:
+        _load_power_history_locked()
+        if not _POWER_HISTORY_DIRTY:
+            return
+        now = time.time()
+        if not force and (now - _POWER_HISTORY_LAST_FLUSH) < 10.0:
+            return
+        snap = json.loads(json.dumps(_POWER_HISTORY_DATA))
+        _POWER_HISTORY_DIRTY = False
+        _POWER_HISTORY_LAST_FLUSH = now
+    try:
+        write_json(POWER_HISTORY_FILE, snap)
+    except Exception:
+        pass
+
+def _record_power_sample(radio_key, node_id, raw_ts, pct=None, v=None, ch_util=None, air_util=None, current_ma=None, solar_v=None, ext_power=False):
+    global _POWER_HISTORY_DIRTY
+    if not node_id:
+        return
+    if pct is None and v is None:
+        return
+    id_low = str(node_id).strip().lower()
+    rk = str(radio_key or "GLOBAL").strip().upper() or "GLOBAL"
+    now_i = int(time.time())
+    ts_i = int(raw_ts) if (raw_ts and 1500000000 < int(raw_ts) <= now_i + 300) else now_i
+    v_clean = round(float(v), 3) if (isinstance(v, (int, float)) and math.isfinite(v) and 1.0 < v < 24.0) else None
+    pct_clean = max(0, min(100, int(round(float(pct))))) if (isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(pct)) else None
+    ch_clean = round(float(ch_util), 1) if (isinstance(ch_util, (int, float)) and math.isfinite(ch_util)) else None
+    air_clean = round(float(air_util), 2) if (isinstance(air_util, (int, float)) and math.isfinite(air_util)) else None
+    cur_clean = round(float(current_ma), 1) if (isinstance(current_ma, (int, float)) and math.isfinite(current_ma)) else None
+    sol_clean = round(float(solar_v), 2) if (isinstance(solar_v, (int, float)) and math.isfinite(solar_v)) else None
+    ext_b = bool(ext_power or (v_clean is not None and v_clean >= 4.21) or (sol_clean is not None and sol_clean >= 4.45))
+
+    with _PWR_LOCK:
+        _load_power_history_locked()
+        rmap = _POWER_HISTORY_DATA.setdefault(rk, {})
+        arr = rmap.setdefault(id_low, [])
+        if arr:
+            prev = arr[-1]
+            prev_ts = int(prev.get("ts") or 0)
+            dt = ts_i - prev_ts
+            d_pct = abs((pct_clean if pct_clean is not None else (prev.get("pct") or 0)) - (prev.get("pct") if prev.get("pct") is not None else (pct_clean or 0)))
+            d_v = abs((v_clean if v_clean is not None else (prev.get("v") or 0.0)) - (prev.get("v") if prev.get("v") is not None else (v_clean or 0.0)))
+            meaningful_delta = (d_pct >= 1) or (d_v >= 0.015) or (bool(prev.get("extPower")) != ext_b)
+            if dt <= 0:
+                if meaningful_delta and now_i > prev_ts + 15:
+                    ts_i = now_i
+                    dt = ts_i - prev_ts
+                else:
+                    changed_p = False
+                    if pct_clean is not None and prev.get("pct") != pct_clean:
+                        prev["pct"] = pct_clean; changed_p = True
+                    if v_clean is not None and prev.get("v") != v_clean:
+                        prev["v"] = v_clean; changed_p = True
+                    if ch_clean is not None and prev.get("chUtil") != ch_clean:
+                        prev["chUtil"] = ch_clean; changed_p = True
+                    if air_clean is not None and prev.get("airUtilTx") != air_clean:
+                        prev["airUtilTx"] = air_clean; changed_p = True
+                    if cur_clean is not None and prev.get("currentMa") != cur_clean:
+                        prev["currentMa"] = cur_clean; changed_p = True
+                    if sol_clean is not None and prev.get("solarV") != sol_clean:
+                        prev["solarV"] = sol_clean; changed_p = True
+                    if bool(prev.get("extPower")) != ext_b:
+                        prev["extPower"] = ext_b; changed_p = True
+                    if changed_p:
+                        _POWER_HISTORY_DIRTY = True
+                    return
+            elif dt < 300 and not meaningful_delta:
+                changed_p = False
+                if pct_clean is not None and prev.get("pct") != pct_clean:
+                    prev["pct"] = pct_clean; changed_p = True
+                if v_clean is not None and prev.get("v") != v_clean:
+                    prev["v"] = v_clean; changed_p = True
+                if ch_clean is not None and prev.get("chUtil") != ch_clean:
+                    prev["chUtil"] = ch_clean; changed_p = True
+                if air_clean is not None and prev.get("airUtilTx") != air_clean:
+                    prev["airUtilTx"] = air_clean; changed_p = True
+                if cur_clean is not None and prev.get("currentMa") != cur_clean:
+                    prev["currentMa"] = cur_clean; changed_p = True
+                if sol_clean is not None and prev.get("solarV") != sol_clean:
+                    prev["solarV"] = sol_clean; changed_p = True
+                if bool(prev.get("extPower")) != ext_b:
+                    prev["extPower"] = ext_b; changed_p = True
+                if changed_p:
+                    _POWER_HISTORY_DIRTY = True
+                return
+        arr.append({
+            "ts": ts_i,
+            "pct": pct_clean,
+            "v": v_clean,
+            "chUtil": ch_clean,
+            "airUtilTx": air_clean,
+            "currentMa": cur_clean,
+            "solarV": sol_clean,
+            "extPower": ext_b,
+        })
+        if len(arr) > _POWER_HISTORY_MAX:
+            del arr[:-_POWER_HISTORY_MAX]
+        _POWER_HISTORY_DIRTY = True
+
+def _get_power_history_for_node(radio_key, node_id):
+    if not node_id:
+        return []
+    id_low = str(node_id).strip().lower()
+    rk = str(radio_key or "").strip().upper()
+    with _PWR_LOCK:
+        _load_power_history_locked()
+        if rk and rk in _POWER_HISTORY_DATA and id_low in _POWER_HISTORY_DATA[rk]:
+            return list(_POWER_HISTORY_DATA[rk][id_low])
+        if "GLOBAL" in _POWER_HISTORY_DATA and id_low in _POWER_HISTORY_DATA["GLOBAL"]:
+            return list(_POWER_HISTORY_DATA["GLOBAL"][id_low])
+        for rmap in _POWER_HISTORY_DATA.values():
+            if id_low in rmap and rmap[id_low]:
+                return list(rmap[id_low])
+    return []
+
 def load_state():
     if os.path.exists(STATE_FILE):
         try:
-            d = json.load(open(STATE_FILE, encoding="utf-8"))
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
             if d.get("mode") == "disconnected":
                 return "disconnected", None
             pref = d.get("preferred") or (d.get("target") or {}).get("address")
@@ -521,7 +994,8 @@ def save_state(m, pref):
 def load_known():
     if os.path.exists(KNOWN_FILE):
         try:
-            d = json.load(open(KNOWN_FILE, encoding="utf-8"))
+            with open(KNOWN_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
             if isinstance(d, list):
                 out = []
                 for x in d:
@@ -575,7 +1049,8 @@ class RadioCacheStore:
         if not os.path.exists(self.path):
             return
         try:
-            raw = json.load(open(self.path, encoding="utf-8"))
+            with open(self.path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
             if isinstance(raw, dict):
                 for ad, e in raw.items():
                     if isinstance(e, dict):
@@ -716,7 +1191,7 @@ class RadioCacheStore:
         return True
 
     def record_outgoing_toradio(self, addr, to_radio, my_num=None):
-        """Captures text messages sent from Meshtastic Web so refresh doesn't wipe your own sent messages."""
+        """Persist outgoing text messages so refresh doesn't wipe your own sent messages."""
         if not to_radio or not to_radio.HasField("packet"):
             return
         mp = to_radio.packet
@@ -743,9 +1218,15 @@ class RadioCacheStore:
                 fr.packet.rx_time = int(time.time())
             if not fr.packet.id:
                 fr.packet.id = int(time.time() * 1000) & 0xFFFFFFFF
+            sent_ids = e.setdefault("sent_ids", [])
+            pid_u32 = int(fr.packet.id) & 0xFFFFFFFF
+            if pid_u32 and pid_u32 not in sent_ids:
+                sent_ids.append(pid_u32)
+                if len(sent_ids) > 500:
+                    del sent_ids[:-500]
             self._append_msg_locked(e, fr.packet.id, fr.SerializeToString())
 
-    def _update_node_from_packet_locked(self, e, mp):
+    def _update_node_from_packet_locked(self, e, mp, addr=None):
         sender = getattr(mp, "from", 0)
         if not sender or not mp.HasField("decoded"):
             return
@@ -783,9 +1264,99 @@ class RadioCacheStore:
         elif port == portnums_pb2.PortNum.TELEMETRY_APP:
             tel = telemetry_pb2.Telemetry()
             tel.ParseFromString(payload)
+            sender_i = int(sender)
+            live_pm = dict(POWER_METRICS_LIVE.get(sender_i) or {})
+            rx_ts = int(mp.rx_time) if mp.rx_time else int(time.time())
+            pm_changed = False
+            env_changed = False
             if tel.HasField("device_metrics"):
-                fr_node.node_info.device_metrics.CopyFrom(tel.device_metrics)
-                changed = True
+                dm = tel.device_metrics
+                fr_node.node_info.device_metrics.CopyFrom(dm)
+                pm_changed = True
+                if dm.HasField("battery_level"):
+                    b_val, b_ext = _normalize_battery(dm.battery_level)
+                    if b_val is not None:
+                        live_pm["battery"] = b_val
+                        live_pm["extPower"] = bool(live_pm.get("extPower") or b_ext)
+                if dm.HasField("voltage") and dm.voltage > 0:
+                    live_pm["voltage"] = round(float(dm.voltage), 3)
+                if dm.HasField("channel_utilization"):
+                    live_pm["channelUtilization"] = round(float(dm.channel_utilization), 1)
+                if dm.HasField("air_util_tx"):
+                    live_pm["airUtilTx"] = round(float(dm.air_util_tx), 2)
+                if dm.HasField("uptime_seconds"):
+                    live_pm["uptimeSeconds"] = int(dm.uptime_seconds)
+            if tel.HasField("power_metrics"):
+                solar_v, batt_bus_v, current_ma = _extract_power_metrics_fields(tel.power_metrics)
+                if solar_v is not None:
+                    live_pm["solarV"] = solar_v
+                    live_pm["extPower"] = True
+                if batt_bus_v is not None and not live_pm.get("voltage"):
+                    live_pm["voltage"] = batt_bus_v
+                if current_ma is not None:
+                    live_pm["currentMa"] = current_ma
+                pm_changed = True
+            if tel.HasField("environment_metrics"):
+                em = tel.environment_metrics
+                env_rec = dict(ENV_METRICS_LIVE.get(sender_i) or {})
+                em_desc = getattr(em, "DESCRIPTOR", None)
+                em_fields = getattr(em_desc, "fields_by_name", {}) if em_desc is not None else {}
+                got_env_field = False
+                for p_field, j_key, kind in _ENV_METRIC_SPEC:
+                    if not hasattr(em, p_field):
+                        continue
+                    fd = em_fields.get(p_field)
+                    has_pres = bool(getattr(fd, "has_presence", False)) if fd is not None else False
+                    if has_pres:
+                        try:
+                            if not em.HasField(p_field):
+                                continue
+                        except ValueError:
+                            pass
+                    val = getattr(em, p_field, None)
+                    if val is None or isinstance(val, bool):
+                        continue
+                    if kind == "int":
+                        try:
+                            iv = int(val)
+                        except Exception:
+                            continue
+                        if not has_pres and iv == 0:
+                            continue
+                        env_rec[j_key] = iv
+                        got_env_field = True
+                    else:
+                        try:
+                            fv = float(val)
+                        except Exception:
+                            continue
+                        if not math.isfinite(fv):
+                            continue
+                        if not has_pres and fv == 0.0:
+                            continue
+                        env_rec[j_key] = round(fv, 3 if kind == "float3" else 2)
+                        got_env_field = True
+                if got_env_field:
+                    env_rec["ts"] = rx_ts
+                    ENV_METRICS_LIVE[sender_i] = env_rec
+                    env_changed = True
+            changed = pm_changed or env_changed
+            if pm_changed:
+                live_pm["ts"] = rx_ts
+                POWER_METRICS_LIVE[sender_i] = live_pm
+                nid_s = fr_node.node_info.user.id or f"!{sender_i:08x}"
+                _record_power_sample(
+                    addr or active_addr or "GLOBAL",
+                    nid_s,
+                    rx_ts,
+                    pct=live_pm.get("battery"),
+                    v=live_pm.get("voltage"),
+                    ch_util=live_pm.get("channelUtilization"),
+                    air_util=live_pm.get("airUtilTx"),
+                    current_ma=live_pm.get("currentMa"),
+                    solar_v=live_pm.get("solarV"),
+                    ext_power=bool(live_pm.get("extPower")),
+                )
 
         if changed:
             if mp.rx_time:
@@ -825,10 +1396,15 @@ class RadioCacheStore:
                 r_byte = int(getattr(mp, "relay_node", 0) or 0)
                 calc_hops = (h_start - h_lim) if (h_start > 0 and h_start >= h_lim) else None
                 prev_m = LIVE_PACKET_META.get(sender_num, {})
+                try:
+                    rx_rssi = int(getattr(mp, "rx_rssi", 0) or 0)
+                except Exception:
+                    rx_rssi = 0
                 LIVE_PACKET_META[sender_num] = {
                     "hops": calc_hops if calc_hops is not None else prev_m.get("hops"),
                     "relay": r_byte if r_byte else prev_m.get("relay"),
                     "snr": round(float(mp.rx_snr), 2) if mp.rx_snr else prev_m.get("snr"),
+                    "rssi": rx_rssi if rx_rssi != 0 else prev_m.get("rssi"),
                     "ts": now_pkt,
                 }
                 if hasattr(self, "_touch_node_from_packet_locked"):
@@ -864,12 +1440,14 @@ class RadioCacheStore:
                                 syn_fr = mesh_pb2.FromRadio()
                                 syn_fr.packet.CopyFrom(mp)
                                 rr_val = int(getattr(sf, "rr", 0) or 0)
-                                bcast_enum = int(getattr(storeforward_pb2.StoreAndForward.RequestResponse, "ROUTER_TEXT_BROADCAST", 8))
+                                bcast_enum = int(getattr(storeforward_pb2.StoreAndForward.RequestResponse, "ROUTER_TEXT_BROADCAST", 9))
                                 if rr_val == bcast_enum or int(getattr(mp, "to", 0) or 0) == 0xFFFFFFFF:
                                     syn_fr.packet.to = 0xFFFFFFFF
                                 syn_fr.packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
                                 syn_fr.packet.decoded.payload = bytes(sf.text)
                                 rx_t = int(mp.rx_time) if mp.rx_time else now_pkt
+                                if rx_t < 1577836800 or rx_t > now_pkt + 86400:
+                                    rx_t = now_pkt
                                 syn_fr.packet.rx_time = rx_t
                                 syn_bytes = syn_fr.SerializeToString()
                                 added_sf = self._append_msg_locked(e, mp.id, syn_bytes, rx_ts=rx_t)
@@ -935,7 +1513,7 @@ class RadioCacheStore:
                             pass
                     else:
                         try:
-                            self._update_node_from_packet_locked(e, mp)
+                            self._update_node_from_packet_locked(e, mp, addr=ad)
                         except Exception:
                             pass
             return fr, True
@@ -991,7 +1569,9 @@ class RadioCacheStore:
         ext_gps = {}  # num_int -> (lat_i, lon_i, alt_or_None)
         if os.path.exists(NODES_OUT):
             try:
-                for n in json.load(open(NODES_OUT, encoding="utf-8")).get("nodes", []):
+                with open(NODES_OUT, "r", encoding="utf-8") as f:
+                    ext_nodes_list = json.load(f).get("nodes", [])
+                for n in ext_nodes_list:
                     lat, lon = n.get("lat"), n.get("lon")
                     if lat is None or lon is None:
                         continue
@@ -1118,56 +1698,12 @@ class RadioCacheStore:
                 pass
         return loaded
 
-    def build_web_config_burst(self, addr, want_id):
-        self.enrich_positions_from_sources()
-        with self._lock:
-            e = self.data.get(norm_addr(addr))
-            if not e or not e.get("complete") or not e.get("my_info") or not e.get("configs"):
-                return None
-            seq_b64 = [e["my_info"]]
-            if e.get("metadata"):
-                seq_b64.append(e["metadata"])
-            seq_b64.extend((e.get("configs") or {}).values())
-            seq_b64.extend((e.get("modules") or {}).values())
-            for k in sorted((e.get("channels") or {}).keys(), key=lambda x: int(x) if x.isdigit() else 99):
-                seq_b64.append(e["channels"][k])
-            if want_id != NODELESS_CONFIG_ID:
-                seq_b64.extend((e.get("nodes") or {}).values())
-            msg_b64s = [m["b64"] for m in (e.get("messages") or []) if m.get("b64")]
-        frames = []
-        pkt_id = 1
-        for b64 in seq_b64:
-            try:
-                fr = mesh_pb2.FromRadio()
-                fr.ParseFromString(base64.b64decode(b64))
-                fr.id = pkt_id
-                pkt_id += 1
-                frames.append(fr.SerializeToString())
-            except Exception:
-                pass
-        done = mesh_pb2.FromRadio()
-        done.id = pkt_id
-        pkt_id += 1
-        done.config_complete_id = want_id
-        frames.append(done.SerializeToString())
-        # Replay cached chat history right after config_complete_id so Meshtastic Web restores chats!
-        for mb64 in msg_b64s:
-            try:
-                mfr = mesh_pb2.FromRadio()
-                mfr.ParseFromString(base64.b64decode(mb64))
-                mfr.id = pkt_id
-                pkt_id += 1
-                frames.append(mfr.SerializeToString())
-            except Exception:
-                pass
-        return frames
 
 CACHE = RadioCacheStore(CACHE_FILE)
 
 lock = threading.RLock()
 ble_hw_lock = threading.Lock()
 manager_wake = threading.Event()
-from_q = collections.deque(maxlen=4000)
 
 sessions = {}
 manually_dropped = set()
@@ -1177,7 +1713,19 @@ mode, preferred_addr = load_state()
 manual_request_addr = None
 cancel_epoch = 0
 last_scan = []
-st = {"mode": mode, "ble_available": bool(_HAS_BLE_ADAPTER), "ble_adapter": BLE_ADAPTER or "default", "runtime": _RUNTIME_MODE, "connected": False, "status": "Starting...", "node": None, "held_count": 0, "stats": {}}
+st = {
+    "mode": mode,
+    "ble_available": bool(_HAS_BLE_ADAPTER),
+    "ble_adapter": BLE_ADAPTER or "default",
+    "ble_reason": _BLE_REASON,
+    "last_scan_error": _LAST_SCAN_ERROR,
+    "runtime": _RUNTIME_MODE,
+    "connected": False,
+    "status": "Starting...",
+    "node": None,
+    "held_count": 0,
+    "stats": {},
+}
 
 def _radio_summary(addr, sess):
     iface = sess["iface"]
@@ -1186,6 +1734,10 @@ def _radio_summary(addr, sess):
     db_count = len(nodes_dict)
     live_gps = 0
     batt = None
+    ext_pwr = False
+    volt = None
+    ch_util = None
+    air_util = None
     sats = None
     my_num = (iface.getMyNodeInfo() or {}).get("num") if hasattr(iface, "getMyNodeInfo") else None
     for num, n in list(nodes_dict.items()):
@@ -1194,8 +1746,23 @@ def _radio_summary(addr, sess):
             live_gps += 1
         if my_num and num == my_num:
             dm = (n or {}).get("deviceMetrics") or {}
-            batt = dm.get("batteryLevel")
+            batt, ext_pwr = _normalize_battery(dm.get("batteryLevel"))
+            volt = dm.get("voltage")
+            ch_util = dm.get("channelUtilization")
+            air_util = dm.get("airUtilTx")
             sats = pos.get("satsInView")
+    if my_num and my_num in POWER_METRICS_LIVE:
+        lpm = POWER_METRICS_LIVE.get(my_num) or {}
+        if batt is None and lpm.get("battery") is not None:
+            batt = lpm.get("battery")
+        if not ext_pwr and lpm.get("extPower"):
+            ext_pwr = True
+        if volt is None and lpm.get("voltage") is not None:
+            volt = lpm.get("voltage")
+        if ch_util is None and lpm.get("channelUtilization") is not None:
+            ch_util = lpm.get("channelUtilization")
+        if air_util is None and lpm.get("airUtilTx") is not None:
+            air_util = lpm.get("airUtilTx")
     cs = CACHE.summary(addr)
     return {
         "address": addr,
@@ -1205,6 +1772,10 @@ def _radio_summary(addr, sess):
         "radioDb": db_count,
         "liveGps": live_gps,
         "battery": batt,
+        "extPower": bool(ext_pwr),
+        "voltage": round(float(volt), 3) if isinstance(volt, (int, float)) else None,
+        "chUtil": round(float(ch_util), 1) if isinstance(ch_util, (int, float)) else None,
+        "airUtilTx": round(float(air_util), 2) if isinstance(air_util, (int, float)) else None,
         "sats": sats,
         "fastCached": cs["cached"],
     }
@@ -1305,7 +1876,32 @@ def build_ui_payload():
             })
         saved_list.sort(key=lambda x: (0 if x["state"] in ("active", "standby") else 1, x["name"]))
 
-        return dict(st, connected_radios=connected_list, available_radios=avail_list, saved_radios=saved_list)
+        st["ble_available"] = bool(_HAS_BLE_ADAPTER)
+        st["ble_adapter"] = BLE_ADAPTER or "default"
+        st["ble_reason"] = _BLE_REASON
+        st["last_scan_error"] = _LAST_SCAN_ERROR
+        active_sum = next((c for c in connected_list if c.get("role") == "active"), None)
+        stats_snap = st.get("stats") or {}
+        local_gps_snap = _LATEST_MAP_STATE.get("localGps") or {}
+        local_telem = None
+        if active_sum:
+            sats_val = active_sum.get("sats")
+            if sats_val is None:
+                sats_val = local_gps_snap.get("satsInView") if local_gps_snap.get("satsInView") is not None else stats_snap.get("localSats")
+            live_val = stats_snap.get("live2h")
+            if live_val is None:
+                live_val = _LATEST_MAP_STATE.get("live2hCount")
+            local_telem = {
+                "satsInView": sats_val,
+                "battery": active_sum.get("battery"),
+                "voltage": active_sum.get("voltage"),
+                "extPower": bool(active_sum.get("extPower")),
+                "chUtil": active_sum.get("chUtil"),
+                "airUtilTx": active_sum.get("airUtilTx"),
+                "liveNodes": live_val,
+                "totalNodes": active_sum.get("radioDb"),
+            }
+        return dict(st, connected_radios=connected_list, available_radios=avail_list, saved_radios=saved_list, syncing=dict(syncing), localTelemetry=local_telem)
 
 def _dispose_ble_client(c):
     if c is None:
@@ -1314,6 +1910,25 @@ def _dispose_ble_client(c):
         c.disconnect()
     except Exception:
         pass
+    if _IS_LINUX_HOST:
+        lp = getattr(c, "_eventLoop", None)
+        if lp is not None and not lp.is_closed():
+            async def _cleanup_bluez_mgr():
+                try:
+                    from bleak.backends.bluezdbus import manager as _bmgr
+                    cur_lp = asyncio.get_running_loop()
+                    mgr = getattr(_bmgr, "_global_instances", {}).pop(cur_lp, None)
+                    if mgr is not None:
+                        mbus = getattr(mgr, "_bus", None)
+                        if mbus is not None:
+                            mbus.disconnect()
+                            await asyncio.sleep(0.05)
+                except Exception:
+                    pass
+            try:
+                asyncio.run_coroutine_threadsafe(_cleanup_bluez_mgr(), lp).result(timeout=1.5)
+            except Exception:
+                pass
     try:
         c.close()
     except Exception:
@@ -1323,6 +1938,7 @@ def safe_close_iface(iface):
     if iface is None:
         return
     try:
+        iface._aborted_by_user = True
         iface._closing = True
         iface._want_receive = False
         ht = getattr(iface, "heartbeatTimer", None)
@@ -1384,7 +2000,8 @@ def _load_rolling_ble_cache():
     if _DISCOVERED_BLE_CACHE or not os.path.exists(_SCAN_CACHE_FILE):
         return
     try:
-        raw = json.load(open(_SCAN_CACHE_FILE, "r", encoding="utf-8"))
+        with open(_SCAN_CACHE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
         now = time.time()
         if isinstance(raw, dict):
             for mac, info in raw.items():
@@ -1522,8 +2139,10 @@ async def _winrt_enrich_and_connected(seen_records: dict, trusted_macs: set):
 
 
 def _ble_discover_map(timeout=6.0, force=False, usb_seed=None, known_map=None, trusted_macs=None):
-    global _LAST_BLE_SCAN_TS, _ALLOW_BLE_SCAN_UNTIL, last_scan
+    global _LAST_BLE_SCAN_TS, _ALLOW_BLE_SCAN_UNTIL, last_scan, _LAST_SCAN_ERROR
     if not _HAS_BLE_ADAPTER:
+        if force:
+            print(f"[{ts()}] [SCAN] BLE scan skipped: {_BLE_REASON or 'BLE adapter unavailable'}", flush=True)
         return {}
     try:
         import ble_pin_pair as _bpp_scan
@@ -1612,9 +2231,9 @@ def _ble_discover_map(timeout=6.0, force=False, usb_seed=None, known_map=None, t
                                 })
                         last_scan = cur_list
 
-        if orig_scanner is not None:
+        async def _run_bleak_scanner(use_adapter=True):
             scan_kw = {"detection_callback": _on_adv, "scanning_mode": "active"}
-            if sys.platform.startswith("linux") and BLE_ADAPTER:
+            if use_adapter and sys.platform.startswith("linux") and BLE_ADAPTER:
                 scan_kw["adapter"] = BLE_ADAPTER
             try:
                 scanner = orig_scanner(**scan_kw)
@@ -1625,7 +2244,20 @@ def _ble_discover_map(timeout=6.0, force=False, usb_seed=None, known_map=None, t
             try:
                 await asyncio.sleep(eff_timeout)
             finally:
-                await scanner.stop()
+                try:
+                    await scanner.stop()
+                except Exception:
+                    pass
+
+        if orig_scanner is not None:
+            try:
+                await _run_bleak_scanner(use_adapter=True)
+            except Exception as ad_err:
+                if sys.platform.startswith("linux") and BLE_ADAPTER:
+                    print(f"[{ts()}] [SCAN] BLE adapter '{BLE_ADAPTER}' scan failed ({ad_err}); retrying default adapter...", flush=True)
+                    await _run_bleak_scanner(use_adapter=False)
+                else:
+                    raise
         else:
             for d in mb.BLEInterface.scan():
                 _on_adv(d, None)
@@ -1635,15 +2267,17 @@ def _ble_discover_map(timeout=6.0, force=False, usb_seed=None, known_map=None, t
     try:
         asyncio.set_event_loop(loop)
         loop.run_until_complete(_stream_scan())
+        _LAST_SCAN_ERROR = ""
         mesh_hits = [ad for ad, r in seen_records.items() if r["is_mesh"] and not r["ignored"]]
         if force or mesh_hits:
             hit_desc = ", ".join(
                 f"{seen_records[a]['name'] or known_map.get(a) or a} ({a}{', OS-link' if seen_records[a]['os_connected'] else ''})"
                 for a in mesh_hits
             ) or "none in this window"
-            print(f"[{ts()}] [SCAN] BLE scan ({eff_timeout:.1f}s): {len(mesh_hits)} Meshtastic node(s) [{hit_desc}] ({len(seen_records)} BLE total)", flush=True)
+            print(f"[{ts()}] [SCAN] BLE scan ({eff_timeout:.1f}s, adapter={BLE_ADAPTER or 'default'}): {len(mesh_hits)} Meshtastic node(s) [{hit_desc}] ({len(seen_records)} BLE total)", flush=True)
     except Exception as e:
-        print(f"[{ts()}] [SCAN] BLE scan warning: {e}", flush=True)
+        _LAST_SCAN_ERROR = str(e)
+        print(f"[{ts()}] [SCAN] BLE scan failed (adapter={BLE_ADAPTER or 'default'}): {e}", flush=True)
     finally:
         _BLE_SCAN_ACTIVE.clear()
         try:
@@ -1718,7 +2352,7 @@ def scan_all(timeout=6.0, force=False):
         key=lambda kv: (-(kv[1].get("rssi") or -99), kv[0]),
     ):
         _cnm = str(info.get("name") or "")
-        if (ad not in trusted_macs) and (_IGNORE_BLE_NAME_RE.search(_cnm) or _cnm.startswith("Meshtastic (")):
+        if (ad not in trusted_macs) and _IGNORE_BLE_NAME_RE.search(_cnm):
             _DISCOVERED_BLE_CACHE.pop(ad, None)
             continue
         seen_t = float(info.get("seen_ts") or 0)
@@ -1754,7 +2388,8 @@ def _load_valid_client_gps():
     if not os.path.exists(CLIENT_GPS_FILE):
         return None
     try:
-        d = json.load(open(CLIENT_GPS_FILE, "r", encoding="utf-8"))
+        with open(CLIENT_GPS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
         lat = d.get("lat")
         lon = d.get("lon")
         if lat is None or lon is None:
@@ -1768,17 +2403,91 @@ def _load_valid_client_gps():
     except Exception:
         return None
 
-def dump_maps(iface):
+def _collect_nodes_merged(iface=None, include_without_gps=False):
     now_i = int(time.time())
     merged = {}
-    if os.path.exists(NODES_OUT):
+    radio_key = active_addr or preferred_addr or "GLOBAL"
+    if not include_without_gps and os.path.exists(NODES_OUT):
         try:
-            for o in json.load(open(NODES_OUT, encoding="utf-8")).get("nodes", []):
+            with open(NODES_OUT, "r", encoding="utf-8") as f:
+                disk_nodes = json.load(f).get("nodes", [])
+            for o in disk_nodes:
                 if o.get("id"):
                     o["isLocalActive"] = False
                     merged[o["id"]] = o
         except Exception:
             pass
+
+    def _merge_power_fields(prev_d, num_i, nid_s, dm_batt_raw=None, dm_volt=None, dm_ch=None, dm_air=None, dm_up=None, pm_obj=None, last_h=None, prefer_live=False):
+        lpm = POWER_METRICS_LIVE.get(num_i) or {}
+        lpm_ts = int(lpm.get("ts") or 0)
+        prev_ts = int(prev_d.get("_pwr_ts") or prev_d.get("lastHeard") or 0)
+        inc_ts = int(last_h or 0)
+        lpm_freshest = lpm_ts > 0 and lpm_ts >= max(prev_ts, inc_ts) - 5
+        inc_wins = prefer_live or (prev_d.get("battery") is None and prev_d.get("voltage") is None) or (inc_ts >= prev_ts)
+
+        batt_norm, ext_from_b = _normalize_battery(dm_batt_raw)
+        if lpm_freshest and lpm.get("battery") is not None:
+            batt_norm = lpm.get("battery")
+        elif not inc_wins and prev_d.get("battery") is not None:
+            batt_norm = prev_d.get("battery")
+        elif batt_norm is None:
+            batt_norm = lpm.get("battery") if lpm.get("battery") is not None else prev_d.get("battery")
+
+        volt_inc = round(float(dm_volt), 3) if isinstance(dm_volt, (int, float)) and math.isfinite(dm_volt) and dm_volt > 0.5 else None
+        if lpm_freshest and lpm.get("voltage") is not None:
+            volt_v = lpm.get("voltage")
+        elif not inc_wins and prev_d.get("voltage") is not None:
+            volt_v = prev_d.get("voltage")
+        elif volt_inc is not None:
+            volt_v = volt_inc
+        elif lpm.get("voltage") is not None:
+            volt_v = lpm.get("voltage")
+        else:
+            volt_v = prev_d.get("voltage")
+
+        ch_inc = round(float(dm_ch), 1) if isinstance(dm_ch, (int, float)) and math.isfinite(dm_ch) else None
+        ch_u = (
+            lpm.get("channelUtilization")
+            if (lpm_freshest and lpm.get("channelUtilization") is not None)
+            else (prev_d.get("channelUtilization") if (not inc_wins and prev_d.get("channelUtilization") is not None) else (ch_inc if ch_inc is not None else (lpm.get("channelUtilization") if lpm.get("channelUtilization") is not None else prev_d.get("channelUtilization"))))
+        )
+        air_inc = round(float(dm_air), 2) if isinstance(dm_air, (int, float)) and math.isfinite(dm_air) else None
+        air_u = (
+            lpm.get("airUtilTx")
+            if (lpm_freshest and lpm.get("airUtilTx") is not None)
+            else (prev_d.get("airUtilTx") if (not inc_wins and prev_d.get("airUtilTx") is not None) else (air_inc if air_inc is not None else (lpm.get("airUtilTx") if lpm.get("airUtilTx") is not None else prev_d.get("airUtilTx"))))
+        )
+        up_s = int(dm_up) if isinstance(dm_up, (int, float)) and dm_up >= 0 else (
+            lpm.get("uptimeSeconds") if lpm.get("uptimeSeconds") is not None else prev_d.get("uptimeSeconds")
+        )
+
+        pm_solar, pm_batt_bus, pm_cur = _extract_power_metrics_fields(pm_obj)
+        solar_v = pm_solar if pm_solar is not None else (lpm.get("solarV") if lpm.get("solarV") is not None else prev_d.get("solarV"))
+        if volt_v is None and pm_batt_bus is not None:
+            volt_v = pm_batt_bus
+        cur_ma = pm_cur if pm_cur is not None else (lpm.get("currentMa") if lpm.get("currentMa") is not None else prev_d.get("currentMa"))
+        ext_pwr = bool(
+            ext_from_b
+            or lpm.get("extPower")
+            or prev_d.get("extPower")
+            or (volt_v is not None and volt_v >= 4.21)
+            or (solar_v is not None and solar_v >= 4.45)
+        )
+
+        return {
+            "_pwr_ts": max(prev_ts, inc_ts, lpm_ts),
+            "battery": batt_norm,
+            "voltage": volt_v,
+            "channelUtilization": ch_u,
+            "chUtil": ch_u,
+            "airUtilTx": air_u,
+            "uptimeSeconds": up_s,
+            "currentMa": cur_ma,
+            "solarV": solar_v,
+            "extPower": ext_pwr,
+            "powerHistory": prev_d.get("powerHistory"),
+        }
 
     try:
         with CACHE._lock:
@@ -1790,46 +2499,84 @@ def dump_maps(iface):
                     fr.ParseFromString(base64.b64decode(b64))
                     ni = fr.node_info
                     pos = ni.position
-                    if not (pos.latitude_i or pos.longitude_i):
-                        continue
-                    lat, lon = pos.latitude_i * 1e-7, pos.longitude_i * 1e-7
-                    if lat == 0.0 and lon == 0.0:
+                    has_pos = bool(pos.latitude_i or pos.longitude_i)
+                    lat, lon = (pos.latitude_i * 1e-7, pos.longitude_i * 1e-7) if has_pos else (None, None)
+                    if has_pos and lat == 0.0 and lon == 0.0:
+                        has_pos = False
+                        lat, lon = None, None
+                    if not has_pos and not include_without_gps:
                         continue
                     num_i = int(ni.num)
                     nid = ni.user.id or f"!{num_i:08x}"
                     prev = merged.get(nid, {})
                     pmeta = LIVE_PACKET_META.get(num_i, {})
                     lh = _best_lh(now_i, prev.get("lastHeard"), ni.last_heard, pmeta.get("ts"))
-                    h_away = pmeta.get("hops") if pmeta.get("hops") is not None else (int(ni.hops_away) if getattr(ni, "hops_away", 0) else prev.get("hopsAway"))
+                    h_away = pmeta.get("hops") if pmeta.get("hops") is not None else (int(ni.hops_away) if _proto_has_field(ni, "hops_away") else prev.get("hopsAway"))
+                    alt_v = int(pos.altitude) if (_proto_has_field(pos, "altitude") and (has_pos or pos.altitude != 0)) else prev.get("alt")
                     snr_v = pmeta.get("snr") if pmeta.get("snr") is not None else (round(float(ni.snr), 2) if ni.snr else prev.get("snr"))
+                    rssi_v = pmeta.get("rssi") if pmeta.get("rssi") is not None else prev.get("rssi")
                     sname = (ni.user.short_name or prev.get("shortName") or nid[-4:]).strip()
-                    merged[nid] = {
+                    has_usr = ni.HasField("user")
+                    pub_k = _normalize_public_key(getattr(ni.user, "public_key", b"")) if has_usr else None
+                    if not pub_k:
+                        pub_k = prev.get("publicKey")
+                    sv_raw = getattr(pos, "sats_in_view", 0) or 0
+                    sats_v = int(sv_raw) if sv_raw > 0 else prev.get("satsInView")
+                    pb_raw = getattr(pos, "precision_bits", 0) or 0
+                    prec_v = int(pb_raw) if pb_raw > 0 else prev.get("precisionBits")
+                    is_lic = bool((bool(getattr(ni.user, "is_licensed", False)) if has_usr else False) or prev.get("isLicensed"))
+                    is_unmsg = bool((bool(getattr(ni.user, "is_unmessagable", False)) if has_usr else False) or prev.get("isUnmessagable"))
+                    is_fav = bool(getattr(ni, "is_favorite", False) or prev.get("isFavorite"))
+                    via_mqtt = bool(getattr(ni, "via_mqtt", False) or prev.get("viaMqtt"))
+                    is_ign = bool(getattr(ni, "is_ignored", False) or prev.get("isIgnored"))
+                    is_kmv = bool(getattr(ni, "is_key_manually_verified", False) or prev.get("isKeyManuallyVerified"))
+                    env_v = _merge_env_metrics(prev.get("environmentMetrics"), None, ENV_METRICS_LIVE.get(num_i))
+                    dm_obj = ni.device_metrics if ni.HasField("device_metrics") else None
+                    dm_batt = int(dm_obj.battery_level) if (dm_obj is not None and dm_obj.HasField("battery_level")) else None
+                    dm_volt = float(dm_obj.voltage) if (dm_obj is not None and dm_obj.HasField("voltage")) else None
+                    dm_ch = float(dm_obj.channel_utilization) if (dm_obj is not None and dm_obj.HasField("channel_utilization")) else None
+                    dm_air = float(dm_obj.air_util_tx) if (dm_obj is not None and dm_obj.HasField("air_util_tx")) else None
+                    dm_up = int(dm_obj.uptime_seconds) if (dm_obj is not None and dm_obj.HasField("uptime_seconds")) else None
+                    pwr_fields = _merge_power_fields(prev, num_i, nid, dm_batt, dm_volt, dm_ch, dm_air, dm_up, None, lh)
+                    node_rec = {
                         "id": nid,
                         "num": num_i,
                         "name": ni.user.long_name or sname or prev.get("name") or nid,
                         "shortName": sname,
-                        "lat": round(lat, 6),
-                        "lon": round(lon, 6),
-                        "alt": pos.altitude if pos.altitude else prev.get("alt"),
-                        "battery": ni.device_metrics.battery_level if ni.device_metrics.battery_level else prev.get("battery"),
+                        "lat": round(lat, 6) if has_pos else prev.get("lat"),
+                        "lon": round(lon, 6) if has_pos else prev.get("lon"),
+                        "alt": alt_v,
                         "snr": snr_v,
+                        "rssi": rssi_v,
                         "lastHeard": lh,
                         "hopsAway": h_away,
                         "relayNode": pmeta.get("relay") or prev.get("relayNode"),
-                        "role": decode_role_name(ni.user.role) if ni.HasField("user") else (prev.get("role") or "CLIENT"),
+                        "role": decode_role_name(ni.user.role) if has_usr else (prev.get("role") or "CLIENT"),
                         "hwModel": decode_hw_name(ni.user.hw_model) or prev.get("hwModel"),
+                        "publicKey": pub_k,
+                        "isLicensed": is_lic,
+                        "isUnmessagable": is_unmsg,
+                        "satsInView": sats_v,
+                        "precisionBits": prec_v,
+                        "isFavorite": is_fav,
+                        "viaMqtt": via_mqtt,
+                        "isIgnored": is_ign,
+                        "isKeyManuallyVerified": is_kmv,
+                        "environmentMetrics": env_v,
                         "isLocalActive": False,
                         "source": "Meshtastic",
                     }
+                    node_rec.update(pwr_fields)
+                    merged[nid] = node_rec
                 except Exception:
                     pass
     except Exception:
         pass
 
-    my_num = (iface.getMyNodeInfo() or {}).get("num")
+    my_num = (iface.getMyNodeInfo() or {}).get("num") if (iface is not None and hasattr(iface, "getMyNodeInfo")) else None
     local_dev_role = None
     try:
-        lc = getattr(getattr(iface, "localNode", None), "localConfig", None)
+        lc = getattr(getattr(iface, "localNode", None), "localConfig", None) if iface is not None else None
         if lc and hasattr(lc, "device"):
             local_dev_role = decode_role_name(lc.device.role)
     except Exception:
@@ -1838,13 +2585,18 @@ def dump_maps(iface):
     gps = {"updated": now_i, "nodeNum": my_num, "hasFix": False, "lat": None, "lon": None, "alt": None, "satsInView": None, "fixQuality": None}
 
     with lock:
-        peer_ifaces = [s["iface"] for s in sessions.values() if s["iface"] is not iface]
-        live_ifaces = peer_ifaces + [iface]
+        if iface is not None:
+            peer_ifaces = [s["iface"] for s in sessions.values() if s["iface"] is not iface]
+            live_ifaces = peer_ifaces + [iface]
+        else:
+            live_ifaces = [s["iface"] for s in sessions.values()]
     seen_nums = set()
     live = 0
     for lif in live_ifaces:
         is_primary = (lif is iface)
         lif_my = (lif.getMyNodeInfo() or {}).get("num") if hasattr(lif, "getMyNodeInfo") else None
+        if my_num is None and lif_my is not None:
+            my_num = lif_my
         lif_role = None
         try:
             llc = getattr(getattr(lif, "localNode", None), "localConfig", None)
@@ -1854,6 +2606,8 @@ def dump_maps(iface):
             pass
         for num_k, n in list((getattr(lif, "nodesByNum", None) or {}).items()):
             pos, u, dev = n.get("position") or {}, n.get("user") or {}, n.get("deviceMetrics") or {}
+            pm_dict = n.get("powerMetrics") or {}
+            env_dict = n.get("environmentMetrics") or n.get("environment_metrics") or {}
             num = n.get("num") or num_k
             seen_nums.add(num)
             lat = pos.get("latitude") if pos.get("latitude") is not None else (pos["latitudeI"] * 1e-7 if pos.get("latitudeI") is not None else None)
@@ -1863,20 +2617,19 @@ def dump_maps(iface):
             if is_primary and num == my_num:
                 gps.update({"name": u.get("longName") or u.get("shortName") or "Local Node", "shortName": u.get("shortName"), "hasFix": bool(ok and (sats is None or sats > 0)), "lat": lat if ok else None, "lon": lon if ok else None, "alt": pos.get("altitude"), "satsInView": sats, "fixQuality": pos.get("fixQuality")})
             nid = u.get("id") or (f"!{num:08x}" if isinstance(num, int) else "")
-            if not ok and nid in merged:
+            if not ok and nid in merged and merged[nid].get("lat") is not None and merged[nid].get("lon") is not None:
                 lat, lon, ok = merged[nid]["lat"], merged[nid]["lon"], True
-            if ok and nid:
-                if is_primary:
+            if nid and (ok or include_without_gps):
+                if ok and is_primary:
                     live += 1
                 prev = merged.get(nid, {})
-                pmeta = LIVE_PACKET_META.get(num, {}) if isinstance(num, int) else {}
+                num_i = int(num) if isinstance(num, int) else (prev.get("num") or 0)
+                pmeta = LIVE_PACKET_META.get(num_i, {}) if num_i else {}
                 raw_hops = n.get("hopsAway")
-                if num == my_num and is_primary:
+                if num == my_num and (is_primary or iface is None):
                     hops_val = 0
                 elif pmeta.get("hops") is not None and pmeta.get("ts", 0) >= (n.get("lastHeard") or 0):
                     hops_val = int(pmeta["hops"])
-                elif is_primary and raw_hops is not None:
-                    hops_val = int(raw_hops)
                 elif raw_hops is not None:
                     hops_val = int(raw_hops)
                 else:
@@ -1884,53 +2637,126 @@ def dump_maps(iface):
 
                 lh = now_i if (num == lif_my) else _best_lh(now_i, prev.get("lastHeard"), n.get("lastHeard"), pmeta.get("ts"))
                 snr_v = pmeta.get("snr") if pmeta.get("snr") is not None else (round(float(n["snr"]), 2) if n.get("snr") is not None else prev.get("snr"))
+                raw_n_rssi = n.get("rssi")
+                if pmeta.get("rssi") is not None:
+                    rssi_v = pmeta.get("rssi")
+                elif raw_n_rssi is not None and not isinstance(raw_n_rssi, bool) and int(raw_n_rssi) != 0:
+                    rssi_v = int(raw_n_rssi)
+                else:
+                    rssi_v = prev.get("rssi")
                 role_str = (lif_role if (num == lif_my and lif_role) else None) or (decode_role_name(u.get("role")) if u.get("role") is not None else prev.get("role")) or "CLIENT"
                 sname = (u.get("shortName") or prev.get("shortName") or nid[-4:]).strip()
-                merged[nid] = {
+                pub_k = _normalize_public_key(u.get("publicKey")) or prev.get("publicKey")
+                sats_v = int(sats) if (isinstance(sats, (int, float)) and not isinstance(sats, bool) and int(sats) > 0) else prev.get("satsInView")
+                pb_raw = pos.get("precisionBits")
+                prec_v = int(pb_raw) if (isinstance(pb_raw, (int, float)) and not isinstance(pb_raw, bool) and int(pb_raw) > 0) else prev.get("precisionBits")
+                if is_primary:
+                    is_fav = bool(n["isFavorite"]) if "isFavorite" in n else bool(prev.get("isFavorite"))
+                    is_ign = bool(n["isIgnored"]) if "isIgnored" in n else bool(prev.get("isIgnored"))
+                    via_mqtt = bool(n["viaMqtt"]) if "viaMqtt" in n else bool(prev.get("viaMqtt"))
+                    is_kmv = bool(n["isKeyManuallyVerified"]) if "isKeyManuallyVerified" in n else bool(prev.get("isKeyManuallyVerified"))
+                    is_lic = bool(u["isLicensed"]) if "isLicensed" in u else bool(prev.get("isLicensed"))
+                    is_unmsg = bool(u["isUnmessagable"]) if "isUnmessagable" in u else bool(prev.get("isUnmessagable"))
+                else:
+                    is_fav = bool(n.get("isFavorite") or prev.get("isFavorite"))
+                    is_ign = bool(n.get("isIgnored") or prev.get("isIgnored"))
+                    via_mqtt = bool(n.get("viaMqtt") or prev.get("viaMqtt"))
+                    is_kmv = bool(n.get("isKeyManuallyVerified") or prev.get("isKeyManuallyVerified"))
+                    is_lic = bool(u.get("isLicensed") or prev.get("isLicensed"))
+                    is_unmsg = bool(u.get("isUnmessagable") or prev.get("isUnmessagable"))
+                env_v = _merge_env_metrics(prev.get("environmentMetrics"), env_dict, ENV_METRICS_LIVE.get(num_i))
+                pwr_fields = _merge_power_fields(
+                    prev,
+                    num_i,
+                    nid,
+                    dev.get("batteryLevel"),
+                    dev.get("voltage"),
+                    dev.get("channelUtilization"),
+                    dev.get("airUtilTx"),
+                    dev.get("uptimeSeconds"),
+                    pm_dict,
+                    lh,
+                    prefer_live=is_primary,
+                )
+                node_rec = {
                     "id": nid,
                     "num": int(num) if isinstance(num, int) else prev.get("num"),
                     "name": u.get("longName") or sname or prev.get("name") or "Meshtastic Node",
                     "shortName": sname,
-                    "lat": round(float(lat), 6),
-                    "lon": round(float(lon), 6),
+                    "lat": round(float(lat), 6) if ok else prev.get("lat"),
+                    "lon": round(float(lon), 6) if ok else prev.get("lon"),
                     "alt": pos.get("altitude") if pos.get("altitude") is not None else prev.get("alt"),
-                    "battery": dev.get("batteryLevel") if dev.get("batteryLevel") is not None else prev.get("battery"),
                     "snr": snr_v,
+                    "rssi": rssi_v,
                     "lastHeard": lh,
                     "hopsAway": hops_val,
                     "relayNode": pmeta.get("relay") or n.get("relayNode") or prev.get("relayNode"),
                     "role": role_str,
                     "hwModel": decode_hw_name(u.get("hwModel")) or prev.get("hwModel"),
-                    "isLocalActive": bool(num == my_num),
+                    "publicKey": pub_k,
+                    "isLicensed": is_lic,
+                    "isUnmessagable": is_unmsg,
+                    "satsInView": sats_v,
+                    "precisionBits": prec_v,
+                    "isFavorite": is_fav,
+                    "viaMqtt": via_mqtt,
+                    "isIgnored": is_ign,
+                    "isKeyManuallyVerified": is_kmv,
+                    "environmentMetrics": env_v,
+                    "isLocalActive": bool(my_num and num == my_num),
                     "source": "Meshtastic",
                 }
+                node_rec.update(pwr_fields)
+                merged[nid] = node_rec
 
     act_id = f"!{my_num:08x}" if isinstance(my_num, int) else None
     if act_id and act_id not in merged:
         cgps = _load_valid_client_gps()
-        if cgps:
-            fb_lat, fb_lon = cgps
+        if cgps or include_without_gps:
+            fb_lat, fb_lon = cgps if cgps else (None, None)
             sname_fb = (gps.get("shortName") or act_id[-4:]).strip()
+            my_num_i = int(my_num)
+            my_pmeta = LIVE_PACKET_META.get(my_num_i, {})
             merged[act_id] = {
                 "id": act_id,
-                "num": int(my_num),
+                "num": my_num_i,
                 "name": gps.get("name") or sname_fb or act_id,
                 "shortName": sname_fb,
                 "lat": fb_lat,
                 "lon": fb_lon,
                 "alt": None,
+                "satsInView": gps.get("satsInView"),
+                "precisionBits": None,
                 "battery": None,
-                "snr": None,
+                "voltage": None,
+                "channelUtilization": None,
+                "chUtil": None,
+                "airUtilTx": None,
+                "uptimeSeconds": None,
+                "currentMa": None,
+                "solarV": None,
+                "extPower": False,
+                "powerHistory": _get_power_history_for_node(radio_key, act_id) or None,
+                "environmentMetrics": _merge_env_metrics(None, None, ENV_METRICS_LIVE.get(my_num_i)),
+                "snr": my_pmeta.get("snr"),
+                "rssi": my_pmeta.get("rssi"),
                 "lastHeard": now_i,
                 "hopsAway": 0,
                 "relayNode": None,
                 "role": local_dev_role or "CLIENT",
                 "hwModel": None,
+                "publicKey": None,
+                "isLicensed": False,
+                "isUnmessagable": False,
+                "isFavorite": False,
+                "viaMqtt": False,
+                "isIgnored": False,
+                "isKeyManuallyVerified": False,
                 "isLocalActive": True,
-                "gpsFallback": True,
-                "source": "DeviceGPS",
+                "gpsFallback": bool(cgps),
+                "source": "DeviceGPS" if cgps else "Meshtastic",
             }
-            if gps.get("lat") is None or gps.get("lon") is None:
+            if cgps and (gps.get("lat") is None or gps.get("lon") is None):
                 gps["lat"] = fb_lat
                 gps["lon"] = fb_lon
                 gps["approxFallback"] = True
@@ -1941,21 +2767,81 @@ def dump_maps(iface):
         if local_dev_role:
             merged[act_id]["role"] = local_dev_role
 
+    for nid_s, rec in merged.items():
+        pwr_ts = rec.pop("_pwr_ts", None) or rec.get("lastHeard") or now_i
+        if rec.get("battery") is not None or rec.get("voltage") is not None:
+            _record_power_sample(
+                radio_key,
+                nid_s,
+                pwr_ts,
+                pct=rec.get("battery"),
+                v=rec.get("voltage"),
+                ch_util=rec.get("chUtil"),
+                air_util=rec.get("airUtilTx"),
+                current_ma=rec.get("currentMa"),
+                solar_v=rec.get("solarV"),
+                ext_power=rec.get("extPower"),
+            )
+        phist = _get_power_history_for_node(radio_key, nid_s)
+        if phist:
+            rec["powerHistory"] = phist
+
+    _flush_power_history(force=False)
+    return merged, gps, my_num, act_id, seen_nums, live, now_i
+
+def dump_maps(iface):
+    merged, gps, my_num, act_id, seen_nums, live, now_i = _collect_nodes_merged(iface, include_without_gps=False)
     out = list(merged.values())
     live_2h = sum(1 for x in out if x.get("isLocalActive") or (x.get("lastHeard") and (now_i - x["lastHeard"]) <= 7200))
     payload_obj = {"updated": now_i, "activeNodeNum": my_num, "activeNodeId": act_id, "live2hCount": live_2h, "nodes": out}
     if out:
         write_json(NODES_OUT, payload_obj)
     write_json(GPS_OUT, gps)
+    _flush_power_history(force=True)
     with lock:
         _LATEST_MAP_STATE.update(payload_obj, localGps=gps)
         st["stats"] = {"radioDb": len(seen_nums), "liveGps": live, "mapTotal": len(out), "live2h": live_2h, "localSats": gps["satsInView"]}
     print(f"[{time.strftime('%H:%M:%S')}] Radio DB={len(seen_nums)} | Live(2h)={live_2h}/{len(out)} | Local sats={gps['satsInView']}", flush=True)
 
+def build_all_nodes_payload():
+    with lock:
+        act_s = sessions.get(active_addr)
+        iface = act_s["iface"] if (act_s and _iface_alive(act_s["iface"])) else None
+    merged, _, my_num, act_id, _, _, now_i = _collect_nodes_merged(iface, include_without_gps=True)
+    nodes_out = list(merged.values())
+    nodes_out.sort(key=lambda x: (0 if x.get("isLocalActive") else 1, -(x.get("lastHeard") or 0)))
+    return {
+        "ok": True,
+        "updated": now_i,
+        "activeNodeNum": my_num,
+        "activeNodeId": act_id,
+        "count": len(nodes_out),
+        "nodes": nodes_out,
+    }
+
+_BLE_AUTH_ERR_TOKENS = (
+    "insufficient authentication",
+    "insufficient encryption",
+    "not paired",
+    "notpermitted",
+    "not permitted",
+    "notauthorized",
+    "not authorized",
+    "authenticationfailed",
+    "authentication failed",
+)
+
+
+def _is_ble_auth_error(err) -> bool:
+    err_low = str(err or "").lower()
+    return any(tok in err_low for tok in _BLE_AUTH_ERR_TOKENS)
+
+
 class CleanBLE(mb.BLEInterface):
     _gatt_io_lock = threading.Lock()
 
     def __init__(self, address, label=None, epoch_snap=0, allow_scan=True, *args, **kwargs):
+        self._aborted_by_user = False
         self._closing = False
         self._gatt_ready = threading.Event()
         self._wake_rx = threading.Event()
@@ -2020,7 +2906,7 @@ class CleanBLE(mb.BLEInterface):
             return False
 
     def _cancelled(self):
-        return self._closing or (cancel_epoch != self._epoch) or (mode == "disconnected")
+        return getattr(self, "_aborted_by_user", False) or (cancel_epoch != self._epoch) or (mode == "disconnected")
 
     def _startConfig(self):
         if self._use_fast_cache:
@@ -2059,8 +2945,7 @@ class CleanBLE(mb.BLEInterface):
             self._wake_rx.set()
         except Exception as e:
             if not getattr(self, "_closing", False):
-                err_low = str(e).lower()
-                if "insufficient authentication" in err_low or "insufficient encryption" in err_low:
+                if _is_ble_auth_error(e):
                     try:
                         import ble_pin_pair as _bpp_af
                         _bpp_af.mark_auth_failed(self._addr)
@@ -2091,7 +2976,6 @@ class CleanBLE(mb.BLEInterface):
                     popped = sessions.pop(self._addr, None)
                 _refresh_status_locked()
                 if active_addr and active_addr != prev_act and active_addr in sessions:
-                    from_q.clear()
                     print(f"[{ts()}] [SWITCH] Auto-promoted standby radio: {sessions[active_addr]['info']['name']} ({active_addr})", flush=True)
             if popped:
                 safe_close_iface(popped["iface"])
@@ -2182,7 +3066,6 @@ class CleanBLE(mb.BLEInterface):
                 if syncing["addr"] == self._addr:
                     syncing["packets"] = self._rx_count
                     _refresh_status_locked()
-            # Do NOT push to from_q while !connected: CACHE already captured it and build_web_config_burst replays it cleanly once.
             if self._rx_count % 20 == 0:
                 print(f"[{ts()}] [BLE] Syncing {self._label}... ({self._rx_count} packets)", flush=True)
         else:
@@ -2197,14 +3080,6 @@ class CleanBLE(mb.BLEInterface):
                 if variant == "node_info":
                     return super()._handleFromRadio(b)
                 return
-            if variant != "config_complete_id":
-                if variant == "packet" and fr is not None and fr.packet.HasField("decoded") and fr.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
-                    if not getattr(self, "_last_ingest_added_msg", True):
-                        return super()._handleFromRadio(b)
-                out_bytes = fr.SerializeToString() if (variant == "packet" and fr is not None) else raw_bytes
-                with lock:
-                    if active_addr == self._addr:
-                        from_q.append(out_bytes)
         return super()._handleFromRadio(b)
 
     def connect(self, address=None):
@@ -2235,10 +3110,17 @@ class CleanBLE(mb.BLEInterface):
             except Exception as e:
                 _dispose_ble_client(c)
                 last_err = e
+                if _is_ble_auth_error(e):
+                    try:
+                        import ble_pin_pair as _bpp_af
+                        _bpp_af.mark_auth_failed(self._addr)
+                    except Exception:
+                        pass
+                    raise
                 if self._cancelled():
                     raise InterruptedError("Switched")
                 if attempt == 1 and "not found" in str(e).lower() and self._allow_scan:
-                    print(f"[{ts()}] [BLE] {self._label} not in Windows BLE cache; brief 4.5s scan...", flush=True)
+                    print(f"[{ts()}] [BLE] {self._label} not in BLE cache; brief 4.5s scan...", flush=True)
                     _ble_discover_map(timeout=4.5, force=True)
                     if WIFI_SAFE_BLE:
                         time.sleep(1.2)
@@ -2380,7 +3262,8 @@ class AutoTraceRunner:
             nodes = list(_LATEST_MAP_STATE.get("nodes") or [])
         if not nodes and os.path.exists(NODES_OUT):
             try:
-                nodes = json.load(open(NODES_OUT, encoding="utf-8")).get("nodes", [])
+                with open(NODES_OUT, "r", encoding="utf-8") as f:
+                    nodes = json.load(f).get("nodes", [])
             except Exception:
                 nodes = []
         o_id = f"!{int(my_num):08x}"
@@ -2648,6 +3531,40 @@ def request_radio_history(iface, label="radio", window_min=1440, max_msgs=100):
         print(f"[{ts()}] [HISTORY] S&F request skipped on {label}: {e}", flush=True)
         return False
 
+_LAST_HISTORY_SYNC = {}
+
+
+def _should_sync_history_on_connect(iface, addr, min_age_sec=900.0):
+    ad_norm = norm_addr(addr)
+    lc = getattr(iface, "localNode", None)
+    mc = getattr(lc, "moduleConfig", None) if lc else None
+    sf_local = bool(mc and getattr(getattr(mc, "store_forward", None), "enabled", False))
+    msg_cnt = CACHE.summary(ad_norm).get("messages", 0)
+    last_sync = float(_LAST_HISTORY_SYNC.get(ad_norm, 0.0) or 0.0)
+    age_exceeded = (time.time() - last_sync) > float(min_age_sec)
+    return bool(sf_local or msg_cnt == 0 or age_exceeded)
+
+
+def _schedule_post_connect_history_sync(iface, addr, label="radio", delay_sec=5.5, min_age_sec=900.0):
+    try:
+        ad_norm = norm_addr(addr)
+        if not _should_sync_history_on_connect(iface, ad_norm, min_age_sec=min_age_sec):
+            return False
+
+        def _run_sync():
+            if not _iface_alive(iface):
+                return
+            if request_radio_history(iface, label):
+                _LAST_HISTORY_SYNC[ad_norm] = time.time()
+
+        t = threading.Timer(float(delay_sec), _run_sync)
+        t.daemon = True
+        t.start()
+        return True
+    except Exception:
+        return False
+
+
 def _open_candidate(cand, epoch_snap, allow_scan=True):
     rt = cand.get("type", "ble")
     ad = norm_addr(cand["address"], rt)
@@ -2661,16 +3578,13 @@ def _open_candidate(cand, epoch_snap, allow_scan=True):
         orig = iface._handleFromRadio
         def _usb_hook(b):
             raw_bytes = bytes(b)
-            _, is_new_usb = CACHE.ingest(ad, raw_bytes)
-            if is_new_usb:
-                with lock:
-                    if active_addr == ad:
-                        from_q.append(raw_bytes)
+            CACHE.ingest(ad, raw_bytes)
             return orig(b)
         iface._handleFromRadio = _usb_hook
         CACHE.flush_disk()
         info = {"type": "usb", "name": nm, "address": ad}
         save_known([info])
+        _schedule_post_connect_history_sync(iface, ad, nm)
         return iface, info
     last_err = None
     for outer in (1, 2):
@@ -2703,15 +3617,11 @@ def _open_candidate(cand, epoch_snap, allow_scan=True):
     CACHE.flush_disk()
     if getattr(iface, "_use_fast_cache", False) and hasattr(iface, "request_background_nodedb"):
         threading.Timer(4.0, iface.request_background_nodedb).start()
-    try:
-        lc = getattr(iface, "localNode", None)
-        mc = getattr(lc, "moduleConfig", None) if lc else None
-        sf_local = bool(mc and getattr(getattr(mc, "store_forward", None), "enabled", False))
-        if sf_local or CACHE.summary(ad).get("messages", 0) == 0:
-            threading.Timer(5.5, lambda: request_radio_history(iface, nm)).start()
-    except Exception:
-        pass
+    _schedule_post_connect_history_sync(iface, ad, nm)
     return iface, info
+
+def connect_candidate(cand, epoch_snap=0, allow_scan=True):
+    return _open_candidate(cand, epoch_snap, allow_scan=allow_scan)
 
 def _iface_alive(iface):
     if getattr(iface, "_closing", False):
@@ -2771,7 +3681,6 @@ def manager_loop():
                 prev_active = active_addr
                 _refresh_status_locked()
                 if active_addr and active_addr != prev_active and active_addr in sessions:
-                    from_q.clear()
                     print(f"[{ts()}] [SWITCH] Promoted standby radio: {sessions[active_addr]['info']['name']} ({active_addr})", flush=True)
         for _, diface in dead:
             safe_close_iface(diface)
@@ -2791,7 +3700,6 @@ def manager_loop():
                 if already:
                     active_addr = req_addr
                     manual_request_addr = None
-                    from_q.clear()
                     _refresh_status_locked()
             if not already:
                 known_lookup = {x["address"]: x for x in last_scan + load_known()}
@@ -2805,18 +3713,20 @@ def manager_loop():
                         active_addr = info["address"]
                         if manual_request_addr == req_addr:
                             manual_request_addr = None
-                        from_q.clear()
                         syncing.update({"addr": None, "name": None, "packets": 0, "phase": "", "cached": False})
                         _refresh_status_locked()
                     print(f"[{ts()}] [{info['type'].upper()}] Connected & ACTIVE: {info['name']} ({info['address']})", flush=True)
                     last_dump = 0.0
                 except InterruptedError:
                     with lock:
+                        if manual_request_addr == req_addr and cancel_epoch == ep:
+                            manual_request_addr = None
                         syncing.update({"addr": None, "name": None, "packets": 0, "phase": "", "cached": False})
                         _refresh_status_locked()
                     continue
                 except Exception as e:
                     print(f"[{ts()}] [WARN] Connect failed for {cand.get('name')} ({req_addr}): {e}", flush=True)
+                    backoff_until[req_addr] = time.time() + 45.0
                     with lock:
                         if manual_request_addr == req_addr:
                             manual_request_addr = None
@@ -2884,7 +3794,6 @@ def manager_loop():
                             break
                         sessions[info["address"]] = {"iface": iface, "info": info, "connected_at": time.time()}
                         active_addr = info["address"]
-                        from_q.clear()
                         syncing.update({"addr": None, "name": None, "packets": 0, "phase": "", "cached": False})
                         _refresh_status_locked()
                     print(f"[{ts()}] [{info['type'].upper()}] Connected & ACTIVE: {info['name']} ({info['address']})", flush=True)
@@ -2936,7 +3845,6 @@ def manager_loop():
                             sessions[info["address"]] = {"iface": iface, "info": info, "connected_at": time.time()}
                             if pref and info["address"] == pref and active_addr != pref:
                                 active_addr = pref
-                                from_q.clear()
                             syncing.update({"addr": None, "name": None, "packets": 0, "phase": "", "cached": False})
                             _refresh_status_locked()
                         role = "ACTIVE" if active_addr == info["address"] else "STANDBY"
@@ -2981,102 +3889,369 @@ def manager_loop():
 
         manager_wake.wait(3.0)
 
-UI_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>NOMAD Radio Switcher</title><style>
+UI_HTML = r"""<!doctype html><html lang="en" class="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>MeshMaps Radio Switcher</title><style>
 *{box-sizing:border-box}
-body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;max-width:1360px;margin:24px auto;padding:0 16px}
-.layout{display:grid;grid-template-columns:minmax(500px,680px) minmax(420px,1fr);gap:16px;align-items:stretch}
-.col-left{display:flex;flex-direction:column;gap:14px;min-width:0}
-.col-right{position:relative;min-width:0}
-.log-card{position:absolute;inset:0;display:flex;flex-direction:column;margin-bottom:0 !important}
-@media(max-width:980px){.layout{grid-template-columns:1fr}.col-right{height:460px}}
-.c{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px}
-h2{margin:0 0 8px;font-size:18px}.m{color:#94a3b8;font-size:13px}
-.r{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-top:1px solid #334155;gap:10px;flex-wrap:wrap}
-.btns{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 11px;cursor:pointer;font-weight:600;font-size:12.5px}
-button.s{background:#475569}button.d{background:#dc2626}button.g{background:#059669}button.w{background:#b45309}button:disabled{opacity:.55;cursor:default}
-input,select{background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:6px;padding:6px 9px;font-size:13px}
-.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;background:#ef4444}.ok{background:#22c55e}.sy{background:#f59e0b}
-.b{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;margin-left:6px;vertical-align:middle}
-.b-act{background:#065f46;color:#6ee7b7}.b-stb{background:#1e3a8a;color:#93c5fd}.b-syn{background:#78350f;color:#fcd34d}.b-cac{background:#3b0764;color:#d8b4fe}.b-off{background:#334155;color:#cbd5e1}
-#logOut{flex:1;min-height:0;overflow-y:auto;background:#090e1a;border:1px solid #263349;border-radius:8px;padding:10px 12px;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;color:#cbd5e1;white-space:pre-wrap;word-break:break-word}
-.ln{padding:1px 0;border-bottom:1px solid rgba(51,65,85,.22)}
-.ln-warn{color:#fbbf24}.ln-err{color:#f87171}.ln-ok{color:#34d399}.ln-cache{color:#c084fc}.ln-chat{color:#38bdf8}.ln-dim{color:#94a3b8}
-</style></head><body>
-<div class="layout">
-  <div class="col-left">
-    <div class="c">
-      <h2>MeshMaps Radio Switcher &amp; Bridge</h2>
-<div style="background:#0f291e;border:1px solid #10b981;color:#d1fae5;padding:9px 12px;border-radius:8px;margin-bottom:12px;font-size:12.5px">
-  <b>&#128737;&#65039; Wi-Fi Coexistence Protection Active:</b> Background BLE scanning is disabled (0% 2.4 GHz interference). Click <b>Scan</b> only when discovering a new Bluetooth node.
-</div>
-<div style="background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 12px;margin-bottom:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-  <b style="font-size:13px;color:#e6edf3">&#127760; Add Wi-Fi / TCP Node:</b>
-  <input id="mmTcpHost" placeholder="192.168.1.50 or 192.168.1.50:4403" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:5px 9px;border-radius:6px;font-size:13px;min-width:220px" />
-  <input id="mmTcpName" placeholder="Label (e.g. Roof Node)" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:5px 9px;border-radius:6px;font-size:13px;width:165px" />
-  <button type="button" onclick="(async()=>{const h=document.getElementById('mmTcpHost').value.trim();if(!h)return;const n=document.getElementById('mmTcpName').value.trim()||('TCP '+h);const clean=h.replace(/^(tcp:|\/dev\/tcp\/)/i,'');const ad='/dev/tcp/'+clean;await fetch('api/known/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:ad,name:n})});await fetch('api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:ad,name:n})});document.getElementById('mmTcpHost').value='';if(typeof load==='function')load();})()">Save &amp; Connect TCP</button>
-</div>
-<script>
-if(new URLSearchParams(location.search).get('embed')==='1'){
-  document.addEventListener('DOMContentLoaded',()=>{document.body.style.paddingTop='12px';});
+:root{
+  --bg:#0b101a;--surf:#0f141e;--card:#141b29;--hi:#1e293b;--term:#060911;
+  --pri:#0369a1;--out:#334155;--out-sub:rgba(51,65,85,.55);
+  --txt:#f8fafc;--sub:#94a3b8;--cy:#22d3ee;--sky:#38bdf8;
+  --em:#10b981;--em-txt:#34d399;--amb:#fbbf24;--red:#ef4444;--pur:#a855f7
 }
-</script>
-      <div id="st">Loading...</div>
-      <div id="stat" class="m" style="margin-top:4px"></div>
-      <div id="connBox" style="margin-top:10px"></div>
-      <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
-        <button id="sb" onclick="scan()">Scan Radios</button>
-        <button class="s" onclick="conn({type:'auto'})">Auto-Connect All</button>
-        <button class="d" onclick="discAll()">Disconnect All</button>
+html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);font-family:"Inter","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+body{
+  background-color:var(--bg);
+  background-image:linear-gradient(to right,rgba(30,41,59,.35) 1px,transparent 1px),linear-gradient(to bottom,rgba(30,41,59,.35) 1px,transparent 1px);
+  background-size:24px 24px;min-height:100vh
+}
+.mono{font-family:"JetBrains Mono","Cascadia Mono",Consolas,ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.sw-hdr{
+  position:sticky;top:0;z-index:25;background:rgba(15,20,30,.94);backdrop-filter:blur(10px);
+  border-bottom:1px solid var(--out-sub);padding:10px 16px
+}
+body.is-embed .sw-hdr{padding-right:16px}
+.sw-hdr-in{max-width:1360px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.sw-hdr-l{display:flex;align-items:center;gap:10px;min-width:0}
+.sw-hdr-back{
+  display:none;align-items:center;justify-content:center;width:36px;height:36px;border-radius:8px;
+  background:var(--card);border:1px solid var(--out);color:var(--txt);cursor:pointer;padding:0;flex-shrink:0
+}
+.sw-hdr-back:hover{background:var(--hi);border-color:var(--sky)}
+body.is-embed .sw-hdr-back{display:inline-flex}
+.sw-logo{
+  width:34px;height:34px;border-radius:9px;background:rgba(3,105,161,.2);border:1px solid rgba(56,189,248,.45);
+  display:inline-flex;align-items:center;justify-content:center;flex-shrink:0
+}
+.sw-hdr-title{margin:0;font-size:16px;font-weight:800;letter-spacing:-.01em;color:var(--txt);line-height:1.2}
+.sw-hdr-sub{font-size:11.5px;color:var(--sub)}
+.sw-hdr-r{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sw-pill{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+  font-size:11px;font-weight:700;background:var(--card);border:1px solid var(--out);color:var(--sub);white-space:nowrap
+}
+.sw-pill.live{border-color:var(--em);color:var(--em-txt);background:rgba(16,185,129,.12)}
+.sw-pill.sync{border-color:var(--sky);color:var(--sky);background:rgba(56,189,248,.14)}
+.sw-pill.warn{border-color:var(--amb);color:#fde68a;background:rgba(251,191,36,.12)}
+.sw-pill.off{border-color:var(--red);color:#fca5a5;background:rgba(239,68,68,.12)}
+.sw-dot{width:8px;height:8px;border-radius:50%;background:var(--sub);flex-shrink:0}
+.sw-pill.live .sw-dot{background:var(--em);box-shadow:0 0 8px var(--em)}
+.sw-pill.sync .sw-dot{background:var(--sky);box-shadow:0 0 8px var(--sky);animation:swPulse 1.2s ease-in-out infinite}
+.sw-pill.warn .sw-dot{background:var(--amb)}
+.sw-pill.off .sw-dot{background:var(--red)}
+@keyframes swPulse{0%,100%{opacity:1}50%{opacity:.35}}
+
+.sw-main{max-width:1360px;margin:14px auto;padding:0 16px 24px}
+body.is-embed .sw-main{margin:10px auto;padding:0 12px 18px}
+.layout{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);gap:14px;align-items:start}
+.col-left{display:flex;flex-direction:column;gap:12px;min-width:0}
+.col-right{position:sticky;top:68px;height:calc(100vh - 86px);min-height:460px;max-height:860px;display:flex;flex-direction:column;min-width:0}
+.log-card{flex:1;min-height:0;display:flex;flex-direction:column;margin:0}
+@media(max-width:980px){.layout{grid-template-columns:1fr}.col-right{position:static;height:460px;max-height:none}}
+
+.c{background:var(--card);border:1px solid var(--out);border-radius:12px;padding:14px;box-shadow:0 10px 28px rgba(0,0,0,.4)}
+.sync-card{border-color:var(--out);transition:border-color .2s ease}
+.sync-card.is-syncing{border-color:var(--sky);box-shadow:0 0 0 1px rgba(56,189,248,.18),0 10px 28px rgba(0,0,0,.45)}
+.sync-card.is-live{border-color:rgba(16,185,129,.75)}
+.sync-card.is-off{border-color:rgba(239,68,68,.55)}
+
+.sw-ch{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.sw-ct{margin:0;font-size:14.5px;font-weight:800;color:var(--txt);display:inline-flex;align-items:center;gap:8px}
+.sw-sec-lbl{font-size:10.5px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--sub);margin:12px 0 6px}
+.m{color:var(--sub);font-size:12px;line-height:1.4}
+
+.sw-prog-track{height:7px;width:100%;background:var(--term);border:1px solid var(--out);border-radius:999px;overflow:hidden;margin-top:8px}
+.sw-prog-bar{height:100%;width:0%;background:linear-gradient(90deg,#0284c7,#38bdf8);border-radius:999px;transition:width .35s ease}
+.sw-prog-bar.live{background:linear-gradient(90deg,#059669,#34d399)}
+.sw-prog-bar.idle{background:#334155}
+.sw-mini-track{height:4px;width:100%;background:var(--term);border-radius:999px;overflow:hidden;margin-top:7px}
+.sw-mini-bar{height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8);border-radius:999px;transition:width .35s ease}
+
+.sw-notice{
+  display:flex;align-items:flex-start;gap:8px;background:rgba(16,185,129,.09);border:1px solid rgba(16,185,129,.4);
+  color:#d1fae5;padding:8px 11px;border-radius:8px;font-size:11.5px;line-height:1.38;margin-bottom:10px
+}
+.act-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:6px}
+@media(max-width:540px){.act-grid{grid-template-columns:1fr}}
+
+.sw-row{
+  background:var(--surf);border:1px solid var(--out-sub);border-radius:9px;padding:10px 11px;margin-top:7px;
+  display:flex;flex-direction:column;gap:4px
+}
+.sw-row.active-row{border-color:rgba(16,185,129,.7)}
+.sw-row.sync-row{border-color:var(--sky);background:rgba(15,23,42,.95)}
+.sw-row.standby-row{border-color:rgba(56,189,248,.45)}
+.sw-row-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.sw-row-info{min-width:0;flex:1 1 220px}
+.sw-row-name{font-size:13.5px;font-weight:800;color:var(--txt);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.sw-row-meta{font-size:11.5px;color:var(--sub);margin-top:3px;word-break:break-word}
+
+.btns{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+button{
+  background:var(--pri);color:#fff;border:1px solid rgba(56,189,248,.5);border-radius:8px;padding:7px 12px;
+  cursor:pointer;font-weight:700;font-size:12px;display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  min-height:34px;transition:filter .15s ease,background .15s ease
+}
+button:hover{filter:brightness(1.12)}
+button:disabled{opacity:.52;cursor:default;filter:none}
+button.s{background:var(--hi);border-color:var(--out);color:#e2e8f0}
+button.d{background:rgba(239,68,68,.15);border-color:var(--red);color:#fca5a5}
+button.g{background:rgba(16,185,129,.18);border-color:var(--em);color:var(--em-txt)}
+button.w{background:rgba(251,191,36,.14);border-color:var(--amb);color:#fde68a}
+button.sky-outline{background:var(--surf);border-color:var(--sky);color:var(--sky)}
+
+input,select{
+  background:var(--term);color:var(--txt);border:1px solid var(--out);border-radius:8px;
+  padding:8px 10px;font-size:12.5px;outline:none;min-height:36px
+}
+input:focus,select:focus{border-color:var(--sky)}
+.form-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+
+.b{display:inline-flex;align-items:center;font-size:10px;font-weight:800;padding:2px 7px;border-radius:999px;letter-spacing:.03em;vertical-align:middle}
+.b-act{background:rgba(16,185,129,.18);border:1px solid var(--em);color:var(--em-txt)}
+.b-stb{background:rgba(3,105,161,.26);border:1px solid var(--sky);color:#7dd3fc}
+.b-syn{background:rgba(56,189,248,.18);border:1px solid var(--sky);color:var(--sky)}
+.b-cac{background:rgba(168,85,247,.18);border:1px solid var(--pur);color:#e9d5ff}
+.b-off{background:var(--hi);border:1px solid var(--out);color:#cbd5e1}
+
+.fbar{display:inline-flex;background:var(--term);border:1px solid var(--out);border-radius:999px;padding:3px;gap:4px;margin-bottom:8px;flex-wrap:wrap}
+.fpill{border:1px solid transparent;background:transparent;color:var(--sub);font-size:11px;font-weight:700;padding:4px 11px;min-height:26px;border-radius:999px;cursor:pointer}
+.fpill:hover{color:var(--txt);filter:none}
+.fpill.active{background:var(--pri);border-color:var(--sky);color:#fff}
+
+#logOut,#modalLogOut{
+  flex:1;min-height:0;overflow-y:auto;background:var(--term);border:1px solid var(--out);border-radius:9px;
+  padding:10px 12px;font:11.5px/1.55 "JetBrains Mono",ui-monospace,SFMono-Regular,Consolas,monospace;
+  color:#cbd5e1;white-space:pre-wrap;word-break:break-word
+}
+.ln{padding:1.5px 0;border-bottom:1px solid rgba(51,65,85,.2)}
+.ln-warn{color:#fbbf24}.ln-err{color:#f87171}.ln-ok{color:#34d399}.ln-cache{color:#c084fc}.ln-chat{color:#38bdf8}.ln-dim{color:#94a3b8}
+
+.mdl-bg{position:fixed;inset:0;z-index:999;background:rgba(6,9,17,.86);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;padding:16px}
+.mdl-bg.open{display:flex}
+.mdl-dlg{width:100%;max-width:920px;height:86vh;background:var(--card);border:1px solid var(--out);border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,.7)}
+.mdl-hdr{padding:12px 16px;background:var(--surf);border-bottom:1px solid var(--out);display:flex;justify-content:space-between;align-items:center;gap:10px}
+.mdl-body{flex:1;min-height:0;padding:12px 16px;display:flex;flex-direction:column;gap:8px}
+.mdl-ftr{padding:10px 16px;background:var(--surf);border-top:1px solid var(--out);display:flex;justify-content:space-between;align-items:center;gap:8px}
+</style></head><body>
+<header class="sw-hdr">
+  <div class="sw-hdr-in">
+    <div class="sw-hdr-l">
+      <button id="btnBack" type="button" class="sw-hdr-back" aria-label="Back to Live Mesh Map" title="Back to Live Mesh Map">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+      </button>
+      <div class="sw-logo">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="2" fill="#22d3ee"/><path d="M8.5 11.5a5 5 0 0 1 0-7M15.5 4.5a5 5 0 0 1 0 7M12 10l-4 11h8l-4-11zM9.2 17.5h5.6"/></svg>
+      </div>
+      <div>
+        <h1 class="sw-hdr-title">Radio Switcher</h1>
+        <div class="sw-hdr-sub">BLE GATT, USB-C OTG &amp; Wi-Fi TCP Bridge</div>
       </div>
     </div>
-
-    <div class="c">
-      <h2>Available Radios (Live Scan)</h2>
-      <div class="m" style="margin-bottom:8px">Radios currently advertising or plugged in that are not yet connected.</div>
-      <div id="ls" class="m">Loading...</div>
-    </div>
-
-    <div class="c">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-        <h2 style="margin:0">Previously Connected Radios &amp; Cache</h2>
-        <button class="w" onclick="clearCache('')">Clear All Caches</button>
-      </div>
-      <div class="m" style="margin-bottom:10px">Cached radios serve config &amp; nodes to <b>Meshtastic Web</b> instantly from RAM and skip full node downloads on reconnect. Add/rename radios or clear stale cache below.</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;padding:10px 0;border-top:1px solid #334155">
-        <input id="inName" placeholder="Label (e.g. Roof M6)" style="flex:1;min-width:130px">
-        <select id="inType"><option value="ble">BLE</option><option value="usb">USB</option></select>
-        <input id="inAddr" placeholder="MAC (AA:BB:...) or COM3" style="flex:1.3;min-width:170px">
-        <button onclick="saveManual()">Add / Update</button>
-      </div>
-      <div id="savedBox" class="m">Loading...</div>
+    <div class="sw-hdr-r">
+      <span id="rtPill" class="sw-pill"><span class="sw-dot"></span><span id="rtTxt">Checking Bridge...</span></span>
+      <span id="connPill" class="sw-pill" role="status"><span class="sw-dot"></span><span id="connTxt">Loading...</span></span>
     </div>
   </div>
+</header>
 
-  <div class="col-right">
-    <div class="c log-card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-        <div>
-          <h2 style="margin:0">Bridge Live Log</h2>
-          <div id="logMeta" class="m" style="font-size:12px">Streaming stdout / BLE / cache events...</div>
+<main class="sw-main">
+  <div class="layout">
+    <div class="col-left">
+      <article id="syncCard" class="c sync-card">
+        <div class="sw-ch" style="margin-bottom:4px">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <h2 id="syncTitle" class="sw-ct">Loading bridge status...</h2>
+          </div>
+          <span id="syncPct" class="mono" style="font-size:12.5px;font-weight:800;color:var(--sky)">0%</span>
         </div>
-        <div class="btns">
-          <label class="m" style="display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none">
-            <input type="checkbox" id="chkFollow" checked style="margin:0"> Auto-scroll
-          </label>
-          <button class="s" onclick="copyLogs()">Copy</button>
-          <button class="s" onclick="clearLogView()">Clear View</button>
+        <div id="syncSub" class="m">Waiting for telemetry frames from host daemon...</div>
+        <div class="sw-prog-track"><div id="syncBar" class="sw-prog-bar idle" style="width:0%"></div></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;padding-top:8px;border-top:1px solid var(--out-sub)">
+          <div id="st" class="m">Loading...</div>
+          <div id="stat" class="m mono"></div>
+        </div>
+      </article>
+
+      <section class="c">
+        <div class="sw-ch">
+          <h2 class="sw-ct">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5l11 11L12 23V1l5.5 5.5-11 11"/></svg>
+            Bluetooth LE &amp; Active Radios
+          </h2>
+          <span class="b b-stb mono">MTU 512</span>
+        </div>
+        <div class="sw-notice">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;margin-top:1px"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <div><b>Wi-Fi Coexistence Protection Active:</b> Background BLE polling is muted (0% 2.4 GHz interference). Click <b>Scan BLE</b> to discover nearby nodes.</div>
+        </div>
+        <div class="act-grid">
+          <button id="sb" type="button" onclick="scan()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <span>Scan BLE</span>
+          </button>
+          <button type="button" class="s" onclick="conn({type:'auto'})">Auto-Connect All</button>
+          <button type="button" class="d" onclick="discAll()">Disconnect All</button>
+        </div>
+
+        <div class="sw-sec-lbl">Connected Sessions</div>
+        <div id="connBox" class="m">Loading...</div>
+
+        <div class="sw-sec-lbl">Discovered Radios (BLE &amp; USB-C OTG)</div>
+        <div id="ls" class="m">Loading...</div>
+      </section>
+
+      <section class="c">
+        <div class="sw-ch" style="margin-bottom:4px">
+          <h2 class="sw-ct">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+            Wi-Fi / TCP Node (:4403)
+          </h2>
+          <span class="b b-off mono">LAN / Hotspot</span>
+        </div>
+        <div class="m">Connect to a LAN, station-mode, or hotspot ESP32 radio over TCP port 4403.</div>
+        <div class="form-row">
+          <input id="mmTcpHost" class="mono" placeholder="192.168.4.1:4403" style="flex:1.2;min-width:170px">
+          <input id="mmTcpName" placeholder="Label (e.g. Roof Node)" style="flex:1;min-width:130px">
+          <button id="btnTcpConn" type="button" onclick="connectTcpNode()">Connect TCP</button>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--out-sub)">
+          <span class="m">Phone USB / BLE Relay Preset: <span class="mono" style="color:var(--sky)">127.0.0.1:4403</span></span>
+          <button id="btnTcpPhoneRelay" type="button" class="s" onclick="connectPhoneRelay()">Use 127.0.0.1:4403</button>
+        </div>
+        <div id="tcpBox" style="margin-top:4px"></div>
+      </section>
+
+      <section class="c">
+        <div class="sw-ch" style="margin-bottom:4px">
+          <h2 class="sw-ct">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v16"/><path d="M7 7l5-5 5 5"/><circle cx="12" cy="20" r="2"/><path d="M18 11v-1h2v3l-3 2h-5"/><path d="M6 12a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/><path d="M6 12v-1l3-1h3"/></svg>
+            USB-C OTG &amp; Serial
+          </h2>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span id="usbBadge" class="sw-pill">Standby</span>
+            <button id="btnConnectUsb" type="button" class="s" onclick="connectUsbAuto()">Connect USB</button>
+          </div>
+        </div>
+        <div id="usbBody" class="m">Checking local serial ports...</div>
+      </section>
+
+      <section class="c">
+        <div class="sw-ch">
+          <h2 class="sw-ct">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#a855f7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            Saved Radios &amp; Offline Cache
+          </h2>
+          <button type="button" class="w" onclick="clearCache('')">Clear All Caches</button>
+        </div>
+        <div class="m">Cached radios serve config, nodes &amp; chats to <b>Tactical Client</b> instantly from RAM and skip full downloads on reconnect.</div>
+        <div class="form-row" style="padding:10px 0 4px;border-top:1px solid var(--out-sub)">
+          <input id="inName" placeholder="Label (e.g. Roof M6)" style="flex:1;min-width:120px">
+          <select id="inType"><option value="ble">BLE</option><option value="usb">USB</option><option value="tcp">TCP</option></select>
+          <input id="inAddr" class="mono" placeholder="AA:BB:CC:DD:EE:FF, COM3, or 192.168.4.1" style="flex:1.4;min-width:185px">
+          <button type="button" onclick="saveManual()">Add / Update</button>
+        </div>
+        <div id="savedBox" class="m">Loading...</div>
+      </section>
+    </div>
+
+    <div class="col-right">
+      <div class="c log-card">
+        <div class="sw-ch">
+          <div>
+            <h2 class="sw-ct">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              CMD Bridge Live Log
+            </h2>
+            <div id="logMeta" class="m" style="font-size:11px;margin-top:2px">Streaming BLE, NodeDB, Trace &amp; RF events...</div>
+          </div>
+          <div class="btns">
+            <label class="m" style="display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none">
+              <input type="checkbox" id="chkFollow" checked style="margin:0;min-height:0"> Auto-scroll
+            </label>
+            <button type="button" class="sky-outline" onclick="openLogModal()">Expand</button>
+            <button type="button" class="s" onclick="copyLogs()">Copy</button>
+            <button type="button" class="s" onclick="clearLogView()">Clear</button>
+          </div>
+        </div>
+        <div class="fbar" id="logFbar">
+          <button type="button" class="fpill active" data-cat="all" aria-pressed="true" onclick="setLogCat('all')">All</button>
+          <button type="button" class="fpill" data-cat="ble" aria-pressed="false" onclick="setLogCat('ble')">BLE</button>
+          <button type="button" class="fpill" data-cat="nodedb" aria-pressed="false" onclick="setLogCat('nodedb')">NodeDB</button>
+          <button type="button" class="fpill" data-cat="trace" aria-pressed="false" onclick="setLogCat('trace')">Trace</button>
+          <button type="button" class="fpill" data-cat="rf" aria-pressed="false" onclick="setLogCat('rf')">RF</button>
+        </div>
+        <div id="logOut"></div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<div id="logModal" class="mdl-bg" role="dialog" aria-modal="true" aria-labelledby="logModalTitle" onclick="if(event.target===this)closeLogModal()">
+  <div class="mdl-dlg">
+    <div class="mdl-hdr">
+      <div style="display:flex;align-items:center;gap:9px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <div>
+          <b id="logModalTitle" style="font-size:14px">CMD Bridge Live Log (Expanded)</b>
+          <div id="logModalMeta" class="m mono" style="font-size:11px;color:var(--em-txt)">MTU 512 · Live Stream Active</div>
         </div>
       </div>
-      <div id="logOut"></div>
+      <button type="button" class="s" onclick="closeLogModal()" aria-label="Close expanded log">&times;</button>
+    </div>
+    <div class="mdl-body">
+      <div class="fbar" id="modalLogFbar" style="align-self:flex-start">
+        <button type="button" class="fpill active" data-cat="all" aria-pressed="true" onclick="setLogCat('all')">All</button>
+        <button type="button" class="fpill" data-cat="ble" aria-pressed="false" onclick="setLogCat('ble')">BLE</button>
+        <button type="button" class="fpill" data-cat="nodedb" aria-pressed="false" onclick="setLogCat('nodedb')">NodeDB</button>
+        <button type="button" class="fpill" data-cat="trace" aria-pressed="false" onclick="setLogCat('trace')">Trace</button>
+        <button type="button" class="fpill" data-cat="rf" aria-pressed="false" onclick="setLogCat('rf')">RF</button>
+      </div>
+      <div id="modalLogOut"></div>
+    </div>
+    <div class="mdl-ftr">
+      <button type="button" class="s" onclick="closeLogModal()">Close</button>
+      <div class="btns">
+        <button type="button" class="s" onclick="clearLogView()">Clear</button>
+        <button type="button" class="s" onclick="copyLogs()">Copy Log</button>
+        <button id="btnModalSendPing" type="button" onclick="sendBridgePing()">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+          <span>Send Ping</span>
+        </button>
+      </div>
     </div>
   </div>
 </div>
 
 <script>
-const $=id=>document.getElementById(id);window._av=[];window._cn=[];window._sv=[];
-let logSeq=0,logCount=0;
-function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+const $=id=>document.getElementById(id);
+window._av=[];window._cn=[];window._sv=[];
+let logSeq=0,logCat='all',allLines=[];
+
+(function initEmbed(){
+  const isFrame=window.parent&&window.parent!==window;
+  if(isFrame||new URLSearchParams(location.search).get('embed')==='1'){
+    document.body.classList.add('is-embed');
+  }
+  const backBtn=$('btnBack');
+  if(backBtn){
+    backBtn.onclick=()=>{
+      if(window.parent&&typeof window.parent.openMeshMapsView==='function'){
+        window.parent.openMeshMapsView('map');
+      }
+    };
+  }
+})();
+
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function isTcpAddr(a){return /^\/dev\/tcp\//i.test(String(a||''))||/^tcp:/i.test(String(a||''));}
+function typeLabel(r){return isTcpAddr(r&&r.address)?'TCP':String((r&&r.type)||'ble').toUpperCase();}
+function syncPctFor(pkts,phase,cached){
+  const n=Number(pkts||0);
+  if(n<=0)return /opening/i.test(String(phase||''))?18:24;
+  if(cached&&n>=10)return Math.min(96,55+Math.round(41*(1-Math.exp(-n/20))));
+  return Math.min(96,24+Math.round(72*(1-Math.exp(-n/35))));
+}
+
 function clsFor(t){
   if(/ERR|Traceback|Exception|failed/i.test(t))return'ln ln-err';
   if(/\[WARN\]|Disconnected|dropped|stalled/i.test(t))return'ln ln-warn';
@@ -3086,26 +4261,53 @@ function clsFor(t){
   if(/Radio DB=|\[HTTP\]/.test(t))return'ln ln-dim';
   return'ln';
 }
+function matchCat(t){
+  if(logCat==='all')return true;
+  if(logCat==='ble')return /BLE|GATT|MTU|SCAN|PAIR|PIN/i.test(t);
+  if(logCat==='nodedb')return /NodeDB|CACHE|SYNC|WEB-CACHE|HISTORY/i.test(t);
+  if(logCat==='trace')return /TRACEROUTE|PROBE|AUTO-TRACE|HOP/i.test(t);
+  if(logCat==='rf')return /RF|SPLAT|DEM|SNR|RSSI/i.test(t);
+  return true;
+}
+function renderLogs(){
+  const box=$('logOut'),mbox=$('modalLogOut'),stick=$('chkFollow').checked;
+  const frag=document.createDocumentFragment();
+  let cnt=0;
+  for(const item of allLines){
+    if(!matchCat(item.text))continue;
+    const d=document.createElement('div');d.className=clsFor(item.text);d.textContent=item.text;
+    frag.appendChild(d);cnt++;
+  }
+  box.innerHTML='';box.appendChild(frag);
+  if(stick)box.scrollTop=box.scrollHeight;
+  if($('logModal').classList.contains('open')){
+    mbox.innerHTML=box.innerHTML;
+    if(stick)mbox.scrollTop=mbox.scrollHeight;
+  }
+  const metaTxt=`Showing ${cnt} events · Seq #${logSeq}`;
+  $('logMeta').textContent=metaTxt;
+  const mMeta=$('logModalMeta');
+  if(mMeta)mMeta.textContent=`MTU 512 · ${metaTxt}`;
+}
+function setLogCat(cat){
+  logCat=cat||'all';
+  document.querySelectorAll('#logFbar .fpill, #modalLogFbar .fpill').forEach(b=>{
+    const on=b.getAttribute('data-cat')===logCat;
+    b.classList.toggle('active',on);
+    b.setAttribute('aria-pressed',String(on));
+  });
+  renderLogs();
+}
+function openLogModal(){$('logModal').classList.add('open');renderLogs();}
+function closeLogModal(){$('logModal').classList.remove('open');}
 async function pollLogs(){
   try{
     const r=await fetch('api/logs?since='+logSeq).then(x=>x.json());
-    const box=$('logOut');
     const lines=r.lines||[];
     if(lines.length){
-      const stick=$('chkFollow').checked;
-      const frag=document.createDocumentFragment();
-      for(const item of lines){
-        const d=document.createElement('div');
-        d.className=clsFor(item.text);
-        d.innerHTML=esc(item.text);
-        frag.appendChild(d);
-        logCount++;
-        if(item.seq>logSeq)logSeq=item.seq;
-      }
-      box.appendChild(frag);
-      while(box.childElementCount>600){box.removeChild(box.firstElementChild);logCount--;}
-      if(stick)box.scrollTop=box.scrollHeight;
-      $('logMeta').textContent=`Showing ${box.childElementCount} lines · Latest #${logSeq}`;
+      for(const item of lines){allLines.push(item);if(item.seq>logSeq)logSeq=item.seq;}
+      while(allLines.length>600)allLines.shift();
+      renderLogs();
     }else if(r.seq&&!logSeq){
       logSeq=r.seq;
     }
@@ -3113,66 +4315,254 @@ async function pollLogs(){
 }
 $('logOut').addEventListener('scroll',()=>{
   const b=$('logOut');
-  const nearBottom=(b.scrollHeight-b.scrollTop-b.clientHeight)<28;
-  $('chkFollow').checked=nearBottom;
+  $('chkFollow').checked=(b.scrollHeight-b.scrollTop-b.clientHeight)<28;
 });
-function clearLogView(){$('logOut').innerHTML='';$('logMeta').textContent='View cleared (waiting for new events...)';}
-function copyLogs(){navigator.clipboard.writeText($('logOut').innerText||'');}
+function clearLogView(){allLines=[];$('logOut').innerHTML='';$('modalLogOut').innerHTML='';$('logMeta').textContent='View cleared (waiting for new events...)';}
+function copyLogs(){
+  const txt=allLines.filter(x=>matchCat(x.text)).map(x=>x.text).join('\n');
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(txt).catch(()=>{});
+}
 
 function ago(ts){if(!ts)return'never';const s=Math.max(0,Math.floor(Date.now()/1000-ts));if(s<60)return`${s}s ago`;if(s<3600)return`${Math.floor(s/60)}m ago`;return`${Math.floor(s/3600)}h ago`;}
+
+function drawHeaderAndSync(r){
+  const sy=r.syncing||{};
+  const synRow=(r.available_radios||[]).find(d=>d.state==='syncing')||(r.saved_radios||[]).find(d=>d.state==='syncing');
+  const isSync=Boolean(sy.addr||synRow||(r.status&&/sync|opening/i.test(r.status)));
+  const isConn=Boolean(r.connected);
+  const isDisc=String(r.mode||'').toLowerCase()==='disconnected';
+
+  const rtPill=$('rtPill'),rtTxt=$('rtTxt');
+  if(r.ble_available){
+    rtPill.className='sw-pill live';
+    rtTxt.textContent=(r.runtime==='docker')?('Linux BlueZ BLE ('+(r.ble_adapter||'hci0')+') \u00B7 MTU 512'):'Windows Host BLE \u00B7 MTU 512';
+  }else{
+    rtPill.className='sw-pill warn';
+    rtTxt.textContent='Docker Bridge (USB / TCP)';
+  }
+
+  const connPill=$('connPill'),connTxt=$('connTxt');
+  const syncCard=$('syncCard'),syncTitle=$('syncTitle'),syncPct=$('syncPct'),syncSub=$('syncSub'),syncBar=$('syncBar');
+  const activeConn=(r.connected_radios||[]).find(c=>c.role==='active')||(r.connected_radios||[])[0];
+
+  if(isSync){
+    const sName=sy.name||(synRow&&synRow.name)||(r.node&&r.node.name)||'Radio';
+    const pkts=sy.packets||(synRow&&synRow.packets)||0;
+    const pct=syncPctFor(pkts,sy.phase,sy.cached||(synRow&&synRow.cached));
+    connPill.className='sw-pill sync';
+    connTxt.textContent=`Syncing ${pct}%`;
+    syncCard.className='c sync-card is-syncing';
+    syncTitle.textContent=`${sy.phase||'Syncing'} ${sName}...`;
+    syncPct.textContent=pct+'%';
+    syncPct.style.color='var(--sky)';
+    syncSub.textContent=`Streaming NodeDB protobuf frames (${pkts} pkts${sy.cached?' · fast-cache':''})`;
+    syncBar.className='sw-prog-bar';
+    syncBar.style.width=pct+'%';
+  }else if(isConn&&activeConn){
+    connPill.className='sw-pill live';
+    connTxt.textContent='Connected: '+activeConn.name;
+    syncCard.className='c sync-card is-live';
+    syncTitle.textContent=`Streaming ${activeConn.name}`;
+    syncPct.textContent='100%';
+    syncPct.style.color='var(--em-txt)';
+    syncSub.textContent=`${typeLabel(activeConn)} link active · Radio DB: ${activeConn.radioDb} · Live GPS: ${activeConn.liveGps}`;
+    syncBar.className='sw-prog-bar live';
+    syncBar.style.width='100%';
+  }else if(isDisc){
+    connPill.className='sw-pill off';
+    connTxt.textContent='Disconnected';
+    syncCard.className='c sync-card is-off';
+    syncTitle.textContent='Bridge Disconnected';
+    syncPct.textContent='0%';
+    syncPct.style.color='var(--red)';
+    syncSub.textContent='Click Scan BLE, Auto-Connect All, or Connect on any saved radio to resume.';
+    syncBar.className='sw-prog-bar idle';
+    syncBar.style.width='0%';
+  }else{
+    connPill.className='sw-pill warn';
+    connTxt.textContent='Standby';
+    syncCard.className='c sync-card';
+    syncTitle.textContent=r.status||'Searching for radios...';
+    syncPct.textContent='0%';
+    syncPct.style.color='var(--sub)';
+    syncSub.textContent='Click Scan BLE or Connect a radio below to begin NodeDB sync.';
+    syncBar.className='sw-prog-bar idle';
+    syncBar.style.width='0%';
+  }
+
+  $('st').innerHTML=`<b>${esc(r.status||'Ready')}</b> <span class="mono" style="margin-left:6px">[${esc(r.mode||'auto')}]</span>`;
+  const s=r.stats||{};
+  $('stat').textContent=s.mapTotal!==undefined?`Merged NOMAD Map Total: ${s.mapTotal} nodes`:'';
+}
+
+function drawConn(cs){
+  window._cn=cs;
+  if(!cs.length){$('connBox').innerHTML='<div class="m">No radios currently connected.</div>';return;}
+  $('connBox').innerHTML=cs.map((c,i)=>{
+    const roleBadge=c.role==='active'?'<span class="b b-act">ACTIVE</span>':'<span class="b b-stb">STANDBY</span>';
+    const cacheBadge=c.fastCached?'<span class="b b-cac">CACHED</span>':'';
+    const batt=c.battery!==null&&c.battery!==undefined?` &middot; Batt: ${c.battery}%`:'';
+    const sats=c.sats!==null&&c.sats!==undefined?` &middot; Sats: ${c.sats}`:'';
+    const actBtn=c.role==='active'?'<button type="button" class="g" disabled>Active Radio</button>':`<button type="button" onclick="conn(window._cn[${i}])">Make Active</button>`;
+    const rowCls=c.role==='active'?'sw-row active-row':'sw-row standby-row';
+    return `<div class="${rowCls}"><div class="sw-row-top"><div class="sw-row-info"><div class="sw-row-name">${esc(c.name)}${roleBadge}${cacheBadge}</div><div class="sw-row-meta mono">${esc(typeLabel(c))} &middot; ${esc(c.address)} &middot; Radio DB: ${c.radioDb} &middot; Live GPS: ${c.liveGps}${batt}${sats}</div></div><div class="btns">${actBtn}<button type="button" class="s" onclick="syncHist(window._cn[${i}].address)" title="Pull Store &amp; Forward offline history">Sync History</button><button type="button" class="d" onclick="discOne(window._cn[${i}].address)">Drop</button></div></div></div>`;
+  }).join('');
+}
+
+function drawAvail(ds){
+  window._av=ds;
+  if(!ds.length){$('ls').innerHTML='<div class="m">No additional disconnected radios seen in last scan. Click "Scan BLE" to search.</div>';return;}
+  $('ls').innerHTML=ds.map((d,i)=>{
+    const isSync=d.state==='syncing';
+    const pct=isSync?syncPctFor(d.packets,d.phase,d.cached):0;
+    const syn=isSync?`<span class="b b-syn">SYNC ${pct}% (${d.packets||0} pkts)</span>`:'';
+    const cac=d.cached?'<span class="b b-cac">CACHED</span>':'';
+    const b=isSync?'<button type="button" class="s" disabled>Connecting...</button>':`<button type="button" onclick="conn(window._av[${i}])">Connect</button>`;
+    const sig=d.os_connected?' &middot; <span style="color:#38bdf8">Windows BLE Link Ready</span>':(d.rssi?` &middot; RSSI ${d.rssi} dBm`:'');
+    const seen=d.seen_ts?` &middot; seen ${ago(d.seen_ts)}`:'';
+    const mini=isSync?`<div class="sw-mini-track"><div class="sw-mini-bar" style="width:${pct}%"></div></div>`:'';
+    return `<div class="r sw-row${isSync?' sync-row':''}"><div class="sw-row-top"><div class="sw-row-info"><div class="sw-row-name">${esc(d.name)}${syn}${cac}</div><div class="sw-row-meta mono">${esc(typeLabel(d))} &middot; ${esc(d.address)}${sig}${seen}</div></div><div class="btns">${b}</div></div>${mini}</div>`;
+  }).join('');
+}
+
+function drawUsbAndTcp(r){
+  const seen={};
+  const all=[].concat(r.connected_radios||[],r.available_radios||[],r.saved_radios||[]);
+  const unique=[];
+  for(const item of all){
+    const key=String(item.address||'').toLowerCase();
+    if(!key||seen[key])continue;
+    seen[key]=true;
+    unique.push(item);
+  }
+  const tcpItems=unique.filter(x=>isTcpAddr(x.address));
+  window._tcp=tcpItems;
+  const tcpBox=$('tcpBox');
+  if(!tcpItems.length){
+    tcpBox.innerHTML='';
+  }else{
+    tcpBox.innerHTML=tcpItems.map((x,i)=>{
+      const isAct=x.role==='active'||x.state==='active';
+      const isStb=x.role==='standby'||x.state==='standby';
+      const bdg=isAct?'<span class="b b-act">ACTIVE</span>':(isStb?'<span class="b b-stb">STANDBY</span>':(x.state==='syncing'?'<span class="b b-syn">SYNCING</span>':'<span class="b b-off">SAVED</span>'));
+      const actBtn=(isAct||isStb)?`<button type="button" class="d" onclick="discOne(window._tcp[${i}].address)">Drop</button>`:`<button type="button" onclick="conn({type:'usb',address:window._tcp[${i}].address,name:window._tcp[${i}].name})">Connect</button>`;
+      return `<div class="sw-row${isAct?' active-row':''}"><div class="sw-row-top"><div class="sw-row-info"><div class="sw-row-name">${esc(x.name)}${bdg}</div><div class="sw-row-meta mono">TCP &middot; ${esc(x.address)}</div></div><div class="btns">${actBtn}</div></div></div>`;
+    }).join('');
+  }
+
+  const usbItems=unique.filter(x=>String(x.type||'').toLowerCase()==='usb'&&!isTcpAddr(x.address));
+  window._usb=usbItems;
+  const usbBadge=$('usbBadge'),usbBody=$('usbBody');
+  if(!usbItems.length){
+    usbBadge.className='sw-pill';
+    usbBadge.textContent='Standby';
+    usbBody.textContent='Plug a Meshtastic radio via USB-C cable (CP210x / CH340 / CDC) to bridge directly over serial.';
+  }else{
+    const liveCnt=usbItems.filter(x=>x.role==='active'||x.role==='standby'||x.state==='active'||x.state==='standby').length;
+    usbBadge.className=liveCnt?'sw-pill live':'sw-pill sync';
+    usbBadge.textContent=liveCnt?`${liveCnt} Connected`:`${usbItems.length} Detected`;
+    usbBody.innerHTML=usbItems.map((u,i)=>{
+      const isAct=u.role==='active'||u.state==='active';
+      const isStb=u.role==='standby'||u.state==='standby';
+      const bdg=isAct?'<span class="b b-act">ACTIVE</span>':(isStb?'<span class="b b-stb">STANDBY</span>':(u.state==='syncing'?'<span class="b b-syn">SYNCING</span>':'<span class="b b-off">READY</span>'));
+      const actBtn=(isAct||isStb)?`<button type="button" class="d" onclick="discOne(window._usb[${i}].address)">Drop</button>`:`<button type="button" onclick="conn({type:'usb',address:window._usb[${i}].address,name:window._usb[${i}].name})">Connect</button>`;
+      return `<div class="sw-row${isAct?' active-row':''}"><div class="sw-row-top"><div class="sw-row-info"><div class="sw-row-name">${esc(u.name)}${bdg}</div><div class="sw-row-meta mono">USB &middot; ${esc(u.address)}</div></div><div class="btns">${actBtn}</div></div></div>`;
+    }).join('');
+  }
+}
+
+function drawSaved(sv){
+  window._sv=sv;
+  if(!sv.length){$('savedBox').innerHTML='<div class="m" style="padding-top:8px">No saved radios or cache entries.</div>';return;}
+  $('savedBox').innerHTML=sv.map((x,i)=>{
+    const isSync=x.state==='syncing';
+    const pct=isSync?syncPctFor(0,'Syncing',x.cached):0;
+    const stBadge=x.state==='active'?'<span class="b b-act">ACTIVE</span>':(x.state==='standby'?'<span class="b b-stb">STANDBY</span>':(isSync?'<span class="b b-syn">SYNCING</span>':'<span class="b b-off">OFFLINE</span>'));
+    const cInfo=x.cached?`Cache: ${x.cachedNodes} nodes, ${x.cachedChannels} ch, ${x.cachedMessages||0} msgs (updated ${ago(x.cacheUpdated)})`:'Cache: empty (next connect runs full sync)';
+    const connBtn=(x.state==='offline')?`<button type="button" onclick="conn(window._sv[${i}])">Connect</button>`:'';
+    const clrBtn=x.cached?`<button type="button" class="w" onclick="clearCache(window._sv[${i}].address)">Clear Cache</button>`:'';
+    const mini=isSync?`<div class="sw-mini-track"><div class="sw-mini-bar" style="width:${pct}%"></div></div>`:'';
+    const rowCls='r sw-row'+(x.state==='active'?' active-row':(x.state==='standby'?' standby-row':(isSync?' sync-row':'')));
+    return `<div class="${rowCls}"><div class="sw-row-top"><div class="sw-row-info"><div class="sw-row-name">${esc(x.name)}${stBadge}</div><div class="sw-row-meta mono">${esc(typeLabel(x))} &middot; ${esc(x.address)} &middot; ${cInfo}</div></div><div class="btns">${connBtn}<button type="button" class="s" onclick="fillEdit(${i})">Edit</button>${clrBtn}<button type="button" class="d" onclick="removeSaved(window._sv[${i}].address)">Remove</button></div></div>${mini}</div>`;
+  }).join('');
+}
+
 async function poll(){
   try{
     const r=await fetch('api/status').then(x=>x.json());
-    const dc=r.connected?'ok':(r.status&&r.status.includes('Sync')?'sy':'');
-    const rtTag=r.ble_available?'<span class="b b-act" style="margin-left:8px">Windows Host BLE + USB</span>':'<span class="b b-syn" style="margin-left:8px">Docker Fallback (No Host BLE)</span>';$('st').innerHTML=`<span class="dot ${dc}"></span><b>${r.status}</b> <span class="m">[${r.mode}]</span>${rtTag}`;
-    const s=r.stats||{};
-    $('stat').textContent=s.mapTotal!==undefined?`Merged NOMAD Map Total: ${s.mapTotal} nodes`:'';
+    drawHeaderAndSync(r);
     drawConn(r.connected_radios||[]);
     drawAvail(r.available_radios||[]);
+    drawUsbAndTcp(r);
     drawSaved(r.saved_radios||[]);
     if(r.ble_available&&!window._mmAutoScannedFresh&&!(r.connected_radios||[]).length&&!(r.available_radios||[]).length&&!(r.saved_radios||[]).length){window._mmAutoScannedFresh=true;scan();}
   }catch(e){}
 }
-function drawConn(cs){
-  window._cn=cs;
-  if(!cs.length){$('connBox').innerHTML='<div class="m" style="padding-top:8px;border-top:1px solid #334155">No radios currently connected.</div>';return;}
-  $('connBox').innerHTML=cs.map((c,i)=>{
-    const roleBadge=c.role==='active'?'<span class="b b-act">ACTIVE RADIO</span>':'<span class="b b-stb">CONNECTED &middot; STANDBY</span>';
-    const cacheBadge=c.fastCached?'<span class="b b-cac">CACHED</span>':'';
-    const batt=c.battery!==null&&c.battery!==undefined?` &middot; Batt: ${c.battery}%`:'';
-    const sats=c.sats!==null&&c.sats!==undefined?` &middot; Sats: ${c.sats}`:'';
-    const actBtn=c.role==='active'?'<button class="g" disabled>Active Radio</button>':`<button onclick="conn(window._cn[${i}])">Make Active</button>`;
-    return `<div class="r"><div><b>${c.name}</b>${roleBadge}${cacheBadge}<div class="m">${c.type.toUpperCase()} &middot; ${c.address} &middot; Radio DB: ${c.radioDb} &middot; Live GPS: ${c.liveGps}${batt}${sats}</div></div><div class="btns">${actBtn}<button class="s" onclick="syncHist('${c.address}')" title="Pull Store & Forward offline history">Sync History</button><button class="d" onclick="discOne('${c.address}')">Drop</button></div></div>`;
-  }).join('');
+
+function fillEdit(i){
+  const x=window._sv[i];if(!x)return;
+  $('inName').value=x.name;
+  $('inType').value=isTcpAddr(x.address)?'tcp':(x.type||'ble');
+  $('inAddr').value=x.address;
+  $('inName').focus();
 }
-function drawAvail(ds){
-  window._av=ds;
-  if(!ds.length){$('ls').innerHTML='<div class="m">No additional disconnected radios seen in last scan. Click "Scan Radios" to search.</div>';return;}
-  $('ls').innerHTML=ds.map((d,i)=>{
-    const syn=d.state==='syncing'?`<span class="b b-syn">SYNCING (${d.packets||0} pkts)</span>`:'';
-    const cac=d.cached?'<span class="b b-cac">CACHED</span>':'';
-    const b=d.state==='syncing'?'<button class="s" disabled>Connecting...</button>':`<button onclick="conn(window._av[${i}])">Connect</button>`;
-    const sig=d.os_connected?' &middot; <span style="color:#38bdf8">Windows BLE Link Ready</span>':(d.rssi?` &middot; ${d.rssi} dBm`:'');
-    const seen=d.seen_ts?` &middot; seen ${ago(d.seen_ts)}`:'';
-    return `<div class="r"><div><b>${d.name}</b>${syn}${cac}<div class="m">${d.type.toUpperCase()} &middot; ${d.address}${sig}${seen}</div></div><div class="btns">${b}</div></div>`;
-  }).join('');
+async function connectPhoneRelay(){
+  $('mmTcpHost').value='127.0.0.1:4403';
+  if(!$('mmTcpName').value.trim())$('mmTcpName').value='Phone Relay (:4403)';
+  await connectTcpNode();
 }
-function drawSaved(sv){
-  window._sv=sv;
-  if(!sv.length){$('savedBox').innerHTML='<div class="m" style="padding-top:8px;border-top:1px solid #334155">No saved radios or cache entries.</div>';return;}
-  $('savedBox').innerHTML=sv.map((x,i)=>{
-    const stBadge=x.state==='active'?'<span class="b b-act">ACTIVE</span>':(x.state==='standby'?'<span class="b b-stb">STANDBY</span>':(x.state==='syncing'?'<span class="b b-syn">SYNCING</span>':'<span class="b b-off">OFFLINE</span>'));
-    const cInfo=x.cached?`Cache: ${x.cachedNodes} nodes, ${x.cachedChannels} ch, ${x.cachedMessages||0} msgs (updated ${ago(x.cacheUpdated)})`:'Cache: empty (next connect runs full sync)';
-    const connBtn=(x.state==='offline')?`<button onclick="conn(window._sv[${i}])">Connect</button>`:'';
-    const clrBtn=x.cached?`<button class="w" onclick="clearCache('${x.address}')">Clear Cache</button>`:'';
-    return `<div class="r"><div><b>${x.name}</b>${stBadge}<div class="m">${x.type.toUpperCase()} &middot; ${x.address} &middot; ${cInfo}</div></div><div class="btns">${connBtn}<button class="s" onclick="fillEdit(${i})">Edit</button>${clrBtn}<button class="d" onclick="removeSaved('${x.address}')">Remove</button></div></div>`;
-  }).join('');
+async function connectUsbAuto(){
+  const btn=$('btnConnectUsb');
+  if(btn){btn.disabled=true;btn.textContent='Probing USB...';}
+  try{
+    const r=await fetch('api/scan').then(x=>x.json());
+    const all=[].concat(r.connected_radios||[],r.available_radios||[],r.saved_radios||[]);
+    const usb=all.find(x=>String(x.type||'').toLowerCase()==='usb'&&!isTcpAddr(x.address));
+    if(usb){
+      await conn({type:'usb',address:usb.address,name:usb.name});
+    }else{
+      $('inType').value='usb';
+      $('inAddr').placeholder='COM3 or /dev/ttyACM0';
+      $('inAddr').focus();
+      $('usbBody').textContent='No USB serial port detected yet. Plug in USB-C OTG / CP210x / CH340 or enter COMx / /dev/ttyACM0 below.';
+    }
+  }catch(e){}
+  finally{
+    if(btn){btn.disabled=false;btn.textContent='Connect USB';}
+    poll();
+  }
 }
-function fillEdit(i){const x=window._sv[i];if(!x)return;$('inName').value=x.name;$('inType').value=x.type;$('inAddr').value=x.address;$('inName').focus();}
+async function sendBridgePing(){
+  const btn=$('btnModalSendPing');
+  if(btn)btn.disabled=true;
+  try{
+    await fetch('api/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    setTimeout(pollLogs,150);
+  }catch(e){}
+  finally{if(btn)btn.disabled=false;}
+}
+async function connectTcpNode(){
+  const h=$('mmTcpHost').value.trim();if(!h)return;
+  const n=$('mmTcpName').value.trim()||('TCP '+h);
+  const clean=h.replace(/^(tcp:|\/dev\/tcp\/)/i,'').replace(/\/+$/,'');
+  if(!clean)return;
+  const ad='/dev/tcp/'+clean;
+  await fetch('api/known/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'usb',address:ad,name:n})});
+  await fetch('api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'usb',address:ad,name:n})});
+  $('mmTcpHost').value='';
+  poll();
+}
 async function saveManual(){
-  const name=$('inName').value.trim(),type=$('inType').value,address=$('inAddr').value.trim();
+  const name=$('inName').value.trim(),rawType=$('inType').value;
+  let address=$('inAddr').value.trim();
   if(!address)return;
-  await fetch('api/known/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name||address,type,address})});
+  let rtype=rawType;
+  if(rawType==='tcp'||isTcpAddr(address)){
+    const clean=address.replace(/^(tcp:|\/dev\/tcp\/)/i,'').replace(/\/+$/,'');
+    address='/dev/tcp/'+clean;
+    rtype='usb';
+  }
+  await fetch('api/known/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name||address,type:rtype,address})});
   $('inName').value='';$('inAddr').value='';poll();
 }
 async function clearCache(addr){
@@ -3181,17 +4571,988 @@ async function clearCache(addr){
 async function removeSaved(addr){
   await fetch('api/known/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});poll();
 }
-async function scan(){$('sb').disabled=true;$('sb').textContent='Scanning...';try{await fetch('api/scan');await poll();}finally{$('sb').disabled=false;$('sb').textContent='Scan Radios';}}
-async function conn(o){await fetch('api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});poll();}
+async function scan(){
+  const b=$('sb');b.disabled=true;b.textContent='Scanning...';
+  try{await fetch('api/scan');await poll();}
+  finally{b.disabled=false;b.innerHTML='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><span>Scan BLE</span>';}
+}
+async function conn(o){
+  const payload=Object.assign({},o||{});
+  if(isTcpAddr(payload.address))payload.type='usb';
+  await fetch('api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  poll();
+}
 async function discAll(){await fetch('api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});poll();}
 async function syncHist(addr){await fetch('api/history/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});setTimeout(poll,1000);}
 async function discOne(addr){await fetch('api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:addr})});poll();}
+
 poll();pollLogs();setInterval(poll,1500);setInterval(pollLogs,1000);
 </script><script src="api/pin-ui.js?v=20261129_193111"></script>
 </body></html>"""
 
+_RADIO_CONFIG_SCHEMAS = {
+    "device": ("device", (
+        ("role", "role", "int", (), None),
+        ("serialEnabled", "serial_enabled", "bool", (), None),
+        ("buttonGpio", "button_gpio", "uint", (), None),
+        ("buzzerGpio", "buzzer_gpio", "uint", (), None),
+        ("rebroadcastMode", "rebroadcast_mode", "int", (), None),
+        ("nodeInfoBroadcastSecs", "node_info_broadcast_secs", "uint", (), 10800),
+        ("doubleTapAsButtonPress", "double_tap_as_button_press", "bool", (), None),
+        ("isManaged", "is_managed", "bool", (), None),
+        ("disableTripleClick", "disable_triple_click", "bool", (), None),
+        ("tzdef", "tzdef", "str", (), None),
+        ("ledHeartbeatDisabled", "led_heartbeat_disabled", "bool", (), None),
+        ("buzzerMode", "buzzer_mode", "int", (), None),
+    )),
+    "position": ("position", (
+        ("positionBroadcastSecs", "position_broadcast_secs", "uint", (), None),
+        ("smartPositionEnabled", "position_broadcast_smart_enabled", "bool", ("positionBroadcastSmartEnabled",), None),
+        ("fixedPosition", "fixed_position", "bool", (), None),
+        ("gpsEnabled", "gps_enabled", "bool", (), None),
+        ("gpsUpdateInterval", "gps_update_interval", "uint", (), 120),
+        ("gpsAttemptTime", "gps_attempt_time", "uint", (), None),
+        ("positionFlags", "position_flags", "uint", (), None),
+        ("rxGpio", "rx_gpio", "uint", (), None),
+        ("txGpio", "tx_gpio", "uint", (), None),
+        ("broadcastSmartMinimumDistance", "broadcast_smart_minimum_distance", "uint", (), None),
+        ("broadcastSmartMinimumIntervalSecs", "broadcast_smart_minimum_interval_secs", "uint", (), None),
+        ("gpsEnGpio", "gps_en_gpio", "uint", (), None),
+        ("gpsMode", "gps_mode", "int", (), None),
+    )),
+    "power": ("power", (
+        ("isPowerSaving", "is_power_saving", "bool", (), None),
+        ("onBatteryShutdownAfterSecs", "on_battery_shutdown_after_secs", "uint", (), None),
+        ("adcMultiplierOverride", "adc_multiplier_override", "float", (), None),
+        ("waitBluetoothSecs", "wait_bluetooth_secs", "uint", (), None),
+        ("sdsSecs", "sds_secs", "uint", (), None),
+        ("lsSecs", "ls_secs", "uint", (), None),
+        ("minWakeSecs", "min_wake_secs", "uint", (), None),
+        ("deviceBatteryInaAddress", "device_battery_ina_address", "uint", (), None),
+    )),
+    "network": ("network", (
+        ("wifiEnabled", "wifi_enabled", "bool", (), None),
+        ("wifiSsid", "wifi_ssid", "str", (), None),
+        ("wifiPsk", "wifi_psk", "str", (), None),
+        ("ntpServer", "ntp_server", "str", (), None),
+        ("ethEnabled", "eth_enabled", "bool", (), None),
+        ("addressMode", "address_mode", "int", (), None),
+        ("ipv4Config", "ipv4_config", "ipv4", (), None),
+        ("rsyslogServer", "rsyslog_server", "str", (), None),
+        ("enabledProtocols", "enabled_protocols", "uint", (), None),
+        ("ipv6Enabled", "ipv6_enabled", "bool", (), None),
+    )),
+    "display": ("display", (
+        ("screenOnSecs", "screen_on_secs", "uint", (), None),
+        ("gpsFormat", "gps_format", "int", (), None),
+        ("autoScreenCarouselSecs", "auto_screen_carousel_secs", "uint", (), None),
+        ("compassNorthTop", "compass_north_top", "bool", (), None),
+        ("flipScreen", "flip_screen", "bool", (), None),
+        ("units", "units", "int", (), None),
+        ("oled", "oled", "int", (), None),
+        ("displaymode", "displaymode", "int", ("displayMode",), None),
+        ("headingBold", "heading_bold", "bool", (), None),
+        ("wakeOnTapOrMotion", "wake_on_tap_or_motion", "bool", (), None),
+        ("compassOrientation", "compass_orientation", "int", (), None),
+        ("use12hClock", "use_12h_clock", "bool", (), None),
+        ("useLongNodeName", "use_long_node_name", "bool", (), None),
+        ("enableMessageBubbles", "enable_message_bubbles", "bool", (), None),
+    )),
+    "lora": ("lora", (
+        ("usePreset", "use_preset", "bool", (), None),
+        ("modemPreset", "modem_preset", "int", (), None),
+        ("bandwidth", "bandwidth", "uint", (), None),
+        ("spreadFactor", "spread_factor", "uint", (), None),
+        ("codingRate", "coding_rate", "uint", (), None),
+        ("frequencyOffset", "frequency_offset", "float", (), None),
+        ("region", "region", "int", (), None),
+        ("hopLimit", "hop_limit", "hop_limit", (), 3),
+        ("txEnabled", "tx_enabled", "bool", (), None),
+        ("txPower", "tx_power", "int", (), None),
+        ("channelNum", "channel_num", "uint", (), None),
+        ("overrideDutyCycle", "override_duty_cycle", "bool", (), None),
+        ("sx126xRxBoostedGain", "sx126x_rx_boosted_gain", "bool", (), None),
+        ("overrideFrequency", "override_frequency", "float", (), None),
+        ("paFanDisabled", "pa_fan_disabled", "bool", (), None),
+        ("ignoreIncoming", "ignore_incoming", "uint_list", (), None),
+        ("ignoreMqtt", "ignore_mqtt", "bool", (), None),
+        ("configOkToMqtt", "config_ok_to_mqtt", "bool", (), None),
+        ("femLnaMode", "fem_lna_mode", "int", (), None),
+        ("serialHalOnly", "serial_hal_only", "bool", (), None),
+    )),
+    "bluetooth": ("bluetooth", (
+        ("enabled", "enabled", "bool", (), None),
+        ("mode", "mode", "int", (), None),
+        ("fixedPin", "fixed_pin", "uint", (), None),
+    )),
+    "security": ("security", (
+        ("isManaged", "is_managed", "bool", (), None),
+        ("serialEnabled", "serial_enabled", "bool", (), None),
+        ("debugLogApiEnabled", "debug_log_api_enabled", "bool", (), None),
+        ("adminChannelEnabled", "admin_channel_enabled", "bool", (), None),
+    )),
+}
+
+_MODULE_CONFIG_SCHEMAS = {
+    "mqtt": ("mqtt", (
+        ("enabled", "enabled", "bool", (), None),
+        ("address", "address", "str", (), "mqtt.meshtastic.org"),
+        ("username", "username", "str", (), None),
+        ("password", "password", "str", (), None),
+        ("encryptionEnabled", "encryption_enabled", "bool", (), None),
+        ("jsonEnabled", "json_enabled", "bool", (), None),
+        ("tlsEnabled", "tls_enabled", "bool", (), None),
+        ("root", "root", "str", (), None),
+        ("proxyToClientEnabled", "proxy_to_client_enabled", "bool", (), None),
+        ("mapReportingEnabled", "map_reporting_enabled", "bool", (), None),
+        ("mapReportSettings", "map_report_settings", "map_report", (), None),
+    )),
+    "serial": ("serial", (
+        ("enabled", "enabled", "bool", (), None),
+        ("echo", "echo", "bool", (), None),
+        ("rxd", "rxd", "uint", (), None),
+        ("txd", "txd", "uint", (), None),
+        ("baud", "baud", "int", (), None),
+        ("timeout", "timeout", "uint", (), None),
+        ("mode", "mode", "int", (), None),
+        ("overrideConsoleSerialPort", "override_console_serial_port", "bool", (), None),
+    )),
+    "externalNotification": ("external_notification", (
+        ("enabled", "enabled", "bool", (), None),
+        ("outputMs", "output_ms", "uint", (), None),
+        ("output", "output", "uint", (), None),
+        ("active", "active", "bool", (), None),
+        ("alertMessage", "alert_message", "bool", (), None),
+        ("alertBell", "alert_bell", "bool", (), None),
+        ("usePwm", "use_pwm", "bool", (), None),
+        ("outputVibra", "output_vibra", "uint", (), None),
+        ("outputBuzzer", "output_buzzer", "uint", (), None),
+        ("alertMessageVibra", "alert_message_vibra", "bool", (), None),
+        ("alertMessageBuzzer", "alert_message_buzzer", "bool", (), None),
+        ("alertBellVibra", "alert_bell_vibra", "bool", (), None),
+        ("alertBellBuzzer", "alert_bell_buzzer", "bool", (), None),
+        ("nagTimeout", "nag_timeout", "uint", (), None),
+        ("useI2sAsBuzzer", "use_i2s_as_buzzer", "bool", (), None),
+    )),
+    "storeForward": ("store_forward", (
+        ("enabled", "enabled", "bool", (), None),
+        ("heartbeat", "heartbeat", "bool", (), None),
+        ("records", "records", "uint", (), None),
+        ("historyReturnMax", "history_return_max", "uint", (), None),
+        ("historyReturnWindow", "history_return_window", "uint", (), None),
+        ("isServer", "is_server", "bool", (), None),
+    )),
+    "rangeTest": ("range_test", (
+        ("enabled", "enabled", "bool", (), None),
+        ("sender", "sender", "uint", (), None),
+        ("save", "save", "bool", (), None),
+        ("clearOnReboot", "clear_on_reboot", "bool", (), None),
+    )),
+    "telemetry": ("telemetry", (
+        ("deviceUpdateInterval", "device_update_interval", "uint", (), 1800),
+        ("environmentUpdateInterval", "environment_update_interval", "uint", (), None),
+        ("environmentMeasurementEnabled", "environment_measurement_enabled", "bool", (), None),
+        ("environmentScreenEnabled", "environment_screen_enabled", "bool", (), None),
+        ("environmentDisplayFahrenheit", "environment_display_fahrenheit", "bool", (), None),
+        ("airQualityEnabled", "air_quality_enabled", "bool", (), None),
+        ("airQualityInterval", "air_quality_interval", "uint", (), None),
+        ("powerMeasurementEnabled", "power_measurement_enabled", "bool", (), None),
+        ("powerUpdateInterval", "power_update_interval", "uint", (), None),
+        ("powerScreenEnabled", "power_screen_enabled", "bool", (), None),
+        ("healthMeasurementEnabled", "health_measurement_enabled", "bool", (), None),
+        ("healthUpdateInterval", "health_update_interval", "uint", (), None),
+        ("healthScreenEnabled", "health_screen_enabled", "bool", (), None),
+        ("deviceTelemetryEnabled", "device_telemetry_enabled", "bool", (), None),
+        ("airQualityScreenEnabled", "air_quality_screen_enabled", "bool", (), None),
+    )),
+    "cannedMessage": ("canned_message", (
+        ("rotary1Enabled", "rotary1_enabled", "bool", (), None),
+        ("inputbrokerPinA", "inputbroker_pin_a", "uint", (), None),
+        ("inputbrokerPinB", "inputbroker_pin_b", "uint", (), None),
+        ("inputbrokerPinPress", "inputbroker_pin_press", "uint", (), None),
+        ("inputbrokerEventCw", "inputbroker_event_cw", "int", (), None),
+        ("inputbrokerEventCcw", "inputbroker_event_ccw", "int", (), None),
+        ("inputbrokerEventPress", "inputbroker_event_press", "int", (), None),
+        ("updown1Enabled", "updown1_enabled", "bool", (), None),
+        ("enabled", "enabled", "bool", (), None),
+        ("allowInputSource", "allow_input_source", "str", (), None),
+        ("sendBell", "send_bell", "bool", (), None),
+    )),
+    "audio": ("audio", (
+        ("codec2Enabled", "codec2_enabled", "bool", (), None),
+        ("pttPin", "ptt_pin", "uint", (), None),
+        ("bitrate", "bitrate", "int", (), None),
+        ("i2sWs", "i2s_ws", "uint", (), None),
+        ("i2sSd", "i2s_sd", "uint", (), None),
+        ("i2sDin", "i2s_din", "uint", (), None),
+        ("i2sSck", "i2s_sck", "uint", (), None),
+    )),
+    "remoteHardware": ("remote_hardware", (
+        ("enabled", "enabled", "bool", (), None),
+        ("allowUndefinedPinAccess", "allow_undefined_pin_access", "bool", (), None),
+        ("availablePins", "available_pins", "hw_pins", (), None),
+    )),
+    "neighborInfo": ("neighbor_info", (
+        ("enabled", "enabled", "bool", (), None),
+        ("updateInterval", "update_interval", "uint", (), None),
+        ("transmitOverLora", "transmit_over_lora", "bool", (), None),
+    )),
+    "ambientLighting": ("ambient_lighting", (
+        ("ledState", "led_state", "bool", (), None),
+        ("current", "current", "uint", (), None),
+        ("red", "red", "uint", (), None),
+        ("green", "green", "uint", (), None),
+        ("blue", "blue", "uint", (), None),
+    )),
+    "detectionSensor": ("detection_sensor", (
+        ("enabled", "enabled", "bool", (), None),
+        ("minimumBroadcastSecs", "minimum_broadcast_secs", "uint", (), None),
+        ("stateBroadcastSecs", "state_broadcast_secs", "uint", (), None),
+        ("sendBell", "send_bell", "bool", (), None),
+        ("name", "name", "str", (), None),
+        ("monitorPin", "monitor_pin", "uint", (), None),
+        ("detectionTriggerType", "detection_trigger_type", "int", (), None),
+        ("usePullup", "use_pullup", "bool", (), None),
+    )),
+    "paxcounter": ("paxcounter", (
+        ("enabled", "enabled", "bool", (), None),
+        ("paxcounterUpdateInterval", "paxcounter_update_interval", "uint", (), None),
+        ("wifiThreshold", "wifi_threshold", "int", (), None),
+        ("bleThreshold", "ble_threshold", "int", (), None),
+    )),
+}
+
+def _parse_ipv4_u32(val):
+    if val is None or val == "":
+        return 0
+    if isinstance(val, bool):
+        raise ValueError("Invalid IPv4 value")
+    if isinstance(val, int):
+        if 0 <= val <= 0xFFFFFFFF:
+            return val
+        raise ValueError("IPv4 integer out of range")
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer() or val < 0 or val > 0xFFFFFFFF:
+            raise ValueError("Invalid IPv4 value")
+        return int(val)
+    s = str(val).strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        n = int(s)
+        if 0 <= n <= 0xFFFFFFFF:
+            return n
+        raise ValueError("IPv4 integer out of range")
+    import ipaddress
+    octets = ipaddress.IPv4Address(s).packed
+    return octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)
+
+def _format_ipv4_u32(val):
+    v = int(val or 0) & 0xFFFFFFFF
+    if v == 0:
+        return ""
+    return f"{v & 0xff}.{(v >> 8) & 0xff}.{(v >> 16) & 0xff}.{(v >> 24) & 0xff}"
+
+def _coerce_int_checked(raw, key, min_val, max_val):
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"Field '{key}' must be an integer")
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"Field '{key}' must be a finite integer")
+        v = int(raw)
+    elif isinstance(raw, int):
+        v = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError(f"Field '{key}' must be an integer")
+        if "." in s or "e" in s.lower() or "inf" in s.lower() or "nan" in s.lower():
+            f = float(s)
+            if not math.isfinite(f) or not f.is_integer():
+                raise ValueError(f"Field '{key}' must be a finite integer")
+            v = int(f)
+        else:
+            v = int(s, 10)
+    else:
+        raise ValueError(f"Field '{key}' must be an integer")
+    if v < min_val or v > max_val:
+        raise ValueError(f"Field '{key}' out of range [{min_val}, {max_val}]")
+    return v
+
+def _has_proto_field(msg, pattr):
+    if msg is None or not hasattr(msg, pattr):
+        return False
+    desc = getattr(msg, "DESCRIPTOR", None)
+    if desc is not None and hasattr(desc, "fields_by_name"):
+        return pattr in desc.fields_by_name
+    return True
+
+def _read_proto_section(msg, fields_spec):
+    out = {}
+    for jkey, pattr, kind, _aliases, fb_zero in fields_spec:
+        if not _has_proto_field(msg, pattr):
+            continue
+        raw = getattr(msg, pattr)
+        if kind == "bool":
+            out[jkey] = bool(raw)
+        elif kind in ("int", "uint", "hop_limit"):
+            v = int(raw or 0)
+            if fb_zero is not None and v == 0:
+                v = fb_zero
+            out[jkey] = v
+        elif kind == "float":
+            out[jkey] = round(float(raw or 0.0), 6)
+        elif kind == "str":
+            s = str(raw or "")
+            if fb_zero is not None and not s:
+                s = fb_zero
+            out[jkey] = s
+        elif kind == "ipv4":
+            out[jkey] = {
+                "ip": _format_ipv4_u32(getattr(raw, "ip", 0)),
+                "gateway": _format_ipv4_u32(getattr(raw, "gateway", 0)),
+                "subnet": _format_ipv4_u32(getattr(raw, "subnet", 0)),
+                "dns": _format_ipv4_u32(getattr(raw, "dns", 0)),
+            }
+        elif kind == "uint_list":
+            out[jkey] = [int(x) & 0xFFFFFFFF for x in (list(raw or []))]
+        elif kind == "map_report":
+            out[jkey] = {
+                "publishIntervalSecs": int(getattr(raw, "publish_interval_secs", 0) or 0),
+                "positionPrecision": int(getattr(raw, "position_precision", 0) or 0),
+                "shouldReportLocation": bool(getattr(raw, "should_report_location", False)),
+            }
+        elif kind == "hw_pins":
+            pins_out = []
+            for p_item in (list(raw or [])):
+                pins_out.append({
+                    "gpioPin": int(getattr(p_item, "gpio_pin", 0) or 0),
+                    "name": str(getattr(p_item, "name", "") or ""),
+                    "type": int(getattr(p_item, "type", 0) or 0),
+                })
+            out[jkey] = pins_out
+    return out
+
+def _validate_and_coerce_section(payload, fields_spec):
+    updates = []
+    for jkey, pattr, kind, aliases, _fb in fields_spec:
+        src_key = None
+        if jkey in payload:
+            src_key = jkey
+        else:
+            for al in aliases:
+                if al in payload:
+                    src_key = al
+                    break
+        if src_key is None:
+            continue
+        raw = payload[src_key]
+        if kind == "bool":
+            updates.append((pattr, kind, bool(raw)))
+        elif kind == "int":
+            updates.append((pattr, kind, _coerce_int_checked(raw, src_key, -0x80000000, 0x7FFFFFFF)))
+        elif kind == "uint":
+            updates.append((pattr, kind, _coerce_int_checked(raw, src_key, 0, 0xFFFFFFFF)))
+        elif kind == "hop_limit":
+            v_hl = _coerce_int_checked(raw, src_key, 0, 0xFFFFFFFF)
+            updates.append((pattr, kind, max(0, min(7, v_hl))))
+        elif kind == "float":
+            if isinstance(raw, bool) or raw is None:
+                raise ValueError(f"Field '{src_key}' must be a number")
+            fval = float(raw)
+            if not math.isfinite(fval):
+                raise ValueError(f"Field '{src_key}' must be finite")
+            updates.append((pattr, kind, fval))
+        elif kind == "str":
+            updates.append((pattr, kind, str(raw or "")))
+        elif kind == "ipv4":
+            if not isinstance(raw, dict):
+                raise ValueError(f"Field '{src_key}' must be an object")
+            ip_map = {}
+            for k4 in ("ip", "gateway", "subnet", "dns"):
+                if k4 in raw:
+                    ip_map[k4] = _parse_ipv4_u32(raw[k4])
+            updates.append((pattr, kind, ip_map))
+        elif kind == "uint_list":
+            if not isinstance(raw, list):
+                raise ValueError(f"Field '{src_key}' must be a list")
+            if len(raw) > 3:
+                raise ValueError(f"Field '{src_key}' supports at most 3 entries")
+            vals = []
+            for item in raw:
+                if isinstance(item, str) and item.strip().startswith("!"):
+                    n_v = meshweb_hub._node_id_to_num(item.strip())
+                    if n_v is None or n_v == 0xFFFFFFFF:
+                        raise ValueError(f"Invalid node ID in '{src_key}': {item!r}")
+                    vals.append(int(n_v) & 0xFFFFFFFF)
+                else:
+                    vals.append(_coerce_int_checked(item, src_key, 0, 0xFFFFFFFF))
+            updates.append((pattr, kind, vals))
+        elif kind == "map_report":
+            if not isinstance(raw, dict):
+                raise ValueError(f"Field '{src_key}' must be an object")
+            mr_map = {}
+            if "publishIntervalSecs" in raw:
+                mr_map["publish_interval_secs"] = _coerce_int_checked(raw["publishIntervalSecs"], f"{src_key}.publishIntervalSecs", 0, 0xFFFFFFFF)
+            if "positionPrecision" in raw:
+                mr_map["position_precision"] = max(0, min(32, _coerce_int_checked(raw["positionPrecision"], f"{src_key}.positionPrecision", 0, 0xFFFFFFFF)))
+            if "shouldReportLocation" in raw:
+                mr_map["should_report_location"] = bool(raw["shouldReportLocation"])
+            updates.append((pattr, kind, mr_map))
+        elif kind == "hw_pins":
+            if not isinstance(raw, list):
+                raise ValueError(f"Field '{src_key}' must be a list")
+            if len(raw) > 8:
+                raise ValueError(f"Field '{src_key}' supports at most 8 pins")
+            pins_in = []
+            for p_idx, p_obj in enumerate(raw):
+                if not isinstance(p_obj, dict):
+                    raise ValueError(f"Field '{src_key}[{p_idx}]' must be an object")
+                gpio_raw = p_obj.get("gpioPin", p_obj.get("gpio_pin", 0))
+                gpio_v = _coerce_int_checked(0 if gpio_raw is None else gpio_raw, f"{src_key}[{p_idx}].gpioPin", 0, 0xFFFFFFFF)
+                type_raw = p_obj.get("type", 0)
+                type_v = _coerce_int_checked(0 if type_raw is None else type_raw, f"{src_key}[{p_idx}].type", 0, 0xFFFFFFFF)
+                name_v = str(p_obj.get("name") or "")[:15]
+                pins_in.append({"gpio_pin": gpio_v, "name": name_v, "type": type_v})
+            updates.append((pattr, kind, pins_in))
+    return updates
+
+def _apply_section_updates(msg, updates):
+    for pattr, kind, val in updates:
+        if not _has_proto_field(msg, pattr):
+            continue
+        if kind == "ipv4":
+            ic = getattr(msg, pattr)
+            for k4, iv in val.items():
+                if _has_proto_field(ic, k4):
+                    setattr(ic, k4, iv)
+        elif kind == "uint_list":
+            rep = getattr(msg, pattr)
+            del rep[:]
+            rep.extend(val)
+        elif kind == "map_report":
+            mr = getattr(msg, pattr)
+            for k_mr, v_mr in val.items():
+                if _has_proto_field(mr, k_mr):
+                    setattr(mr, k_mr, v_mr)
+        elif kind == "hw_pins":
+            rep_pins = getattr(msg, pattr)
+            del rep_pins[:]
+            for p_d in val:
+                new_p = rep_pins.add()
+                if hasattr(new_p, "gpio_pin"):
+                    new_p.gpio_pin = p_d["gpio_pin"]
+                if hasattr(new_p, "name"):
+                    new_p.name = p_d["name"]
+                if hasattr(new_p, "type"):
+                    new_p.type = p_d["type"]
+        else:
+            setattr(msg, pattr, val)
+
+def _extract_security_keys(sec_msg):
+    pub_b = bytes(getattr(sec_msg, "public_key", b"") or b"")
+    priv_b = bytes(getattr(sec_msg, "private_key", b"") or b"")
+    admin_l = list(getattr(sec_msg, "admin_key", None) or [])
+    return {
+        "publicKey": base64.b64encode(pub_b).decode("ascii") if pub_b else "",
+        "privateKey": "",
+        "hasPrivateKey": bool(priv_b),
+        "adminKeys": [base64.b64encode(bytes(k)).decode("ascii") for k in admin_l if k],
+    }
+
+def _read_metadata_dict(md_obj):
+    if md_obj is None:
+        return None
+    out = {}
+    fw = str(getattr(md_obj, "firmware_version", "") or "")
+    if fw:
+        out["firmwareVersion"] = fw
+    dsv = int(getattr(md_obj, "device_state_version", 0) or 0)
+    if dsv:
+        out["deviceStateVersion"] = dsv
+    hw = getattr(md_obj, "hw_model", None)
+    if hw is not None:
+        hw_s = decode_hw_name(hw)
+        if hw_s:
+            out["hwModel"] = hw_s
+    for j_k, p_k in (
+        ("hasWifi", "hasWifi"),
+        ("hasBluetooth", "hasBluetooth"),
+        ("hasPKC", "hasPKC"),
+        ("canShutdown", "canShutdown"),
+    ):
+        if hasattr(md_obj, p_k):
+            out[j_k] = bool(getattr(md_obj, p_k))
+    return out or None
+
+def _send_admin_fallback(ln, admin_msg):
+    if hasattr(ln, "ensureSessionKey"):
+        try:
+            ln.ensureSessionKey()
+        except Exception:
+            pass
+    if not hasattr(ln, "_sendAdmin"):
+        return False
+    on_resp = None
+    if hasattr(ln, "iface") and ln is not getattr(ln.iface, "localNode", None):
+        on_resp = getattr(ln, "onAckNak", None)
+    ln._sendAdmin(admin_msg, onResponse=on_resp)
+    return True
+
+def _is_self_reply_target_for_radio(ad, sess, iface, reply_id):
+    rid = int(reply_id) & 0xFFFFFFFF
+    if rid <= 0:
+        return False
+    my_num = None
+    try:
+        if iface is not None:
+            if hasattr(iface, "getMyNodeInfo"):
+                my_num = (iface.getMyNodeInfo() or {}).get("num")
+            if not my_num and getattr(iface, "myInfo", None) is not None:
+                my_num = getattr(iface.myInfo, "my_node_num", None)
+    except Exception:
+        my_num = None
+    my_num_i = (int(my_num) & 0xFFFFFFFF) if my_num else None
+    ad_norm = norm_addr(ad)
+    if not my_num_i:
+        info = (sess or {}).get("info") or {}
+        fb_num = meshweb_hub._node_id_to_num(
+            info.get("node_num")
+            or info.get("my_num")
+            or (sess or {}).get("node_num")
+            or (sess or {}).get("my_num")
+            or info.get("node_id")
+            or info.get("my_id")
+        )
+        ce_copy = {}
+        if ad_norm:
+            try:
+                with CACHE._lock:
+                    raw_ce = CACHE.data.get(ad_norm)
+                    if isinstance(raw_ce, dict):
+                        ce_copy = dict(raw_ce)
+            except Exception:
+                ce_copy = {}
+        try:
+            my_num = meshweb_hub._mm_node_num_of_entry_v6(iface, ce_copy, fb_num)
+            my_num_i = (int(my_num) & 0xFFFFFFFF) if my_num else None
+        except Exception:
+            my_num_i = (int(fb_num) & 0xFFFFFFFF) if fb_num else None
+    my_id_l = f"!{my_num_i:08x}" if my_num_i else ""
+    sess_name = ((sess or {}).get("info") or {}).get("name") or ""
+
+    def _matches_self_entry(entry):
+        if not isinstance(entry, dict):
+            return False
+        eid = entry.get("id") or entry.get("packet_id") or entry.get("pkt_id")
+        try:
+            if (int(eid or 0) & 0xFFFFFFFF) != rid:
+                return False
+        except Exception:
+            return False
+        if entry.get("outgoing") or entry.get("from_web"):
+            return True
+        fn = entry.get("from_num")
+        try:
+            if my_num_i and fn is not None and (int(fn) & 0xFFFFFFFF) == my_num_i:
+                return True
+        except Exception:
+            pass
+        f_str = str(entry.get("from") or entry.get("fromId") or "").strip().lower()
+        if my_id_l and f_str == my_id_l:
+            return True
+        return False
+
+    try:
+        st_active = {
+            "connected": True,
+            "addr": meshweb_hub._norm_str(ad),
+            "node_num": my_num_i,
+            "node_id": my_id_l,
+            "name": sess_name,
+            "iface": iface,
+        }
+        for cm in meshweb_hub._build_normalized_chats_v6(st_active):
+            if _matches_self_entry(cm):
+                return True
+    except Exception:
+        pass
+
+    try:
+        st_toks = meshweb_hub._active_radio_tokens({
+            "addr": meshweb_hub._norm_str(ad),
+            "node_num": my_num_i,
+            "node_id": my_id_l,
+            "name": sess_name,
+        })
+        with meshweb_hub._lock:
+            for sk, arr in meshweb_hub._chat_store.items():
+                for m in arr:
+                    if not isinstance(m, dict):
+                        continue
+                    try:
+                        mid = int(m.get("id") or 0) & 0xFFFFFFFF
+                    except Exception:
+                        continue
+                    if mid != rid:
+                        continue
+                    if _matches_self_entry(m):
+                        sc = m.get("scope") or sk
+                        if meshweb_hub._scope_matches_tokens(sc, st_toks) or (
+                            my_num_i and (int(m.get("from_num") or 0) & 0xFFFFFFFF) == my_num_i
+                        ):
+                            return True
+    except Exception:
+        pass
+
+    try:
+        with CACHE._lock:
+            ce = CACHE.data.get(ad_norm) or {}
+            if rid in (ce.get("sent_ids") or ()):
+                return True
+            for m in (ce.get("messages") or []):
+                if not isinstance(m, dict):
+                    continue
+                mid = int(m.get("id") or 0) & 0xFFFFFFFF
+                if mid != rid:
+                    continue
+                if m.get("outgoing"):
+                    return True
+                sig = m.get("sig")
+                if my_num_i and isinstance(sig, (list, tuple)) and sig and (int(sig[0] or 0) & 0xFFFFFFFF) == my_num_i:
+                    return True
+                b64 = m.get("b64")
+                if b64:
+                    try:
+                        fr = mesh_pb2.FromRadio()
+                        fr.ParseFromString(base64.b64decode(b64))
+                        s_num = int(getattr(fr.packet, "from", 0) or 0) & 0xFFFFFFFF
+                        if my_num_i and s_num == my_num_i:
+                            return True
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    return False
+
 class Handler(BaseHTTPRequestHandler):
     _last_503_log = 0.0
+
+    def _active_sess(self):
+        with lock:
+            sess = sessions.get(active_addr)
+            if sess and _iface_alive(sess["iface"]):
+                return active_addr, sess
+        return None, None
+
+    def _target_addr_for_read(self):
+        with lock:
+            if active_addr and active_addr in sessions:
+                return active_addr
+            if preferred_addr:
+                return preferred_addr
+        addrs = CACHE.all_addresses()
+        return addrs[0] if addrs else ""
+
+    def _read_channels_payload(self):
+        ad, sess = self._active_sess()
+        iface = sess["iface"] if sess else None
+        read_ad = ad or self._target_addr_for_read()
+        by_idx = {}
+        ln = getattr(iface, "localNode", None) if iface is not None else None
+        if ln is not None and getattr(ln, "channels", None):
+            for idx_pos, ch_p in enumerate(ln.channels):
+                try:
+                    eff_i = int(getattr(ch_p, "index", idx_pos) or idx_pos)
+                    if 0 <= eff_i <= 7:
+                        st_p = getattr(ch_p, "settings", None)
+                        ms_p = getattr(st_p, "module_settings", None) if st_p is not None else None
+                        pp_v = int(getattr(ms_p, "position_precision", 0) or 0) if ms_p is not None else 0
+                        im_v = bool(getattr(ms_p, "is_muted", False)) if ms_p is not None else False
+                        by_idx[eff_i] = {
+                            "index": eff_i,
+                            "role": int(getattr(ch_p, "role", 0) or 0),
+                            "name": str(getattr(st_p, "name", "") or "") if st_p is not None else "",
+                            "pskBase64": base64.b64encode(bytes(getattr(st_p, "psk", b"") or b"")).decode("ascii") if st_p is not None else "",
+                            "uplinkEnabled": bool(getattr(st_p, "uplink_enabled", False)) if st_p is not None else False,
+                            "downlinkEnabled": bool(getattr(st_p, "downlink_enabled", False)) if st_p is not None else False,
+                            "positionPrecision": pp_v,
+                            "isMuted": im_v,
+                            "moduleSettings": {"positionPrecision": pp_v, "isMuted": im_v},
+                        }
+                except Exception:
+                    pass
+        if not by_idx and read_ad:
+            with CACHE._lock:
+                ce = CACHE.data.get(norm_addr(read_ad)) or {}
+                ch_map = dict(ce.get("channels") or {})
+            for k, b64 in ch_map.items():
+                try:
+                    fr = mesh_pb2.FromRadio()
+                    fr.ParseFromString(base64.b64decode(b64))
+                    ch_p = fr.channel
+                    eff_i = int(ch_p.index)
+                    if 0 <= eff_i <= 7:
+                        st_p = ch_p.settings
+                        ms_p = getattr(st_p, "module_settings", None)
+                        pp_v = int(getattr(ms_p, "position_precision", 0) or 0) if ms_p is not None else 0
+                        im_v = bool(getattr(ms_p, "is_muted", False)) if ms_p is not None else False
+                        by_idx[eff_i] = {
+                            "index": eff_i,
+                            "role": int(ch_p.role),
+                            "name": str(st_p.name or ""),
+                            "pskBase64": base64.b64encode(bytes(st_p.psk or b"")).decode("ascii"),
+                            "uplinkEnabled": bool(st_p.uplink_enabled),
+                            "downlinkEnabled": bool(st_p.downlink_enabled),
+                            "positionPrecision": pp_v,
+                            "isMuted": im_v,
+                            "moduleSettings": {"positionPrecision": pp_v, "isMuted": im_v},
+                        }
+                except Exception:
+                    pass
+        if not by_idx and read_ad:
+            with meshweb_hub._lock:
+                raw_ch = dict((meshweb_hub._raw_cfg_by_addr.get(norm_addr(read_ad)) or {}).get("channels") or {})
+            for k, raw_b in raw_ch.items():
+                try:
+                    fr = mesh_pb2.FromRadio()
+                    fr.ParseFromString(raw_b)
+                    ch_p = fr.channel
+                    eff_i = int(ch_p.index)
+                    if 0 <= eff_i <= 7:
+                        st_p = ch_p.settings
+                        ms_p = getattr(st_p, "module_settings", None)
+                        pp_v = int(getattr(ms_p, "position_precision", 0) or 0) if ms_p is not None else 0
+                        im_v = bool(getattr(ms_p, "is_muted", False)) if ms_p is not None else False
+                        by_idx[eff_i] = {
+                            "index": eff_i,
+                            "role": int(ch_p.role),
+                            "name": str(st_p.name or ""),
+                            "pskBase64": base64.b64encode(bytes(st_p.psk or b"")).decode("ascii"),
+                            "uplinkEnabled": bool(st_p.uplink_enabled),
+                            "downlinkEnabled": bool(st_p.downlink_enabled),
+                            "positionPrecision": pp_v,
+                            "isMuted": im_v,
+                            "moduleSettings": {"positionPrecision": pp_v, "isMuted": im_v},
+                        }
+                except Exception:
+                    pass
+        out_chs = []
+        for idx in range(8):
+            if idx in by_idx:
+                out_chs.append(by_idx[idx])
+            else:
+                pp_def = 14 if idx == 0 else 0
+                out_chs.append({
+                    "index": idx,
+                    "role": 1 if idx == 0 else 0,
+                    "name": "LongFast" if idx == 0 else "",
+                    "pskBase64": "AQ==" if idx == 0 else "",
+                    "uplinkEnabled": False,
+                    "downlinkEnabled": False,
+                    "positionPrecision": pp_def,
+                    "isMuted": False,
+                    "moduleSettings": {"positionPrecision": pp_def, "isMuted": False},
+                })
+        return {"ok": True, "connected": bool(sess is not None), "channels": out_chs}
+
+    def _read_radio_config_payload(self):
+        ad, sess = self._active_sess()
+        iface = sess["iface"] if sess else None
+        read_ad = ad or self._target_addr_for_read()
+        snap = {
+            "lora": {
+                "usePreset": True, "modemPreset": 0, "bandwidth": 0, "spreadFactor": 0, "codingRate": 0,
+                "frequencyOffset": 0.0, "region": 1, "hopLimit": 3, "txPower": 30, "txEnabled": True,
+                "channelNum": 0, "overrideDutyCycle": False, "sx126xRxBoostedGain": False,
+                "overrideFrequency": 0.0, "paFanDisabled": False, "ignoreIncoming": [],
+                "ignoreMqtt": False, "configOkToMqtt": False, "femLnaMode": 0, "serialHalOnly": False,
+            },
+            "user": {"longName": "", "shortName": "", "isLicensed": False, "isUnmessagable": False},
+            "device": {
+                "role": 0, "serialEnabled": True, "buttonGpio": 0, "buzzerGpio": 0, "rebroadcastMode": 0,
+                "nodeInfoBroadcastSecs": 10800, "doubleTapAsButtonPress": False, "isManaged": False,
+                "disableTripleClick": False, "tzdef": "", "ledHeartbeatDisabled": False, "buzzerMode": 0,
+            },
+            "position": {
+                "positionBroadcastSecs": 0, "smartPositionEnabled": True, "fixedPosition": False,
+                "gpsEnabled": False, "gpsUpdateInterval": 120, "gpsAttemptTime": 0, "positionFlags": 0,
+                "rxGpio": 0, "txGpio": 0, "broadcastSmartMinimumDistance": 0,
+                "broadcastSmartMinimumIntervalSecs": 0, "gpsEnGpio": 0, "gpsMode": 1,
+            },
+            "power": {
+                "isPowerSaving": False, "onBatteryShutdownAfterSecs": 0, "adcMultiplierOverride": 0.0,
+                "waitBluetoothSecs": 0, "sdsSecs": 0, "lsSecs": 0, "minWakeSecs": 0, "deviceBatteryInaAddress": 0,
+            },
+            "network": {
+                "wifiEnabled": False, "wifiSsid": "", "wifiPsk": "", "ntpServer": "", "ethEnabled": False,
+                "addressMode": 0, "ipv4Config": {"ip": "", "gateway": "", "subnet": "", "dns": ""},
+                "rsyslogServer": "", "enabledProtocols": 0, "ipv6Enabled": False,
+            },
+            "display": {
+                "screenOnSecs": 0, "gpsFormat": 0, "autoScreenCarouselSecs": 0, "compassNorthTop": False,
+                "flipScreen": False, "units": 0, "oled": 0, "displaymode": 0, "headingBold": False,
+                "wakeOnTapOrMotion": False, "compassOrientation": 0, "use12hClock": False,
+                "useLongNodeName": False, "enableMessageBubbles": False,
+            },
+            "bluetooth": {"enabled": False, "mode": 0, "fixedPin": 0},
+            "security": {
+                "publicKey": "", "privateKey": "", "hasPrivateKey": False, "adminKeys": [],
+                "isManaged": False, "serialEnabled": False, "debugLogApiEnabled": False, "adminChannelEnabled": False,
+            },
+            "mqtt": {
+                "enabled": False, "address": "mqtt.meshtastic.org", "username": "", "password": "",
+                "encryptionEnabled": True, "jsonEnabled": False, "tlsEnabled": False, "root": "",
+                "proxyToClientEnabled": False, "mapReportingEnabled": False,
+                "mapReportSettings": {"publishIntervalSecs": 0, "positionPrecision": 0, "shouldReportLocation": False},
+            },
+            "serial": {
+                "enabled": False, "echo": False, "rxd": 0, "txd": 0, "baud": 0,
+                "timeout": 0, "mode": 0, "overrideConsoleSerialPort": False,
+            },
+            "externalNotification": {
+                "enabled": False, "outputMs": 0, "output": 0, "active": False, "alertMessage": False,
+                "alertBell": False, "usePwm": False, "outputVibra": 0, "outputBuzzer": 0,
+                "alertMessageVibra": False, "alertMessageBuzzer": False, "alertBellVibra": False,
+                "alertBellBuzzer": False, "nagTimeout": 0, "useI2sAsBuzzer": False,
+            },
+            "storeForward": {
+                "enabled": False, "heartbeat": False, "records": 0,
+                "historyReturnMax": 0, "historyReturnWindow": 0, "isServer": False,
+            },
+            "rangeTest": {"enabled": False, "sender": 0, "save": False, "clearOnReboot": False},
+            "telemetry": {
+                "deviceUpdateInterval": 1800, "environmentUpdateInterval": 0,
+                "environmentMeasurementEnabled": False, "environmentScreenEnabled": False,
+                "environmentDisplayFahrenheit": False, "airQualityEnabled": False, "airQualityInterval": 0,
+                "powerMeasurementEnabled": False, "powerUpdateInterval": 0, "powerScreenEnabled": False,
+                "healthMeasurementEnabled": False, "healthUpdateInterval": 0, "healthScreenEnabled": False,
+                "deviceTelemetryEnabled": False, "airQualityScreenEnabled": False,
+            },
+            "cannedMessage": {
+                "rotary1Enabled": False, "inputbrokerPinA": 0, "inputbrokerPinB": 0,
+                "inputbrokerPinPress": 0, "inputbrokerEventCw": 0, "inputbrokerEventCcw": 0,
+                "inputbrokerEventPress": 0, "updown1Enabled": False, "enabled": False,
+                "allowInputSource": "", "sendBell": False, "messages": "",
+            },
+            "audio": {
+                "codec2Enabled": False, "pttPin": 0, "bitrate": 0,
+                "i2sWs": 0, "i2sSd": 0, "i2sDin": 0, "i2sSck": 0,
+            },
+            "remoteHardware": {"enabled": False, "allowUndefinedPinAccess": False, "availablePins": []},
+            "neighborInfo": {"enabled": False, "updateInterval": 0, "transmitOverLora": False},
+            "ambientLighting": {"ledState": False, "current": 0, "red": 0, "green": 0, "blue": 0},
+            "detectionSensor": {
+                "enabled": False, "minimumBroadcastSecs": 0, "stateBroadcastSecs": 0,
+                "sendBell": False, "name": "", "monitorPin": 0, "detectionTriggerType": 0, "usePullup": False,
+            },
+            "paxcounter": {"enabled": False, "paxcounterUpdateInterval": 0, "wifiThreshold": 0, "bleThreshold": 0},
+        }
+        ce = {}
+        if read_ad:
+            with CACHE._lock:
+                ce = dict(CACHE.data.get(norm_addr(read_ad)) or {})
+        mod_attr = "moduleConfig" if hasattr(mesh_pb2.FromRadio(), "moduleConfig") else "module_config"
+        meta_out = None
+        if ce.get("metadata"):
+            try:
+                fr_md = mesh_pb2.FromRadio()
+                fr_md.ParseFromString(base64.b64decode(ce["metadata"]))
+                if fr_md.HasField("metadata"):
+                    meta_out = _read_metadata_dict(fr_md.metadata)
+            except Exception:
+                pass
+        for _sec, b64 in (ce.get("configs") or {}).items():
+            try:
+                fr = mesh_pb2.FromRadio()
+                fr.ParseFromString(base64.b64decode(b64))
+                cfg = fr.config
+                for jsec, (pattr, spec) in _RADIO_CONFIG_SCHEMAS.items():
+                    if cfg.HasField(pattr):
+                        sub_msg = getattr(cfg, pattr)
+                        snap[jsec].update(_read_proto_section(sub_msg, spec))
+                        if jsec == "security":
+                            snap["security"].update(_extract_security_keys(sub_msg))
+            except Exception:
+                pass
+        for _sec, b64 in (ce.get("modules") or {}).items():
+            try:
+                fr = mesh_pb2.FromRadio()
+                fr.ParseFromString(base64.b64decode(b64))
+                mc = getattr(fr, mod_attr)
+                for jsec, (pattr, spec) in _MODULE_CONFIG_SCHEMAS.items():
+                    if mc.HasField(pattr):
+                        snap[jsec].update(_read_proto_section(getattr(mc, pattr), spec))
+            except Exception:
+                pass
+
+        my_num = None
+        if iface is not None:
+            my_num = (iface.getMyNodeInfo() or {}).get("num") if hasattr(iface, "getMyNodeInfo") else None
+            if getattr(iface, "metadata", None) is not None:
+                live_md = _read_metadata_dict(iface.metadata)
+                if live_md:
+                    meta_out = live_md
+            ln = getattr(iface, "localNode", None)
+            lc = getattr(ln, "localConfig", None) if ln else None
+            if lc is not None:
+                lc_desc = getattr(lc, "DESCRIPTOR", None)
+                lc_is_oneof = bool(lc_desc and "payload_variant" in getattr(lc_desc, "oneofs_by_name", {}))
+                for jsec, (pattr, spec) in _RADIO_CONFIG_SCHEMAS.items():
+                    if hasattr(lc, pattr):
+                        if lc_is_oneof and not lc.HasField(pattr):
+                            continue
+                        sub_msg = getattr(lc, pattr)
+                        snap[jsec].update(_read_proto_section(sub_msg, spec))
+                        if jsec == "security":
+                            snap["security"].update(_extract_security_keys(sub_msg))
+            mc = getattr(ln, "moduleConfig", None) if ln else None
+            if mc is not None:
+                mc_desc = getattr(mc, "DESCRIPTOR", None)
+                mc_is_oneof = bool(mc_desc and "payload_variant" in getattr(mc_desc, "oneofs_by_name", {}))
+                for jsec, (pattr, spec) in _MODULE_CONFIG_SCHEMAS.items():
+                    if hasattr(mc, pattr):
+                        if mc_is_oneof and not mc.HasField(pattr):
+                            continue
+                        snap[jsec].update(_read_proto_section(getattr(mc, pattr), spec))
+            if ln is not None:
+                cm_txt = getattr(ln, "cannedPluginMessage", None)
+                if cm_txt is None:
+                    cm_txt = getattr(ln, "cannedPluginMessageMessages", None)
+                if cm_txt is None:
+                    cm_txt = getattr(ln, "canned_messages", None)
+                if isinstance(cm_txt, str):
+                    snap["cannedMessage"]["messages"] = cm_txt
+            if my_num and isinstance(getattr(iface, "nodesByNum", None), dict) and my_num in iface.nodesByNum:
+                u = (iface.nodesByNum[my_num] or {}).get("user") or {}
+                snap["user"].update({
+                    "longName": str(u.get("longName") or ""),
+                    "shortName": str(u.get("shortName") or ""),
+                    "isLicensed": bool(u.get("isLicensed", False)),
+                    "isUnmessagable": bool(u.get("isUnmessagable", False)),
+                })
+
+        if not snap["user"]["longName"] and ce.get("my_info"):
+            try:
+                mi = mesh_pb2.FromRadio()
+                mi.ParseFromString(base64.b64decode(ce["my_info"]))
+                c_my = int(mi.my_info.my_node_num)
+                nb64 = (ce.get("nodes") or {}).get(str(c_my))
+                if nb64:
+                    fn = mesh_pb2.FromRadio()
+                    fn.ParseFromString(base64.b64decode(nb64))
+                    snap["user"].update({
+                        "longName": str(fn.node_info.user.long_name or ""),
+                        "shortName": str(fn.node_info.user.short_name or ""),
+                        "isLicensed": bool(fn.node_info.user.is_licensed),
+                        "isUnmessagable": bool(getattr(fn.node_info.user, "is_unmessagable", False)),
+                    })
+            except Exception:
+                pass
+        if meta_out:
+            snap["metadata"] = meta_out
+        return {"ok": True, "connected": bool(sess is not None), "config": snap}
 
     def handle_one_request(self):
         try:
@@ -3203,21 +5564,20 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self, "_quiet_log", False):
             return
         code = str(a[1]) if len(a) > 1 else ""
-        if self.path.startswith(("/api/status", "/api/update-status", "/api/update-progress", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_193111", "/api/traceroutes", "/api/map-state", "/api/v1/fromradio")) and code in ("200", "204"):
+        if self.path.startswith(("/api/status", "/api/update-status", "/api/update-progress", "/api/logs", "/api/trace-history", "/api/pair-status", "/api/pin-ui.js?v=20261129_193111", "/api/traceroutes", "/api/map-state", "/api/nodes", "/api/v1/chats", "/api/chats", "/api/channels", "/api/radio-config")) and code in ("200", "204"):
             return
-        if self.path.startswith("/api/v1/toradio") and code == "503":
-            now = time.time()
-            if now - Handler._last_503_log < 15.0:
-                return
-            Handler._last_503_log = now
         print(f"[{ts()}] [HTTP] {self.command} {self.path} -> {code}", flush=True)
 
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, HEAD, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization, X-Requested-With, Cache-Control, Pragma, *")
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Max-Age", "86400")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+
+    def _is_cross_site_browser_req(self):
+        return str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site"
+
+    def _is_disallowed_post_ctype(self):
+        ctype = str(self.headers.get("Content-Type") or "").strip().lower()
+        return bool(ctype) and ctype.startswith(("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"))
 
     def _send(self, body, ctype="application/json", code=200):
         try:
@@ -3244,10 +5604,22 @@ class Handler(BaseHTTPRequestHandler):
         self._send(b"", "text/plain", 200)
 
     def do_GET(self):
+        if self._is_cross_site_browser_req():
+            return self._send(b'{"ok":false,"error":"Cross-site request blocked"}', "application/json", code=403)
         if self.path in ("/", "") or self.path.startswith("/?"):
             return self._send(UI_HTML.encode("utf-8"), "text/html; charset=utf-8")
         if self.path.startswith("/api/status"):
             return self._send(json.dumps(build_ui_payload()).encode("utf-8"), "application/json")
+        if self.path.startswith("/api/nodes"):
+            return self._send(json.dumps(build_all_nodes_payload()).encode("utf-8"), "application/json")
+        if self.path.startswith(("/api/v1/chats", "/api/chats")):
+            st_hub = meshweb_hub._resolve_active_radio()
+            chats_out = meshweb_hub._build_normalized_chats_v6(st_hub)
+            return self._send(json.dumps({"ok": True, "active_name": st_hub.get("name") or "", "chats": chats_out}).encode("utf-8"), "application/json")
+        if self.path.startswith("/api/channels"):
+            return self._send(json.dumps(self._read_channels_payload()).encode("utf-8"), "application/json")
+        if self.path.startswith("/api/radio-config"):
+            return self._send(json.dumps(self._read_radio_config_payload()).encode("utf-8"), "application/json")
         if self.path.startswith("/api/map-state"):
             with lock:
                 act_s = sessions.get(active_addr)
@@ -3261,7 +5633,8 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             if not ms_snap.get("nodes") and os.path.exists(NODES_OUT):
                 try:
-                    ms_snap.update(json.load(open(NODES_OUT, encoding="utf-8")))
+                    with open(NODES_OUT, "r", encoding="utf-8") as f:
+                        ms_snap.update(json.load(f))
                 except Exception:
                     pass
             tr_p = TRACES.payload()
@@ -3288,22 +5661,768 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/scan"):
             scan_all(timeout=6.5, force=True)
             return self._send(json.dumps(build_ui_payload()).encode("utf-8"), "application/json")
-        if self.path.startswith("/api/v1/fromradio"):
+        if self.path.startswith("/api/ping"):
             with lock:
-                pkt = from_q.popleft() if from_q else b""
-                sess = sessions.get(active_addr)
-                iface = sess["iface"] if sess else None
-            if not pkt and iface and hasattr(iface, "_wake_rx"):
-                iface._wake_rx.set()
-            return self._send(pkt, "application/x-protobuf")
-        if self.path.startswith("/json/report"):
-            return self._send(b'{"status":"ok","data":{"airtime":{},"memory":{},"power":{},"radio":{},"wifi":{}}}', "application/json")
+                act_nm = (sessions[active_addr]["info"]["name"] if (active_addr and active_addr in sessions) else "Standby")
+                n_held = len(sessions)
+            print(f"[{ts()}] [PING] Bridge diagnostic ping OK (active={act_nm}, held={n_held})", flush=True)
+            return self._send(json.dumps({"ok": True, "ts": int(time.time()), "active": act_nm, "held": n_held}).encode("utf-8"), "application/json")
         self._send(b"OK", "text/plain")
+
+    def _is_self_reply_target(self, ad, sess, iface, reply_id):
+        return _is_self_reply_target_for_radio(ad, sess, iface, reply_id)
 
     def do_POST(self):
         global mode, preferred_addr, manual_request_addr, active_addr, cancel_epoch
-        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        req = json.loads(raw.decode("utf-8")) if raw else {}
+        if self._is_cross_site_browser_req():
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"Cross-site request blocked"}', "application/json", code=403)
+        if self._is_disallowed_post_ctype():
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"JSON Content-Type required"}', "application/json", code=415)
+        raw_cl = self.headers.get("Content-Length")
+        try:
+            content_len = int(raw_cl or 0)
+        except (ValueError, TypeError):
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"Invalid Content-Length"}', "application/json", code=400)
+        if content_len < 0:
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"Invalid Content-Length"}', "application/json", code=400)
+        if content_len > MAX_HTTP_BODY_BYTES:
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"Payload too large"}', "application/json", code=413)
+        raw = self.rfile.read(content_len) if content_len > 0 else b""
+        try:
+            req = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            return self._send(b'{"ok":false,"error":"Invalid JSON"}', "application/json", code=400)
+        if not isinstance(req, dict):
+            return self._send(b'{"ok":false,"error":"JSON body must be an object"}', "application/json", code=400)
+
+        if self.path.startswith("/api/chat/send"):
+            txt = str(req.get("text") or "").strip()
+            if not txt:
+                return self._send(b'{"ok":false,"error":"Message text is required"}', "application/json", code=400)
+            raw_reply = req.get("replyId") if "replyId" in req else req.get("reply_id")
+            reply_id = 0
+            if raw_reply is not None and raw_reply != "":
+                if isinstance(raw_reply, bool):
+                    return self._send(b'{"ok":false,"error":"Invalid replyId"}', "application/json", code=400)
+                try:
+                    if isinstance(raw_reply, float) and not raw_reply.is_integer():
+                        raise ValueError("non-integer")
+                    reply_id = int(raw_reply)
+                except Exception:
+                    return self._send(b'{"ok":false,"error":"Invalid replyId"}', "application/json", code=400)
+                if reply_id < 0 or reply_id > 0xFFFFFFFF:
+                    return self._send(b'{"ok":false,"error":"Invalid replyId"}', "application/json", code=400)
+            ad, sess = self._active_sess()
+            if not sess:
+                return self._send(b'{"ok":false,"error":"Radio not connected"}', "application/json", code=503)
+            iface = sess["iface"]
+            raw_dest = str(req.get("destId") or "^all").strip()
+            is_bcast = (not raw_dest) or (raw_dest.lower() in ("^all", "all", "broadcast"))
+            try:
+                ch_idx = max(0, min(7, int(req.get("channel") or 0))) if is_bcast else 0
+            except Exception:
+                ch_idx = 0
+            dest_num = 0xFFFFFFFF
+            dest_arg = "^all"
+            if not is_bcast:
+                d_num = meshweb_hub._node_id_to_num(raw_dest)
+                if not d_num or d_num == 0xFFFFFFFF:
+                    return self._send(b'{"ok":false,"error":"Invalid destId"}', "application/json", code=400)
+                dest_num = int(d_num)
+                dest_arg = dest_num
+            if reply_id > 0 and self._is_self_reply_target(ad, sess, iface, reply_id):
+                return self._send(b'{"ok":false,"error":"Cannot reply to your own message"}', "application/json", code=400)
+            try:
+                if hasattr(iface, "_fast_until"):
+                    iface._fast_until = time.time() + 15.0
+                if hasattr(iface, "_wake_rx"):
+                    iface._wake_rx.set()
+                if reply_id > 0:
+                    try:
+                        pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=(not is_bcast), channelIndex=ch_idx, replyId=reply_id)
+                    except TypeError:
+                        pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=(not is_bcast), channelIndex=ch_idx)
+                else:
+                    pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=(not is_bcast), channelIndex=ch_idx)
+                pkt_id = int(getattr(pkt, "id", 0) or 0) or (int(time.time() * 1000) & 0x7FFFFFFF)
+                my_num = (iface.getMyNodeInfo() or {}).get("num") if hasattr(iface, "getMyNodeInfo") else None
+                tr = mesh_pb2.ToRadio()
+                if pkt is not None and hasattr(pkt, "ByteSize"):
+                    tr.packet.CopyFrom(pkt)
+                else:
+                    tr.packet.to = dest_num
+                    tr.packet.channel = ch_idx
+                    tr.packet.id = pkt_id
+                    tr.packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
+                    tr.packet.decoded.payload = txt.encode("utf-8")
+                if reply_id > 0:
+                    try:
+                        if not tr.packet.decoded.reply_id:
+                            tr.packet.decoded.reply_id = reply_id
+                    except Exception:
+                        pass
+                CACHE.record_outgoing_toradio(ad, tr, my_num=my_num)
+                CACHE.flush_disk()
+                msg_obj = meshweb_hub.record_api_sent_chat(
+                    ad, my_num or 0, txt, ch_idx=ch_idx, dest_num=dest_num, pkt_id=pkt_id,
+                    sender_name=sess["info"].get("name") or "", reply_id=reply_id,
+                )
+                return self._send(json.dumps({"ok": True, "msg": msg_obj}).encode("utf-8"), "application/json")
+            except Exception as e:
+                return self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"), "application/json", code=500)
+
+        if self.path.startswith("/api/channels/save"):
+            ad, sess = self._active_sess()
+            if not sess:
+                return self._send(b'{"ok":false,"error":"Radio not connected"}', "application/json", code=503)
+            iface = sess["iface"]
+            ln = getattr(iface, "localNode", None)
+            if ln is None or getattr(ln, "channels", None) is None:
+                return self._send(b'{"ok":false,"error":"Local node channels unavailable"}', "application/json", code=503)
+            try:
+                idx = _coerce_int_checked(req.get("index"), "index", 0, 7)
+            except (ValueError, TypeError, OverflowError):
+                return self._send(b'{"ok":false,"error":"Channel index must be 0..7"}', "application/json", code=400)
+            psk_b64 = str(req.get("pskBase64") if req.get("pskBase64") is not None else ("AQ==" if idx == 0 else "")).strip()
+            try:
+                psk_bytes = base64.b64decode(psk_b64) if psk_b64 else b""
+            except Exception:
+                return self._send(b'{"ok":false,"error":"Invalid pskBase64"}', "application/json", code=400)
+            try:
+                mod_req = req.get("moduleSettings") if isinstance(req.get("moduleSettings"), dict) else {}
+                raw_role = req.get("role", 1 if idx == 0 else 0)
+                ch_role_val = _coerce_int_checked(1 if raw_role is None else raw_role, "role", 0, 0xFFFFFFFF)
+                raw_pp = req.get("positionPrecision", mod_req.get("positionPrecision", 0))
+                pos_prec = max(0, min(32, _coerce_int_checked(0 if raw_pp is None else raw_pp, "positionPrecision", 0, 0xFFFFFFFF)))
+                is_muted = bool(req.get("isMuted", mod_req.get("isMuted", False)))
+            except (ValueError, TypeError, OverflowError) as ve:
+                return self._send(json.dumps({"ok": False, "error": str(ve)}).encode("utf-8"), "application/json", code=400)
+            try:
+                from meshtastic.protobuf import channel_pb2
+                while len(ln.channels) <= idx:
+                    c_new = channel_pb2.Channel()
+                    c_new.index = len(ln.channels)
+                    ln.channels.append(c_new)
+                ch_p = ln.channels[idx]
+                ch_p.index = idx
+                ch_p.role = ch_role_val
+                ch_p.settings.name = str(req.get("name") or "")[:11]
+                ch_p.settings.psk = psk_bytes
+                ch_p.settings.uplink_enabled = bool(req.get("uplinkEnabled", False))
+                ch_p.settings.downlink_enabled = bool(req.get("downlinkEnabled", False))
+                if hasattr(ch_p.settings, "module_settings"):
+                    ms_obj = ch_p.settings.module_settings
+                    if hasattr(ms_obj, "position_precision"):
+                        ms_obj.position_precision = pos_prec
+                    if hasattr(ms_obj, "is_muted"):
+                        ms_obj.is_muted = is_muted
+                ln.writeChannel(idx)
+
+                fr_ch = mesh_pb2.FromRadio()
+                fr_ch.channel.CopyFrom(ch_p)
+                raw_ch_b = fr_ch.SerializeToString()
+                b64_ch = base64.b64encode(raw_ch_b).decode("ascii")
+                ad_norm = norm_addr(ad)
+                with CACHE._lock:
+                    ce = CACHE._ensure(ad_norm)
+                    ce["channels"][str(idx)] = b64_ch
+                    ce["updated"] = int(time.time())
+                    CACHE._dirty = True
+                CACHE.flush_disk()
+                with meshweb_hub._lock:
+                    rc = meshweb_hub._raw_cfg_by_addr.setdefault(ad_norm, {"channels": {}})
+                    rc.setdefault("channels", {})[idx] = raw_ch_b
+                ms_saved = getattr(ch_p.settings, "module_settings", None)
+                saved_pp = int(getattr(ms_saved, "position_precision", pos_prec) or 0) if ms_saved is not None else pos_prec
+                saved_muted = bool(getattr(ms_saved, "is_muted", is_muted)) if ms_saved is not None else is_muted
+                saved_ch = {
+                    "index": idx,
+                    "role": int(ch_p.role),
+                    "name": str(ch_p.settings.name or ""),
+                    "pskBase64": base64.b64encode(bytes(ch_p.settings.psk or b"")).decode("ascii"),
+                    "uplinkEnabled": bool(ch_p.settings.uplink_enabled),
+                    "downlinkEnabled": bool(ch_p.settings.downlink_enabled),
+                    "positionPrecision": saved_pp,
+                    "isMuted": saved_muted,
+                    "moduleSettings": {"positionPrecision": saved_pp, "isMuted": saved_muted},
+                }
+                print(f"[{ts()}] [ADMIN] Saved Channel #{idx} ({saved_ch['name'] or 'Default'}) on {ad}", flush=True)
+                return self._send(json.dumps({"ok": True, "channel": saved_ch}).encode("utf-8"), "application/json")
+            except SystemExit as se:
+                return self._send(json.dumps({"ok": False, "error": f"writeChannel rejected: {se}"}).encode("utf-8"), "application/json", code=400)
+            except Exception as e:
+                return self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"), "application/json", code=500)
+
+        if self.path.startswith("/api/radio-config"):
+            ad, sess = self._active_sess()
+            if not sess:
+                return self._send(b'{"ok":false,"error":"Radio not connected"}', "application/json", code=503)
+            iface = sess["iface"]
+            ln = getattr(iface, "localNode", None)
+            if ln is None:
+                return self._send(b'{"ok":false,"error":"Local node unavailable"}', "application/json", code=503)
+            try:
+                ad_norm = norm_addr(ad)
+                lc = getattr(ln, "localConfig", None)
+                mc = getattr(ln, "moduleConfig", None)
+                mod_attr = "moduleConfig" if hasattr(mesh_pb2.FromRadio(), "moduleConfig") else "module_config"
+
+                # Pre-validate all submitted sections BEFORE opening a transaction or calling ln.writeConfig/setOwner
+                user_plan = None
+                if "user" in req:
+                    if not isinstance(req["user"], dict):
+                        return self._send(b'{"ok":false,"error":"Invalid user section"}', "application/json", code=400)
+                    u_p = req["user"]
+                    if "longName" in u_p and not str(u_p.get("longName") or "").strip():
+                        return self._send(b'{"ok":false,"error":"Long Name cannot be empty"}', "application/json", code=400)
+                    if "shortName" in u_p and not str(u_p.get("shortName") or "").strip():
+                        return self._send(b'{"ok":false,"error":"Short Name cannot be empty"}', "application/json", code=400)
+                    cur_snap = self._read_radio_config_payload().get("config", {}).get("user", {})
+                    long_nm = str(u_p.get("longName") if u_p.get("longName") is not None else (cur_snap.get("longName") or sess["info"].get("name") or "")).strip()
+                    short_nm = str(u_p.get("shortName") if u_p.get("shortName") is not None else (cur_snap.get("shortName") or "")).strip()[:4]
+                    if not long_nm and not short_nm:
+                        return self._send(b'{"ok":false,"error":"Long Name or Short Name cannot be empty"}', "application/json", code=400)
+                    is_lic = bool(u_p.get("isLicensed", cur_snap.get("isLicensed", False)))
+                    has_unmsg = "isUnmessagable" in u_p
+                    is_unmsg = bool(u_p["isUnmessagable"]) if has_unmsg else bool(cur_snap.get("isUnmessagable", False))
+                    user_plan = (long_nm, short_nm, is_lic, has_unmsg, is_unmsg)
+
+                radio_plans = []
+                sec_key_plan = None
+                for jsec, (pattr, spec) in _RADIO_CONFIG_SCHEMAS.items():
+                    if jsec not in req:
+                        continue
+                    sec_p = req[jsec]
+                    if not isinstance(sec_p, dict):
+                        return self._send(json.dumps({"ok": False, "error": f"Invalid '{jsec}' section"}).encode("utf-8"), "application/json", code=400)
+                    if lc is None or not hasattr(lc, pattr):
+                        return self._send(json.dumps({"ok": False, "error": f"Radio config section '{jsec}' is not supported/available on this radio"}).encode("utf-8"), "application/json", code=501)
+                    try:
+                        updates = _validate_and_coerce_section(sec_p, spec)
+                    except (ValueError, TypeError, OverflowError) as ve:
+                        return self._send(json.dumps({"ok": False, "error": str(ve)}).encode("utf-8"), "application/json", code=400)
+                    if jsec == "security":
+                        priv_bytes = None
+                        admin_bytes_list = None
+                        if sec_p.get("privateKeyDirty"):
+                            pk_s = str(sec_p.get("privateKey") or "").strip()
+                            try:
+                                raw_pk = base64.b64decode(pk_s, validate=True) if pk_s else b""
+                            except Exception:
+                                return self._send(b'{"ok":false,"error":"Invalid privateKey base64"}', "application/json", code=400)
+                            if len(raw_pk) != 32:
+                                return self._send(b'{"ok":false,"error":"privateKey must be exactly 32 bytes"}', "application/json", code=400)
+                            priv_bytes = raw_pk
+                        if sec_p.get("adminKeysDirty"):
+                            raw_aks = sec_p.get("adminKeys")
+                            if not isinstance(raw_aks, list) or len(raw_aks) > 3:
+                                return self._send(b'{"ok":false,"error":"adminKeys must be a list of at most 3 keys"}', "application/json", code=400)
+                            admin_bytes_list = []
+                            for ak_item in raw_aks:
+                                ak_s = str(ak_item or "").strip()
+                                if not ak_s:
+                                    continue
+                                try:
+                                    raw_ak = base64.b64decode(ak_s, validate=True)
+                                except Exception:
+                                    return self._send(b'{"ok":false,"error":"Invalid adminKey base64"}', "application/json", code=400)
+                                if len(raw_ak) != 32:
+                                    return self._send(b'{"ok":false,"error":"Each adminKey must be exactly 32 bytes"}', "application/json", code=400)
+                                admin_bytes_list.append(raw_ak)
+                        sec_key_plan = (priv_bytes, admin_bytes_list)
+                    radio_plans.append((jsec, pattr, updates))
+
+                module_plans = []
+                canned_msg_text = None
+                for jsec, (pattr, spec) in _MODULE_CONFIG_SCHEMAS.items():
+                    if jsec not in req:
+                        continue
+                    sec_p = req[jsec]
+                    if not isinstance(sec_p, dict):
+                        return self._send(json.dumps({"ok": False, "error": f"Invalid '{jsec}' section"}).encode("utf-8"), "application/json", code=400)
+                    has_cfg_keys = True
+                    if jsec == "cannedMessage":
+                        if "messages" in sec_p:
+                            if not isinstance(sec_p["messages"], str):
+                                return self._send(b'{"ok":false,"error":"cannedMessage.messages must be a string"}', "application/json", code=400)
+                            cm_val = sec_p["messages"]
+                            if len(cm_val) > 200 or len(cm_val.encode("utf-8")) > 200:
+                                return self._send(b'{"ok":false,"error":"Canned messages must be 200 bytes or fewer"}', "application/json", code=400)
+                            canned_msg_text = cm_val
+                        has_cfg_keys = bool(set(sec_p.keys()) - {"messages"})
+                    if has_cfg_keys and (mc is None or not hasattr(mc, pattr)):
+                        return self._send(json.dumps({"ok": False, "error": f"Module config section '{jsec}' is not supported/available on this radio"}).encode("utf-8"), "application/json", code=501)
+                    try:
+                        updates = _validate_and_coerce_section(sec_p, spec)
+                    except (ValueError, TypeError, OverflowError) as ve:
+                        return self._send(json.dumps({"ok": False, "error": str(ve)}).encode("utf-8"), "application/json", code=400)
+                    if has_cfg_keys:
+                        module_plans.append((jsec, pattr, updates))
+
+                saved_parts = []
+                in_tx = False
+                if hasattr(ln, "beginSettingsTransaction"):
+                    try:
+                        ln.beginSettingsTransaction()
+                        in_tx = True
+                    except Exception:
+                        in_tx = False
+
+                tx_err = None
+                try:
+                    if user_plan is not None:
+                        long_nm, short_nm, is_lic, has_unmsg, is_unmsg = user_plan
+                        try:
+                            if has_unmsg:
+                                try:
+                                    ln.setOwner(long_name=(long_nm or None), short_name=(short_nm or None), is_licensed=is_lic, is_unmessagable=is_unmsg)
+                                except TypeError:
+                                    ln.setOwner(long_name=(long_nm or None), short_name=(short_nm or None), is_licensed=is_lic)
+                            else:
+                                ln.setOwner(long_name=(long_nm or None), short_name=(short_nm or None), is_licensed=is_lic)
+                        except SystemExit as se:
+                            tx_err = (json.dumps({"ok": False, "error": f"Owner update rejected: {se}"}).encode("utf-8"), 400)
+
+                        if tx_err is None:
+                            my_num = (iface.getMyNodeInfo() or {}).get("num") if hasattr(iface, "getMyNodeInfo") else None
+                            if my_num and isinstance(getattr(iface, "nodesByNum", None), dict) and my_num in iface.nodesByNum:
+                                u_d = iface.nodesByNum[my_num].setdefault("user", {})
+                                if long_nm:
+                                    u_d["longName"] = long_nm
+                                    sess["info"]["name"] = long_nm
+                                if short_nm:
+                                    u_d["shortName"] = short_nm
+                                u_d["isLicensed"] = is_lic
+                                if has_unmsg:
+                                    u_d["isUnmessagable"] = is_unmsg
+                            if my_num:
+                                with CACHE._lock:
+                                    ce = CACHE._ensure(ad_norm)
+                                    nb64 = ce["nodes"].get(str(my_num))
+                                    if nb64:
+                                        fn = mesh_pb2.FromRadio()
+                                        fn.ParseFromString(base64.b64decode(nb64))
+                                        if long_nm:
+                                            fn.node_info.user.long_name = long_nm
+                                        if short_nm:
+                                            fn.node_info.user.short_name = short_nm
+                                        fn.node_info.user.is_licensed = is_lic
+                                        if has_unmsg and hasattr(fn.node_info.user, "is_unmessagable"):
+                                            fn.node_info.user.is_unmessagable = is_unmsg
+                                        ce["nodes"][str(my_num)] = base64.b64encode(fn.SerializeToString()).decode("ascii")
+                                        CACHE._dirty = True
+                            saved_parts.append("user")
+
+                    if tx_err is None:
+                        for jsec, pattr, updates in radio_plans:
+                            sub_msg = getattr(lc, pattr)
+                            _apply_section_updates(sub_msg, updates)
+                            if jsec == "security" and sec_key_plan is not None:
+                                priv_b, admin_bs = sec_key_plan
+                                if priv_b is not None:
+                                    sub_msg.private_key = priv_b
+                                if admin_bs is not None:
+                                    del sub_msg.admin_key[:]
+                                    sub_msg.admin_key.extend(admin_bs)
+                            try:
+                                ln.writeConfig(pattr)
+                            except SystemExit as se:
+                                tx_err = (json.dumps({"ok": False, "error": f"writeConfig('{pattr}') rejected: {se}"}).encode("utf-8"), 501)
+                                break
+                            fr_c = mesh_pb2.FromRadio()
+                            getattr(fr_c.config, pattr).CopyFrom(sub_msg)
+                            with CACHE._lock:
+                                CACHE._ensure(ad_norm)["configs"][pattr] = base64.b64encode(fr_c.SerializeToString()).decode("ascii")
+                                CACHE._dirty = True
+                            saved_parts.append(jsec)
+
+                    if tx_err is None:
+                        for jsec, pattr, updates in module_plans:
+                            sub_msg = getattr(mc, pattr)
+                            _apply_section_updates(sub_msg, updates)
+                            try:
+                                ln.writeConfig(pattr)
+                            except SystemExit as se:
+                                tx_err = (json.dumps({"ok": False, "error": f"writeConfig('{pattr}') rejected: {se}"}).encode("utf-8"), 501)
+                                break
+                            fr_m = mesh_pb2.FromRadio()
+                            getattr(getattr(fr_m, mod_attr), pattr).CopyFrom(sub_msg)
+                            with CACHE._lock:
+                                CACHE._ensure(ad_norm)["modules"][pattr] = base64.b64encode(fr_m.SerializeToString()).decode("ascii")
+                                CACHE._dirty = True
+                            saved_parts.append(jsec)
+
+                    if tx_err is None and canned_msg_text is not None:
+                        try:
+                            if canned_msg_text == "" and hasattr(ln, "_sendAdmin"):
+                                adm_cm = admin_pb2.AdminMessage()
+                                adm_cm.set_canned_message_module_messages = ""
+                                _send_admin_fallback(ln, adm_cm)
+                            elif hasattr(ln, "set_canned_message"):
+                                ln.set_canned_message(canned_msg_text)
+                            elif hasattr(ln, "_sendAdmin"):
+                                adm_cm = admin_pb2.AdminMessage()
+                                adm_cm.set_canned_message_module_messages = canned_msg_text
+                                _send_admin_fallback(ln, adm_cm)
+                            else:
+                                tx_err = (b'{"ok":false,"error":"Canned messages not supported on localNode"}', 501)
+                            if tx_err is None:
+                                ln.cannedPluginMessage = canned_msg_text
+                                ln.cannedPluginMessageMessages = canned_msg_text
+                                if "cannedMessage" not in saved_parts:
+                                    saved_parts.append("cannedMessage")
+                        except SystemExit as se:
+                            tx_err = (json.dumps({"ok": False, "error": f"set_canned_message rejected: {se}"}).encode("utf-8"), 400)
+                finally:
+                    if in_tx and hasattr(ln, "commitSettingsTransaction"):
+                        try:
+                            ln.commitSettingsTransaction()
+                        except SystemExit as ce:
+                            if tx_err is None:
+                                tx_err = (json.dumps({"ok": False, "error": f"commitSettingsTransaction rejected: {ce}"}).encode("utf-8"), 400)
+                        except Exception as ce:
+                            if tx_err is None:
+                                tx_err = (json.dumps({"ok": False, "error": f"commitSettingsTransaction failed: {ce}"}).encode("utf-8"), 500)
+
+                if tx_err is not None:
+                    return self._send(tx_err[0], "application/json", code=tx_err[1])
+
+                CACHE.flush_disk()
+                if req.get("rebootAfter") and hasattr(ln, "reboot"):
+                    ln.reboot(2)
+                    saved_parts.append("reboot")
+                print(f"[{ts()}] [ADMIN] Saved radio config ({', '.join(saved_parts) or 'none'}) on {ad}", flush=True)
+                return self._send(json.dumps({"ok": True, "saved": saved_parts, "rebooting": bool(req.get("rebootAfter"))}).encode("utf-8"), "application/json")
+            except SystemExit as se:
+                return self._send(json.dumps({"ok": False, "error": f"Device library aborted operation: {se}"}).encode("utf-8"), "application/json", code=400)
+            except Exception as e:
+                return self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"), "application/json", code=500)
+
+        if self.path.startswith("/api/node-admin"):
+            action = str(req.get("action") or "").strip()
+            if not action:
+                return self._send(b'{"ok":false,"error":"Missing action"}', "application/json", code=400)
+            ad, sess = self._active_sess()
+            if not sess:
+                return self._send(b'{"ok":false,"error":"Radio not connected"}', "application/json", code=503)
+            iface = sess["iface"]
+            ln = getattr(iface, "localNode", None)
+            if ln is None:
+                return self._send(b'{"ok":false,"error":"Local node unavailable"}', "application/json", code=503)
+            try:
+                if hasattr(iface, "_fast_until"):
+                    iface._fast_until = time.time() + 15.0
+                if hasattr(iface, "_wake_rx"):
+                    iface._wake_rx.set()
+
+                if action in ("reboot", "shutdown", "rebootOta"):
+                    raw_secs = req.get("secs")
+                    if raw_secs is None or raw_secs == "":
+                        secs = 2
+                    elif isinstance(raw_secs, bool):
+                        return self._send(b'{"ok":false,"error":"Invalid secs"}', "application/json", code=400)
+                    else:
+                        try:
+                            secs = max(1, min(300, int(raw_secs)))
+                        except Exception:
+                            return self._send(b'{"ok":false,"error":"Invalid secs"}', "application/json", code=400)
+                    if action == "reboot":
+                        if hasattr(ln, "reboot"):
+                            ln.reboot(secs)
+                        elif not _send_admin_fallback(ln, admin_pb2.AdminMessage(reboot_seconds=secs)):
+                            return self._send(b'{"ok":false,"error":"Reboot not supported on localNode"}', "application/json", code=501)
+                    elif action == "shutdown":
+                        if hasattr(ln, "shutdown"):
+                            ln.shutdown(secs)
+                        elif not _send_admin_fallback(ln, admin_pb2.AdminMessage(shutdown_seconds=secs)):
+                            return self._send(b'{"ok":false,"error":"Shutdown not supported on localNode"}', "application/json", code=501)
+                    else:
+                        if hasattr(ln, "rebootOTA"):
+                            ln.rebootOTA(secs)
+                        elif not _send_admin_fallback(ln, admin_pb2.AdminMessage(reboot_ota_seconds=secs)):
+                            return self._send(b'{"ok":false,"error":"rebootOTA not supported on localNode"}', "application/json", code=501)
+                    print(f"[{ts()}] [ADMIN] {action} ({secs}s) on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action, "secs": secs}).encode("utf-8"), "application/json")
+
+                if action == "enterDfu":
+                    if hasattr(ln, "enterDFUMode"):
+                        ln.enterDFUMode()
+                    elif not _send_admin_fallback(ln, admin_pb2.AdminMessage(enter_dfu_mode_request=True)):
+                        return self._send(b'{"ok":false,"error":"enterDFUMode not supported on localNode"}', "application/json", code=501)
+                    print(f"[{ts()}] [ADMIN] enterDfu on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action}).encode("utf-8"), "application/json")
+
+                if action in ("factoryResetConfig", "factoryResetDevice"):
+                    is_full = (action == "factoryResetDevice")
+                    if hasattr(ln, "factoryReset"):
+                        ln.factoryReset(full=is_full)
+                    else:
+                        adm_fr = admin_pb2.AdminMessage()
+                        if is_full:
+                            adm_fr.factory_reset_device = 1
+                        else:
+                            adm_fr.factory_reset_config = 1
+                        if not _send_admin_fallback(ln, adm_fr):
+                            return self._send(b'{"ok":false,"error":"factoryReset not supported on localNode"}', "application/json", code=501)
+                    print(f"[{ts()}] [ADMIN] {action} on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action}).encode("utf-8"), "application/json")
+
+                if action == "nodedbReset":
+                    if hasattr(ln, "resetNodeDb"):
+                        ln.resetNodeDb()
+                    elif not _send_admin_fallback(ln, admin_pb2.AdminMessage(nodedb_reset=True)):
+                        return self._send(b'{"ok":false,"error":"resetNodeDb not supported on localNode"}', "application/json", code=501)
+                    print(f"[{ts()}] [ADMIN] nodedbReset on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action}).encode("utf-8"), "application/json")
+
+                if action == "setFixedPosition":
+                    lat_r = req.get("lat")
+                    lon_r = req.get("lon")
+                    if lat_r is None or lon_r is None or isinstance(lat_r, bool) or isinstance(lon_r, bool):
+                        return self._send(b'{"ok":false,"error":"Valid lat and lon are required"}', "application/json", code=400)
+                    try:
+                        lat_f = float(lat_r)
+                        lon_f = float(lon_r)
+                        alt_r = req.get("alt", 0)
+                        if isinstance(alt_r, bool):
+                            raise ValueError("alt")
+                        alt_i = int(round(float(alt_r or 0)))
+                    except Exception:
+                        return self._send(b'{"ok":false,"error":"Invalid lat/lon/alt coordinates"}', "application/json", code=400)
+                    if not (math.isfinite(lat_f) and math.isfinite(lon_f)) or lat_f < -90.0 or lat_f > 90.0 or lon_f < -180.0 or lon_f > 180.0 or (lat_f == 0.0 and lon_f == 0.0):
+                        return self._send(b'{"ok":false,"error":"Coordinates must be non-zero and within [-90,90], [-180,180]"}', "application/json", code=400)
+                    if hasattr(ln, "setFixedPosition"):
+                        ln.setFixedPosition(lat_f, lon_f, alt_i)
+                    else:
+                        adm_fp = admin_pb2.AdminMessage()
+                        adm_fp.set_fixed_position.latitude_i = int(round(lat_f * 1e7))
+                        adm_fp.set_fixed_position.longitude_i = int(round(lon_f * 1e7))
+                        if alt_i:
+                            adm_fp.set_fixed_position.altitude = alt_i
+                        if not _send_admin_fallback(ln, adm_fp):
+                            return self._send(b'{"ok":false,"error":"setFixedPosition not supported on localNode"}', "application/json", code=501)
+                    print(f"[{ts()}] [ADMIN] setFixedPosition ({lat_f:.6f}, {lon_f:.6f}, alt={alt_i}) on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action, "lat": lat_f, "lon": lon_f, "alt": alt_i}).encode("utf-8"), "application/json")
+
+                if action == "removeFixedPosition":
+                    if hasattr(ln, "removeFixedPosition"):
+                        ln.removeFixedPosition()
+                    elif not _send_admin_fallback(ln, admin_pb2.AdminMessage(remove_fixed_position=True)):
+                        return self._send(b'{"ok":false,"error":"removeFixedPosition not supported on localNode"}', "application/json", code=501)
+                    print(f"[{ts()}] [ADMIN] removeFixedPosition on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action}).encode("utf-8"), "application/json")
+
+                if action == "setTime":
+                    raw_ep = req.get("epochSec")
+                    if raw_ep is None or raw_ep == "":
+                        epoch_sec = int(time.time())
+                    else:
+                        try:
+                            epoch_sec = _coerce_int_checked(raw_ep, "epochSec", 0, 0xFFFFFFFF)
+                        except (ValueError, TypeError, OverflowError) as ve:
+                            return self._send(json.dumps({"ok": False, "error": str(ve)}).encode("utf-8"), "application/json", code=400)
+                        if epoch_sec == 0:
+                            epoch_sec = int(time.time())
+                    if hasattr(ln, "setTime"):
+                        ln.setTime(epoch_sec)
+                    elif not _send_admin_fallback(ln, admin_pb2.AdminMessage(set_time_only=epoch_sec)):
+                        return self._send(b'{"ok":false,"error":"setTime not supported on localNode"}', "application/json", code=501)
+                    print(f"[{ts()}] [ADMIN] setTime ({epoch_sec}) on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action, "epochSec": epoch_sec}).encode("utf-8"), "application/json")
+
+                if action in ("favoriteNode", "unfavoriteNode", "ignoreNode", "unignoreNode", "removeNode"):
+                    raw_target = req.get("nodeNum") if req.get("nodeNum") is not None else req.get("nodeId")
+                    target_num = meshweb_hub._node_id_to_num(raw_target)
+                    if not target_num or target_num == 0xFFFFFFFF:
+                        return self._send(b'{"ok":false,"error":"Valid nodeId or nodeNum is required"}', "application/json", code=400)
+                    node_method_map = {
+                        "favoriteNode": ("setFavorite", "set_favorite_node"),
+                        "unfavoriteNode": ("removeFavorite", "remove_favorite_node"),
+                        "ignoreNode": ("setIgnored", "set_ignored_node"),
+                        "unignoreNode": ("removeIgnored", "remove_ignored_node"),
+                        "removeNode": ("removeNode", "remove_by_nodenum"),
+                    }
+                    m_name, adm_attr = node_method_map[action]
+                    if hasattr(ln, m_name):
+                        getattr(ln, m_name)(target_num)
+                    else:
+                        adm_n = admin_pb2.AdminMessage()
+                        setattr(adm_n, adm_attr, target_num)
+                        if not _send_admin_fallback(ln, adm_n):
+                            return self._send(json.dumps({"ok": False, "error": f"{action} not supported on localNode"}).encode("utf-8"), "application/json", code=501)
+                    nodes_d = getattr(iface, "nodesByNum", None)
+                    if isinstance(nodes_d, dict):
+                        if action in ("favoriteNode", "unfavoriteNode") and target_num in nodes_d:
+                            nodes_d[target_num]["isFavorite"] = (action == "favoriteNode")
+                        elif action in ("ignoreNode", "unignoreNode") and target_num in nodes_d:
+                            nodes_d[target_num]["isIgnored"] = (action == "ignoreNode")
+                        elif action == "removeNode":
+                            nodes_d.pop(target_num, None)
+                    if action == "removeNode":
+                        with CACHE._lock:
+                            ce = CACHE.data.get(norm_addr(ad))
+                            if ce and isinstance(ce.get("nodes"), dict):
+                                ce["nodes"].pop(str(target_num), None)
+                                CACHE._dirty = True
+                        CACHE.flush_disk()
+                    elif action in ("favoriteNode", "unfavoriteNode", "ignoreNode", "unignoreNode"):
+                        with CACHE._lock:
+                            ce = CACHE.data.get(norm_addr(ad))
+                            if ce and isinstance(ce.get("nodes"), dict):
+                                nb64 = ce["nodes"].get(str(target_num))
+                                if nb64:
+                                    try:
+                                        fr_ni = mesh_pb2.FromRadio()
+                                        fr_ni.ParseFromString(base64.b64decode(nb64))
+                                        if action in ("favoriteNode", "unfavoriteNode"):
+                                            if hasattr(fr_ni.node_info, "is_favorite"):
+                                                fr_ni.node_info.is_favorite = (action == "favoriteNode")
+                                        else:
+                                            if hasattr(fr_ni.node_info, "is_ignored"):
+                                                fr_ni.node_info.is_ignored = (action == "ignoreNode")
+                                        ce["nodes"][str(target_num)] = base64.b64encode(fr_ni.SerializeToString()).decode("ascii")
+                                        CACHE._dirty = True
+                                    except Exception:
+                                        pass
+                        CACHE.flush_disk()
+                    t_id = f"!{target_num:08x}"
+                    print(f"[{ts()}] [ADMIN] {action} ({t_id}) on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action, "nodeId": t_id, "nodeNum": target_num}).encode("utf-8"), "application/json")
+
+                if action == "setCannedMessages":
+                    if "messages" not in req or not isinstance(req.get("messages"), str):
+                        return self._send(b'{"ok":false,"error":"messages string is required"}', "application/json", code=400)
+                    msgs_str = req["messages"]
+                    msg_bytes_len = len(msgs_str.encode("utf-8"))
+                    if len(msgs_str) > 200 or msg_bytes_len > 200:
+                        return self._send(b'{"ok":false,"error":"Canned messages must be 200 bytes or fewer"}', "application/json", code=400)
+                    if msgs_str == "" and hasattr(ln, "_sendAdmin"):
+                        adm_cm = admin_pb2.AdminMessage()
+                        adm_cm.set_canned_message_module_messages = ""
+                        _send_admin_fallback(ln, adm_cm)
+                    elif hasattr(ln, "set_canned_message"):
+                        ln.set_canned_message(msgs_str)
+                    elif hasattr(ln, "_sendAdmin"):
+                        adm_cm = admin_pb2.AdminMessage()
+                        adm_cm.set_canned_message_module_messages = msgs_str
+                        _send_admin_fallback(ln, adm_cm)
+                    else:
+                        return self._send(b'{"ok":false,"error":"set_canned_message not supported on localNode"}', "application/json", code=501)
+                    ln.cannedPluginMessage = msgs_str
+                    ln.cannedPluginMessageMessages = msgs_str
+                    print(f"[{ts()}] [ADMIN] setCannedMessages ({msg_bytes_len}B) on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action, "length": msg_bytes_len}).encode("utf-8"), "application/json")
+
+                if action == "refreshConfig":
+                    if hasattr(iface, "_fast_until"):
+                        iface._fast_until = time.time() + 25.0
+                    if hasattr(iface, "_sendToRadio"):
+                        try:
+                            tr_rc = mesh_pb2.ToRadio()
+                            tr_rc.want_config_id = NODELESS_CONFIG_ID
+                            iface._sendToRadio(tr_rc)
+                        except Exception:
+                            pass
+                    if hasattr(ln, "requestConfig") and hasattr(ln, "iface") and ln is getattr(ln.iface, "localNode", None):
+                        try:
+                            ln.requestConfig(8)
+                        except Exception:
+                            pass
+                    print(f"[{ts()}] [ADMIN] refreshConfig requested on {ad}", flush=True)
+                    return self._send(json.dumps({"ok": True, "action": action}).encode("utf-8"), "application/json")
+
+                return self._send(json.dumps({"ok": False, "error": f"Unknown action: {action}"}).encode("utf-8"), "application/json", code=400)
+            except SystemExit as se:
+                return self._send(json.dumps({"ok": False, "error": f"Device library aborted operation: {se}"}).encode("utf-8"), "application/json", code=400)
+            except Exception as e:
+                return self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"), "application/json", code=500)
+
+        if self.path.startswith("/api/reboot"):
+            ad, sess = self._active_sess()
+            if not sess:
+                return self._send(b'{"ok":false,"error":"Radio not connected"}', "application/json", code=503)
+            ln = getattr(sess["iface"], "localNode", None)
+            if ln is None or not hasattr(ln, "reboot"):
+                return self._send(b'{"ok":false,"error":"Local node unavailable"}', "application/json", code=503)
+            raw_secs = req.get("secs")
+            if raw_secs is None or raw_secs == "":
+                secs = 2
+            else:
+                try:
+                    secs = max(1, min(60, _coerce_int_checked(raw_secs, "secs", 1, 300)))
+                except (ValueError, TypeError, OverflowError) as ve:
+                    return self._send(json.dumps({"ok": False, "error": str(ve)}).encode("utf-8"), "application/json", code=400)
+            try:
+                ln.reboot(secs)
+                print(f"[{ts()}] [ADMIN] Reboot requested ({secs}s) on {ad}", flush=True)
+                return self._send(json.dumps({"ok": True, "secs": secs}).encode("utf-8"), "application/json")
+            except SystemExit as se:
+                return self._send(json.dumps({"ok": False, "error": f"reboot rejected: {se}"}).encode("utf-8"), "application/json", code=400)
+            except Exception as e:
+                return self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"), "application/json", code=500)
+
+        if self.path.startswith("/api/telemetry/request"):
+            ad, sess = self._active_sess()
+            if not sess:
+                return self._send(b'{"ok":false,"error":"Radio not connected"}', "application/json", code=503)
+            raw_dest_num = req.get("destNum")
+            dest_num = None
+            if raw_dest_num is not None and raw_dest_num != "":
+                try:
+                    dest_num = _coerce_int_checked(raw_dest_num, "destNum", 1, 0xFFFFFFFF)
+                except (ValueError, TypeError, OverflowError):
+                    return self._send(b'{"ok":false,"error":"Valid destId or destNum required"}', "application/json", code=400)
+            elif req.get("destId"):
+                dest_num = meshweb_hub._node_id_to_num(req.get("destId"))
+            if not dest_num or dest_num == 0xFFFFFFFF:
+                return self._send(b'{"ok":false,"error":"Valid destId or destNum required"}', "application/json", code=400)
+            iface = sess["iface"]
+            try:
+                if hasattr(iface, "_fast_until"):
+                    iface._fast_until = time.time() + 20.0
+                if hasattr(iface, "_wake_rx"):
+                    iface._wake_rx.set()
+                t_req = telemetry_pb2.Telemetry()
+                t_req.device_metrics.SetInParent()
+                nodes_d = getattr(iface, "nodesByNum", None) or {}
+                t_node = nodes_d.get(dest_num) or {}
+                hops_v = t_node.get("hopsAway")
+                hop_lim = min(7, max(3, int(hops_v) + 2)) if isinstance(hops_v, int) else 5
+                try:
+                    iface.sendData(
+                        t_req,
+                        destinationId=dest_num,
+                        portNum=portnums_pb2.PortNum.TELEMETRY_APP,
+                        wantAck=False,
+                        wantResponse=True,
+                        hopLimit=hop_lim,
+                    )
+                except TypeError:
+                    iface.sendData(
+                        t_req,
+                        destinationId=dest_num,
+                        portNum=portnums_pb2.PortNum.TELEMETRY_APP,
+                        wantAck=False,
+                        wantResponse=True,
+                    )
+                print(f"[{ts()}] [TELEMETRY] Requested device metrics from !{dest_num:08x} on {ad}", flush=True)
+                return self._send(json.dumps({"ok": True, "destId": f"!{dest_num:08x}"}).encode("utf-8"), "application/json")
+            except SystemExit as se:
+                return self._send(json.dumps({"ok": False, "error": f"telemetry request rejected: {se}"}).encode("utf-8"), "application/json", code=400)
+            except Exception as e:
+                return self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"), "application/json", code=500)
+
+        if self.path.startswith("/api/ping"):
+            with lock:
+                act_nm = (sessions[active_addr]["info"]["name"] if (active_addr and active_addr in sessions) else "Standby")
+                n_held = len(sessions)
+            print(f"[{ts()}] [PING] Bridge diagnostic ping OK (active={act_nm}, held={n_held})", flush=True)
+            return self._send(json.dumps({"ok": True, "ts": int(time.time()), "active": act_nm, "held": n_held}).encode("utf-8"), "application/json")
 
         if self.path.startswith("/api/client-gps"):
             lat = req.get("lat")
@@ -3363,14 +6482,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/history/sync"):
             ad = norm_addr(req.get("address", ""))
             with lock:
-                sess = sessions.get(ad or active_addr)
+                target_ad = ad or active_addr
+                sess = sessions.get(target_ad)
             if sess and _iface_alive(sess["iface"]):
                 iface = sess["iface"]
                 # Also wake BLE reader immediately to drain any pending offline packets in fromRadioQueue
                 iface._fast_until = time.time() + 20.0
                 if hasattr(iface, "_wake_rx"):
                     iface._wake_rx.set()
-                request_radio_history(iface, sess["info"]["name"])
+                if request_radio_history(iface, sess["info"]["name"]) and target_ad:
+                    _LAST_HISTORY_SYNC[norm_addr(target_ad)] = time.time()
                 return self._send(b'{"ok":true}')
             return self._send(b'{"ok":false}', code=404)
 
@@ -3436,6 +6557,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/connect"):
             rtype = req.get("type", "ble")
             addr = norm_addr(req.get("address", ""), rtype) if req.get("address") else ""
+            if addr and (addr.lower().startswith("tcp:") or addr.lower().startswith("/dev/tcp/")):
+                ok_tcp, err_tcp = _validate_tcp_target(addr)
+                if not ok_tcp:
+                    return self._send(json.dumps({"ok": False, "error": err_tcp or "Invalid TCP target"}).encode("utf-8"), "application/json", code=400)
             if addr and req.get("name") and req["name"] != "Meshtastic BLE":
                 save_known([{"type": rtype, "name": req["name"], "address": addr}])
             with lock:
@@ -3452,7 +6577,6 @@ class Handler(BaseHTTPRequestHandler):
                     active_addr = addr
                     preferred_addr = addr
                     manual_request_addr = None
-                    from_q.clear()
                     iface = sessions[addr]["iface"]
                     iface._fast_until = time.time() + 60.0
                     if hasattr(iface, "_wake_rx"):
@@ -3472,175 +6596,62 @@ class Handler(BaseHTTPRequestHandler):
             manager_wake.set()
             return self._send(b'{"ok":true}')
 
-        self.do_PUT(raw)
+        return self._send(b'{"ok":false,"error":"Unknown endpoint"}', "application/json", code=404)
 
-    _last_burst_sig = (None, 0, 0.0)
-
-    def do_PUT(self, raw=None):
-        if not self.path.startswith("/api/v1/toradio"):
-            return self._send(b"OK", "text/plain")
-        if raw is None:
-            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if not raw:
-            return self._send(b"", "text/plain", 200)
-        try:
-            tr = mesh_pb2.ToRadio()
-            tr.ParseFromString(raw)
-        except Exception as e:
-            return self._send(str(e).encode("utf-8"), "text/plain", 400)
-
-        with lock:
-            cur_addr = active_addr or syncing.get("addr") or preferred_addr
-            if not cur_addr:
-                all_cached = CACHE.all_addresses()
-                cur_addr = all_cached[0] if all_cached else None
-            sess = sessions.get(cur_addr) if cur_addr else None
-            iface = sess["iface"] if sess else None
-            alive = bool(iface is not None and _iface_alive(iface))
-
-        if tr.want_config_id and cur_addr:
-            burst = CACHE.build_web_config_burst(cur_addr, tr.want_config_id)
-            if burst:
-                now = time.time()
-                with lock:
-                    from_q.clear()
-                    from_q.extend(burst)
-                    Handler._last_burst_sig = (cur_addr, int(tr.want_config_id), now)
-                if alive:
-                    iface._fast_until = now + 30.0
-                    if hasattr(iface, "_wake_rx"):
-                        iface._wake_rx.set()
-                state_lbl = "live" if alive else "offline-standby"
-                print(f"[{ts()}] [WEB-CACHE] Served {len(burst)} cached frames to Meshtastic Web for {cur_addr} ({state_lbl})", flush=True)
-                return self._send(b"", "text/plain", 200)
-
-        if not alive:
-            if not tr.HasField("packet"):
-                self._quiet_log = True
-                return self._send(b"", "text/plain", 200)
-            return self._send(b"Radio reconnecting", "text/plain", 503)
-
-        try:
-            pv = tr.WhichOneof("payload_variant")
-            if pv == "disconnect":
-                self._quiet_log = True
-                return self._send(b"", "text/plain", 200)
-            if pv in ("heartbeat", None):
-                self._quiet_log = True
-                now = time.time()
-                if now - getattr(iface, "_last_web_hb", 0.0) < 60.0:
-                    return self._send(b"", "text/plain", 200)
-                iface._last_web_hb = now
-            if tr.want_config_id:
-                with lock:
-                    from_q.clear()
-                iface._fast_until = time.time() + 120.0
-            elif pv == "packet" and tr.packet.HasField("decoded") and tr.packet.decoded.portnum == portnums_pb2.PortNum.TRACEROUTE_APP:
-                iface._fast_until = time.time() + 38.0
-                my_n_tr = (iface.getMyNodeInfo() or {}).get("num") if hasattr(iface, "getMyNodeInfo") else None
-                dst_n_tr = int(getattr(tr.packet, "to", 0) or 0)
-                if my_n_tr and dst_n_tr and dst_n_tr != 0xFFFFFFFF:
-                    TRACES.mark_pending(my_n_tr, dst_n_tr, req_id=int(getattr(tr.packet, "id", 0) or 0))
-            my_num = (iface.getMyNodeInfo() or {}).get("num") if hasattr(iface, "getMyNodeInfo") else None
-            CACHE.record_outgoing_toradio(cur_addr, tr, my_num=my_num)
-            CACHE.flush_disk()
-            is_admin = bool(pv == "packet" and tr.packet.HasField("decoded") and tr.packet.decoded.portnum == getattr(portnums_pb2.PortNum, "ADMIN_APP", 6))
-            if pv not in ("heartbeat", None) and not is_admin and hasattr(iface, "_wake_rx"):
-                iface._wake_rx.set()
-            if getattr(iface, "_closing", False):
-                return self._send(b"", "text/plain", 200)
-            iface._sendToRadio(tr)
-            self._send(b"", "text/plain", 200)
-        except Exception as e:
-            print(f"[{ts()}] [TORADIO ERR] {e}\n{traceback.format_exc()}", flush=True)
-            self._send(str(e).encode("utf-8"), "text/plain", 500)
-
-# MESHMAPS_STANDBY_HANDLER
-_STANDBY_LOCK = threading.Lock()
-_STANDBY_Q = collections.deque(maxlen=64)
-_LAST_WEB_ACTIVE_ADDR = None
-
-def _fill_standby_handshake(cfg_id):
-    frames = []
-    try:
-        f1 = mesh_pb2.FromRadio(); f1.id = 1; f1.my_info.my_node_num = 0x4D4D0001
-        frames.append(f1.SerializeToString())
-        f2 = mesh_pb2.FromRadio(); f2.id = 2
-        f2.node_info.num = 0x4D4D0001
-        f2.node_info.user.id = "!4d4d0001"
-        f2.node_info.user.long_name = "MeshMaps Bridge (Select Radio in Switcher)"
-        f2.node_info.user.short_name = "MMAP"
-        frames.append(f2.SerializeToString())
-        try:
-            f3 = mesh_pb2.FromRadio(); f3.id = 3; f3.metadata.firmware_version = "2.6.0.meshmaps"
-            frames.append(f3.SerializeToString())
-        except Exception:
-            pass
-        try:
-            f4 = mesh_pb2.FromRadio(); f4.id = 4
-            f4.config.lora.use_preset = True; f4.config.lora.region = 1; f4.config.lora.hop_limit = 7
-            frames.append(f4.SerializeToString())
-        except Exception:
-            pass
-        try:
-            f5 = mesh_pb2.FromRadio(); f5.id = 5
-            f5.channel.index = 0; f5.channel.role = 1; f5.channel.settings.name = "LongFast"; f5.channel.settings.psk = b"\x01"
-            frames.append(f5.SerializeToString())
-        except Exception:
-            pass
-        f6 = mesh_pb2.FromRadio(); f6.id = 6; f6.config_complete_id = int(cfg_id)
-        frames.append(f6.SerializeToString())
-    except Exception:
-        pass
-    with _STANDBY_LOCK:
-        _STANDBY_Q.clear()
-        for b in frames:
-            _STANDBY_Q.append(b)
 
 class MeshMapsHandler(Handler):
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, HEAD, OPTIONS")
+        self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
     def do_HEAD(self):
         self._quiet_log = True
-        ct = "application/x-protobuf" if "/api/v1/" in self.path else "application/json"
         self.send_response(200)
-        self.send_header("Content-Type", ct)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", "0")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
     def do_OPTIONS(self):
         self._quiet_log = True
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
     def do_GET(self):
+        if self._is_cross_site_browser_req():
+            return self._send(b'{"ok":false,"error":"Cross-site request blocked"}', "application/json", code=403)
         if self.path.startswith("/api/scan"):
             _open_ble_window(16.0)
             return super().do_GET()
-        if self.path.startswith("/json/report"):
-            self._quiet_log = True
-            return self._send(b'{"status":"ok","data":{"air_period_tx":0,"air_period_rx":0,"wifi_rssi":-42,"has_wifi":true}}', "application/json", 200)
-        if self.path.startswith("/hotspot-detect.html"):
-            self._quiet_log = True
-            return self._send(b"<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>", "text/html", 200)
-        if self.path.startswith("/api/v1/fromradio"):
+        if self.path.startswith("/api/ping"):
             with lock:
-                has_radio = bool(active_addr)
-            if has_radio:
-                return super().do_GET()
-            self._quiet_log = True
-            with _STANDBY_LOCK:
-                pkt = _STANDBY_Q.popleft() if _STANDBY_Q else b""
-            return self._send(pkt, "application/x-protobuf", 200)
+                act_nm = (sessions[active_addr]["info"]["name"] if (active_addr and active_addr in sessions) else "Standby")
+                n_held = len(sessions)
+            print(f"[{ts()}] [PING] Bridge diagnostic ping OK (active={act_nm}, held={n_held})", flush=True)
+            return self._send(json.dumps({"ok": True, "ts": int(time.time()), "active": act_nm, "held": n_held}).encode("utf-8"), "application/json")
         return super().do_GET()
 
+    def _is_self_reply_target(self, ad, sess, iface, reply_id):
+        return _is_self_reply_target_for_radio(ad, sess, iface, reply_id)
+
     def do_POST(self):
+        if self._is_cross_site_browser_req():
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"Cross-site request blocked"}', "application/json", code=403)
+        if self._is_disallowed_post_ctype():
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"JSON Content-Type required"}', "application/json", code=415)
+        raw_cl = self.headers.get("Content-Length")
+        try:
+            cl_v = int(raw_cl or 0)
+        except (ValueError, TypeError):
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"Invalid Content-Length"}', "application/json", code=400)
+        if cl_v < 0:
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"Invalid Content-Length"}', "application/json", code=400)
+        if cl_v > MAX_HTTP_BODY_BYTES:
+            self.close_connection = True
+            return self._send(b'{"ok":false,"error":"Payload too large"}', "application/json", code=413)
         if self.path.startswith("/api/connect"):
             _open_ble_window(14.0)
             with lock:
@@ -3648,37 +6659,29 @@ class MeshMapsHandler(Handler):
                 mode = "manual"
         return super().do_POST()
 
-    def do_PUT(self):
-        if self.path.startswith("/api/v1/toradio"):
-            with lock:
-                alive = bool(active_addr and active_addr in sessions and _iface_alive(sessions[active_addr]["iface"]))
-            if alive:
-                return super().do_PUT()
-            n = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(n) if n > 0 else b""
-            try:
-                tr = mesh_pb2.ToRadio()
-                tr.ParseFromString(raw)
-                if tr.want_config_id:
-                    _fill_standby_handshake(int(tr.want_config_id))
-            except Exception:
-                pass
-            self._quiet_log = True
-            return self._send(b"", "application/x-protobuf", 200)
-        return super().do_PUT()
-
 # _DOCKER_IDLE_WRITE_GUARD
-_ORIG_ATOMIC_REPLACE = os.replace
-def _safe_docker_replace(src_p, dst_p):
+def _docker_idle_pre_replace(src_p, dst_p):
     if _RUNTIME_MODE == "docker":
         with lock:
             has_act = bool(active_addr)
         if not has_act and os.path.exists(dst_p):
-            try: os.remove(src_p)
-            except Exception: pass
-            return
-    return _ORIG_ATOMIC_REPLACE(src_p, dst_p)
-os.replace = _safe_docker_replace
+            try:
+                os.remove(src_p)
+            except Exception:
+                pass
+            return False
+    return True
+
+if getattr(os.replace, "_mm_safe_replace", False) and hasattr(trace_history, "register_pre_replace_hook"):
+    trace_history.register_pre_replace_hook("docker_idle_guard", _docker_idle_pre_replace)
+elif not getattr(os.replace, "_mm_safe_replace", False):
+    _ORIG_ATOMIC_REPLACE = os.replace
+    def _safe_docker_replace(src_p, dst_p):
+        if _docker_idle_pre_replace(src_p, dst_p) is False:
+            return None
+        return _ORIG_ATOMIC_REPLACE(src_p, dst_p)
+    _safe_docker_replace._mm_safe_replace = True
+    os.replace = _safe_docker_replace
 
 # END_MESHMAPS_STANDBY_HANDLER
 

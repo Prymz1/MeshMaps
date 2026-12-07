@@ -22,7 +22,11 @@ README.md
 *.bat
 start-meshmaps.sh
 scripts
-mobile
+!mobile/
+mobile/*
+!mobile/static/
+mobile/static/*
+!mobile/static/mobile-chat.html
 *.apk
 *.aab
 *.jks

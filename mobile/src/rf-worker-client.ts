@@ -1,5 +1,9 @@
 import {
+  collectRecentTracedNodeIds,
+  DEFAULT_RF_LIVE_WINDOW_SEC,
   getRequiredDemTileCoords,
+  isRfNodeLive,
+  normalizeRfLiveWindowSec,
   type DemTileMap,
   type RfInputNode,
   type RfScopeMode,
@@ -10,6 +14,13 @@ import {
 } from "./rf-solver-core";
 
 const DEM_ZOOM = 11; // ~76m/px at 43°N (automatically steps down to z=10 on extra-wide >95km spans)
+const WORKER_REQUEST_TIMEOUT_MS = 45000;
+
+interface PendingWorkerWaiter {
+  resolve: (val: Record<string, unknown>) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
 
 export interface SplatOverlayState {
   imageDataUrl: string;
@@ -23,7 +34,53 @@ export interface RfDisplayOptions {
   viewMode: RfViewMode;
   scopeMode: RfScopeMode;
   contoursOn: boolean;
+  liveWindowSec?: number | null;
 }
+
+export function readDomLiveWindowSec(): number | null {
+  try {
+    const sel = typeof document !== "undefined" ? (document.getElementById("selLiveWin") as HTMLSelectElement | null) : null;
+    if (sel && sel.value !== "") {
+      return normalizeRfLiveWindowSec(sel.value);
+    }
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_RF_LIVE_WINDOW_SEC;
+}
+
+function ensureDefaultPresetV382(): void {
+  try {
+    if (localStorage.getItem("mm_default_preset_v382") === "1") return;
+    localStorage.setItem("meshmaps_basemap", "ofm:dark");
+    localStorage.setItem("mm_rf_view_mode", "dbm");
+    localStorage.setItem("mm_rf_scope_mode", "reachable");
+    localStorage.setItem("mm_rf_contours_on", "0");
+    localStorage.setItem("mm_rf_trace_glow_v1", "1");
+    localStorage.setItem("mm_rf_splat_opacity", "0.5");
+    localStorage.setItem("mm_dist_unit", "mi");
+    localStorage.setItem("mm_subcard_rf-heatmap", "1");
+    localStorage.setItem("mm_subcard_layers", "1");
+    localStorage.setItem("mm_layers_collapsed_v1", '["rfLegend"]');
+    [
+      "chkRf",
+      "chkTraceRf",
+      "chkPaths",
+      "chkKings",
+      "chk3D",
+      "chkTerrain",
+      "chkTrails",
+      "chkBike",
+      "chkRail",
+      "chkSat",
+      "chkRoads",
+    ].forEach((id) => localStorage.removeItem("mm_layer_" + id));
+    localStorage.setItem("mm_default_preset_v382", "1");
+  } catch {
+    /* ignore */
+  }
+}
+ensureDefaultPresetV382();
 
 function readStoredViewMode(): RfViewMode {
   try {
@@ -48,13 +105,14 @@ function readStoredScopeMode(): RfScopeMode {
 export class RfWorkerClient {
   private worker: Worker | null = null;
   private seq = 1;
-  private pending = new Map<number, { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }>();
+  private pending = new Map<number, PendingWorkerWaiter>();
   private demLru = new Map<string, Float32Array>();
 
   private cachedSig = "";
   public focusNodeId: string | null = null;
   public viewMode: RfViewMode = readStoredViewMode();
   public scopeMode: RfScopeMode = readStoredScopeMode();
+  public liveWindowSec: number | null = readDomLiveWindowSec();
   public contoursOn: boolean = (() => {
     try {
       return localStorage.getItem("mm_rf_contours_on") === "1";
@@ -62,7 +120,18 @@ export class RfWorkerClient {
       return false;
     }
   })();
-  public rasterOpacity: number = Number(localStorage.getItem("mm_rf_splat_opacity") || "0.74") || 0.74;
+  public rasterOpacity: number = (() => {
+    try {
+      const raw = localStorage.getItem("mm_rf_splat_opacity");
+      if (raw !== null) {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n >= 0.15 && n <= 1.0) return n;
+      }
+    } catch {
+      /* ignore */
+    }
+    return 0.5;
+  })();
   private latestSplatOverlay: SplatOverlayState | null = null;
   private splatCanvas: HTMLCanvasElement | null = null;
   private quadCanvases: HTMLCanvasElement[] = [];
@@ -107,16 +176,34 @@ export class RfWorkerClient {
     this.cachedSig = "";
   }
 
+  public getLiveWindowSec(): number | null {
+    return this.liveWindowSec;
+  }
+
+  public setLiveWindowSec(winSec: number | string | null | undefined): boolean {
+    const next = normalizeRfLiveWindowSec(winSec);
+    if (next === this.liveWindowSec) return false;
+    this.liveWindowSec = next;
+    this.cachedSig = "";
+    return true;
+  }
+
   public getRfOptions(): RfDisplayOptions {
     return {
       viewMode: this.viewMode,
       scopeMode: this.scopeMode,
       contoursOn: this.contoursOn,
+      liveWindowSec: this.liveWindowSec,
     };
   }
 
   public setRfOptions(opts: Partial<RfDisplayOptions>): boolean {
     let needResolve = false;
+    if ("liveWindowSec" in opts && opts.liveWindowSec !== undefined) {
+      if (this.setLiveWindowSec(opts.liveWindowSec)) {
+        needResolve = true;
+      }
+    }
     if (opts.viewMode && opts.viewMode !== this.viewMode) {
       this.viewMode = opts.viewMode;
       needResolve = true;
@@ -145,6 +232,13 @@ export class RfWorkerClient {
       // Instant 0ms MapLibre toggle using precomputed Marching-Squares vector contours!
       if (this.latestSplatOverlay) {
         this.applySplatToMapLibre(this.latestSplatOverlay);
+        for (const cb of this.onSplatListeners) {
+          try {
+            cb(this.latestSplatOverlay);
+          } catch {
+            /* ignore */
+          }
+        }
       } else {
         needResolve = true;
       }
@@ -180,6 +274,8 @@ export class RfWorkerClient {
     this.latestSplatOverlay = next;
     if (next) {
       this.applySplatToMapLibre(next);
+    } else {
+      this.hideSplatOnMapLibre();
     }
     for (const cb of this.onSplatListeners) {
       try {
@@ -188,6 +284,43 @@ export class RfWorkerClient {
         /* ignore */
       }
     }
+  }
+
+  private hideSplatOnMapLibre(): void {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m = (window as unknown as { __mmMap?: any }).__mmMap;
+    if (!m || typeof m.getSource !== "function") return;
+    try {
+      let changed = false;
+      for (let idx = 0; idx < Math.max(4, this.activeQuadCount); idx++) {
+        const lid = `mm-splat-layer-${idx}`;
+        if (m.getLayer(lid) && m.getLayoutProperty?.(lid, "visibility") !== "none") {
+          m.setLayoutProperty(lid, "visibility", "none");
+          changed = true;
+        }
+      }
+      const contSrc = m.getSource("mm-rf-contours-src");
+      if (contSrc) {
+        contSrc.setData({ type: "FeatureCollection", features: [] });
+        changed = true;
+      }
+      for (const lid of ["mm-rf-contours-casing", "mm-rf-contours-line", "mm-rf-contours-label"]) {
+        if (m.getLayer(lid) && m.getLayoutProperty?.(lid, "visibility") !== "none") {
+          m.setLayoutProperty(lid, "visibility", "none");
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.invalidateTerrainRtt(m);
+        m.triggerRepaint?.();
+      }
+    } catch {
+      /* style transitioning */
+    }
+  }
+
+  public clearSplatOverlay(): void {
+    this.emitSplatState(null);
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -311,7 +444,10 @@ export class RfWorkerClient {
   }
 
   public applySplatToMapLibre(state: SplatOverlayState | null = this.latestSplatOverlay): void {
-    if (!state || !this.splatCanvas) return;
+    if (!state || !this.splatCanvas) {
+      if (!state) this.hideSplatOnMapLibre();
+      return;
+    }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const m = (window as unknown as { __mmMap?: any }).__mmMap;
     if (!m || typeof m.getSource !== "function") return;
@@ -349,17 +485,42 @@ export class RfWorkerClient {
       this.activeQuadCount = quads.length;
 
       const layers = (m.getStyle?.()?.layers || []) as Array<{ id: string; type: string }>;
-      // Insert cleanly above hillshade-layer and underneath basemap roads, bridges, and labels!
+      // Insert ABOVE all water/watershed/landuse/landcover fills & waterways, and BELOW basemap roads, buildings & labels!
+      let lastSurfaceIdx = -1;
+      for (let i = 0; i < layers.length; i++) {
+        const lid = layers[i].id || "";
+        if (
+          lid.startsWith("rf-") ||
+          lid.startsWith("paths-") ||
+          lid.startsWith("los-") ||
+          lid.startsWith("mm-")
+        ) {
+          continue;
+        }
+        if (
+          layers[i].type === "background" ||
+          (layers[i].type !== "symbol" &&
+            /^(water|waterway|water_|ocean|lake|river|landcover|landuse|earth|park|wetland|glacier|sand|grass|forest|runway|aeroway|roads_runway|roads_taxiway)/i.test(lid))
+        ) {
+          lastSurfaceIdx = i;
+        }
+      }
       const beforeId =
         layers.find(
-          (l) =>
-            (l.type === "line" || l.type === "symbol") &&
+          (l, idx) =>
+            idx > lastSurfaceIdx &&
+            (l.type === "line" || l.type === "symbol" || l.type === "fill-extrusion" || /building/i.test(l.id)) &&
             !l.id.startsWith("rf-") &&
             !l.id.startsWith("paths-") &&
             !l.id.startsWith("los-") &&
             !l.id.startsWith("mm-rf-") &&
             !l.id.startsWith("mm-splat-")
-        )?.id || layers.find((l) => l.type === "line" || l.type === "symbol")?.id;
+        )?.id ||
+        layers.find(
+          (l) =>
+            (l.type === "symbol" || l.type === "fill-extrusion") &&
+            !l.id.startsWith("mm-")
+        )?.id;
 
       for (let idx = 0; idx < quads.length; idx++) {
         const q = quads[idx];
@@ -483,7 +644,7 @@ export class RfWorkerClient {
       const fc = state.contoursGeoJson || { type: "FeatureCollection", features: [] };
       const existingContSrc = m.getSource("mm-rf-contours-src");
       if (!existingContSrc) {
-        m.addSource("mm-rf-contours-src", { type: "geojson", data: fc });
+        m.addSource("mm-rf-contours-src", { type: "geojson", data: fc, tolerance: 0.08 });
         this.appliedContoursRev = this.splatRevision;
         const layersNow = (m.getStyle?.()?.layers || []) as Array<{ id: string; type: string }>;
         const contBeforeId = layersNow.find((l) => l.id === "paths-casing" || l.id === "los-casing")?.id;
@@ -493,7 +654,12 @@ export class RfWorkerClient {
             type: "line",
             source: "mm-rf-contours-src",
             layout: { visibility: contoursVis, "line-cap": "round", "line-join": "round" },
-            paint: { "line-color": "#060b14", "line-width": 3.4, "line-opacity": 0.86 },
+            paint: {
+              "line-color": "#060b14",
+              "line-width": ["interpolate", ["linear"], ["zoom"], 9, 2.8, 13, 3.8],
+              "line-opacity": 0.78,
+              "line-blur": 0.55,
+            },
           },
           contBeforeId
         );
@@ -505,9 +671,9 @@ export class RfWorkerClient {
             layout: { visibility: contoursVis, "line-cap": "round", "line-join": "round" },
             paint: {
               "line-color": ["get", "color"],
-              "line-width": 1.8,
-              "line-dasharray": [2.2, 1.4],
-              "line-opacity": 0.96,
+              "line-width": ["interpolate", ["linear"], ["zoom"], 9, 1.35, 13, 1.95],
+              "line-opacity": 0.94,
+              "line-blur": 0.2,
             },
           },
           contBeforeId
@@ -521,7 +687,8 @@ export class RfWorkerClient {
         const labelLayout: Record<string, unknown> = {
           visibility: contoursVis,
           "symbol-placement": "line",
-          "symbol-spacing": 210,
+          "symbol-spacing": 240,
+          "text-max-angle": 30,
           "text-field": ["get", "label"],
           "text-size": 10.5,
         };
@@ -574,11 +741,12 @@ export class RfWorkerClient {
 
   private ensureWorker(): Worker {
     if (!this.worker) {
-      const w = new Worker("./rf-worker.js");
+      const w = new Worker("./rf-worker.js?v=20261206_100500");
       w.onmessage = (ev: MessageEvent) => {
         const msg = ev.data || {};
         const waiter = this.pending.get(msg.id);
         if (!waiter) return;
+        clearTimeout(waiter.timer);
         this.pending.delete(msg.id);
         if (msg.ok) waiter.resolve(msg);
         else waiter.reject(new Error(msg.error || "RF Worker error"));
@@ -587,9 +755,15 @@ export class RfWorkerClient {
         if (this.worker === w) {
           this.worker = null;
         }
+        try {
+          w.terminate();
+        } catch {
+          /* ignore */
+        }
         const entries = Array.from(this.pending.values());
         this.pending.clear();
         for (const waiter of entries) {
+          clearTimeout(waiter.timer);
           waiter.reject(new Error(reason));
         }
       };
@@ -602,6 +776,44 @@ export class RfWorkerClient {
       this.worker = w;
     }
     return this.worker;
+  }
+
+  private postWorkerRequest(
+    payload: Record<string, unknown>,
+    timeoutMs: number = WORKER_REQUEST_TIMEOUT_MS
+  ): Promise<Record<string, unknown>> {
+    const w = this.ensureWorker();
+    const id = this.seq++;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const timedOut = this.pending.get(id);
+        if (!timedOut) return;
+        this.pending.delete(id);
+        if (this.worker === w) {
+          this.worker = null;
+        }
+        try {
+          w.terminate();
+        } catch {
+          /* ignore */
+        }
+        for (const [otherId, otherWaiter] of Array.from(this.pending.entries())) {
+          clearTimeout(otherWaiter.timer);
+          this.pending.delete(otherId);
+          otherWaiter.reject(new Error(`RF Worker restarted after ${timeoutMs}ms timeout`));
+        }
+        timedOut.reject(new Error(`RF Worker request ${String(payload.cmd || "unknown")} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        w.postMessage({ id, ...payload });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   private async decodeDemTile(z: number, x: number, y: number): Promise<Float32Array | null> {
@@ -669,13 +881,15 @@ export class RfWorkerClient {
   }
 
   private computeSignature(nodes: RfInputNode[], traces: Record<string, RfTraceInput>): string {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tracedIds = collectRecentTracedNodeIds(traces, this.liveWindowSec, nowSec);
     const valid = nodes
       .filter((n) => typeof n.lat === "number" && typeof n.lon === "number" && !(n.lat === 0 && n.lon === 0))
       .map(
         (n) =>
           `${n.id}:${n.lat.toFixed(4)}:${n.lon.toFixed(4)}:${n.isKing ? 1 : 0}:${
             typeof n.snr === "number" ? Math.round(n.snr) : "x"
-          }:${n.hopsAway ?? "x"}`
+          }:${n.hopsAway ?? "x"}:L${isRfNodeLive(n, this.liveWindowSec, tracedIds, nowSec) ? 1 : 0}`
       )
       .sort()
       .join("|");
@@ -684,7 +898,8 @@ export class RfWorkerClient {
       .map(([k, t]) => `${k}:${t.status}:${(t.path || []).join(">")}`)
       .sort()
       .join("|");
-    return `${valid}#${trKeys}#focus=${this.focusNodeId || "mesh"}#vm=${this.viewMode}#sc=${this.scopeMode}`;
+    const lwKey = this.liveWindowSec === null ? "all" : String(this.liveWindowSec);
+    return `${valid}#${trKeys}#focus=${this.focusNodeId || "mesh"}#vm=${this.viewMode}#sc=${this.scopeMode}#lw=${lwKey}`;
   }
 
   public async ensureFreshCoverage(
@@ -716,28 +931,24 @@ export class RfWorkerClient {
     const scopeModeSnap = this.scopeMode;
     const contoursSnap = this.contoursOn;
     const focusSnap = this.focusNodeId;
+    const liveWinSnap = this.liveWindowSec;
 
     this.solvingCoverage = (async () => {
       try {
         const dem = await this.buildDemMapForNodes(valid);
-        const w = this.ensureWorker();
-        const id = this.seq++;
-        const res = await new Promise<Record<string, unknown>>((resolve, reject) => {
-          this.pending.set(id, { resolve, reject });
-          w.postMessage({
-            id,
-            cmd: "solveCoverage",
-            nodes: valid,
-            traces,
-            dem,
-            options: {
-              focusNodeId: focusSnap,
-              rasterSize: 448,
-              viewMode: viewModeSnap,
-              scopeMode: scopeModeSnap,
-              contoursOn: contoursSnap,
-            },
-          });
+        const res = await this.postWorkerRequest({
+          cmd: "solveCoverage",
+          nodes: valid,
+          traces,
+          dem,
+          options: {
+            focusNodeId: focusSnap,
+            rasterSize: 448,
+            viewMode: viewModeSnap,
+            scopeMode: scopeModeSnap,
+            contoursOn: contoursSnap,
+            liveWindowSec: liveWinSnap,
+          },
         });
 
         this.cachedSig = sig;
@@ -755,6 +966,8 @@ export class RfWorkerClient {
               contoursGeoJson: splatRaw.contoursGeoJson,
             });
           }
+        } else {
+          this.clearSplatOverlay();
         }
       } catch {
         /* retain last good coverage */
@@ -792,23 +1005,18 @@ export class RfWorkerClient {
       ? [...valid, { id: "_audit", lat: options.customLat!, lon: options.customLon! }]
       : valid;
     const dem = await this.buildDemMapForNodes(demNodes);
-    const w = this.ensureWorker();
-    const id = this.seq++;
-    const res = await new Promise<Record<string, unknown>>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      w.postMessage({
-        id,
-        cmd: "solvePlanner",
-        nodes: valid,
-        traces,
-        sweepsCount,
-        dem,
-        options: {
-          topK: options.topK ?? 5,
-          customLat: options.customLat,
-          customLon: options.customLon,
-        },
-      });
+    const res = await this.postWorkerRequest({
+      cmd: "solvePlanner",
+      nodes: valid,
+      traces,
+      sweepsCount,
+      dem,
+      options: {
+        topK: options.topK ?? 5,
+        customLat: options.customLat,
+        customLon: options.customLon,
+        liveWindowSec: this.liveWindowSec,
+      },
     });
 
     const plannerRes = (res.result as Record<string, unknown>) || { ok: false };

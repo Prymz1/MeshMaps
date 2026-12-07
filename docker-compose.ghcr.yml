@@ -7,7 +7,7 @@
 #   2. Linux USB Serial (/dev/ttyACM0 or /dev/ttyUSB0): Uncomment `devices:` under
 #      `meshmaps-bridge` below to pass your USB Meshtastic node into the container.
 #   3. Linux Bluetooth LE (BlueZ / D-Bus, e.g. Raspberry Pi): Uncomment the `/var/run/dbus`
-#      volume under `meshmaps-bridge` so Bleak can talk to the host BlueZ daemon.
+#      volume and `cap_add` under `meshmaps-bridge` below so Bleak can talk to the host BlueZ daemon.
 #   4. Windows Bluetooth LE: Docker Desktop (WSL2) cannot pass through Windows BLE adapters
 #      directly. Clone the repo and run `Start-MeshMaps.bat` for native Windows BLE + PIN
 #      pairing (or set MESHMAPS_BRIDGE_MODE=host if running the Windows host daemon on :8651).
@@ -22,9 +22,7 @@ services:
     restart: unless-stopped
     ports:
       - "8513:80"
-      - "8450:8080"
     environment:
-      MESHTASTIC_WEB_PORT: "8450"
       MESHMAPS_BRIDGE_MODE: "docker"
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -36,17 +34,12 @@ services:
       - meshmaps_tile_cache:/var/cache/nginx/tiles
     depends_on:
       - meshmaps-bridge
-      - meshmaps-meshtastic-web
     x-casaos:
       ports:
         - container: "80"
           description:
             en_us: MeshMaps Main Web UI
             en_US: MeshMaps Main Web UI
-        - container: "8080"
-          description:
-            en_us: Embedded Meshtastic Web Client
-            en_US: Embedded Meshtastic Web Client
 
   meshmaps-bridge:
     image: ghcr.io/prymz1/meshmaps-bridge:latest
@@ -57,8 +50,13 @@ services:
       icon: https://raw.githubusercontent.com/Prymz1/MeshMaps/main/ui/assets/meshmaps-icon.png
     volumes:
       - meshmaps_data:/data/ui
-      # Optional Linux BLE (BlueZ D-Bus socket):
-      # - /var/run/dbus:/var/run/dbus:ro
+      # Optional Linux BLE (BlueZ D-Bus socket — also uncomment cap_add below):
+      # - /var/run/dbus:/var/run/dbus
+    # environment:
+    #   - MESHMAPS_BLE_ADAPTER=hci0
+    # cap_add:
+    #   - NET_ADMIN
+    #   - NET_RAW
     # Optional Linux USB Serial passthrough (adjust port to match your radio):
     # devices:
     #   - /dev/ttyACM0:/dev/ttyACM0
@@ -75,14 +73,6 @@ services:
       - meshmaps_data:/data
     depends_on:
       - meshmaps-ui
-
-  meshmaps-meshtastic-web:
-    image: ghcr.io/prymz1/meshmaps-meshtastic-web:latest
-    container_name: meshmaps-meshtastic-web
-    hostname: meshmaps-meshtastic-web
-    restart: unless-stopped
-    labels:
-      icon: https://raw.githubusercontent.com/Prymz1/MeshMaps/main/ui/assets/meshmaps-icon.png
 
   # Optional Offline Vector Basemaps (.pmtiles):
   # Mount a host directory containing *.pmtiles to both `meshmaps-ui` (/pmtiles_check:ro)

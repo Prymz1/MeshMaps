@@ -6,29 +6,34 @@ You are taking over as the primary autonomous engineering agent for **MeshMaps**
 
 ## 1. Host Environment, Hardware & Network Context
 
-* **Workstation OS:** Windows 10/11 (`C:\Users\prymz\MeshMaps`) running Docker Desktop (WSL2 backend) + Windows PowerShell 5.1.
-* **Workstation Hardware:** ASUS TUF GAMING X570-PLUS (WI-FI), NVIDIA GeForce RTX 3080 (10 GB VRAM, local Ollama available), Python `.venv` at `.\.venv\Scripts\python.exe`, Node.js / npm.
-* **Network & Test Devices:** Connected to a private Tailscale mesh alongside a Samsung Galaxy Z Fold 7 (`SM-F966U`, primary standalone Android test device), a Raspberry Pi 5 (8 GB, Docker/CasaOS), and a remote Synology NAS (`Flaherty_NAS4TB`).
+* **Workstation OS:** Windows 10/11 (`<REPO_ROOT>`) running Docker Desktop (WSL2 backend) + Windows PowerShell 5.1.
+* **Workstation Hardware:** Windows desktop GPU workstation with Python `.venv` at `.\.venv\Scripts\python.exe`, Node.js / npm.
+* **Network & Test Devices:** Connected to a private Tailscale mesh alongside an Android foldable/phone test device, a Raspberry Pi 5 (8 GB, Docker/CasaOS), and a LAN/Tailscale NAS.
 * **Active Radio Hardware (ROCMesh / US 906.875 MHz LongFast Slot 20):** Roof-mounted Elecrow ThinkNode M6 solar base station + portable Elecrow ThinkNode M5 handheld node.
 * **Communication Preference:** Keep responses concise, concrete, and straight to the point—no fluff.
 
+### Raspberry Pi SSH Access (`pi` / CasaOS)
+* **Connection Aliases (`~/.ssh/config`):** Connect using `ssh pi` (`<user>@<tailscale-ip>`, authenticated via passphrase-protected SSH key `~/.ssh/id_ed25519`).
+* **MANDATORY Passkey Rule for All `agy` Agents:** **NEVER** store, hardcode, or guess the SSH key passphrase or `sudo` password in files, scripts, or logs. Before running any `ssh` or `scp` command against the Raspberry Pi, **explicitly ask the user for the SSH key passkey** (and `sudo` password if elevated Docker/CasaOS operations are required), and pass it only via an ephemeral session mechanism (`ssh-agent` or a temporary `SSH_ASKPASS` helper deleted immediately in a `finally` block).
+* **Pi Docker / CasaOS Paths:** Persistent app data lives under `/DATA/AppData/` (`meshmaps`, `meshmaps-discord-bot`), and CasaOS v2 compose definitions live under `/var/lib/casaos/apps/`. *(Note: `casaos-cli` segfaults on this Pi 5 16KB-page kernel; verify CasaOS app status via `casaos-app-management.service`'s local HTTP `/v2/app_management/web/appgrid` endpoint.)*
+
 ---
 
-## 2. Current Repository State (As of v3.7.2+)
+## 2. Current Repository State (As of v3.9.0)
 
-* **Latest Release Tag:** `v3.7.2` on `origin/main` (plus 1 post-tag commit on `main` fixing CodeQL `py/http-response-splitting` CWE-113 in `bridge/mesh_talker.py` and `bridge/.mesh_talker_base.py` via a static `Access-Control-Allow-Headers` allowlist).
-* **Community & Docs:** GitHub Discussions, `.github/SUPPORT.md`, and the 6-page GitHub Wiki (`Installation & Quick Start`, `Radio Connection & Switcher`, `Auto-Trace & Mesh Connectedness`, `RF Engine & Optimal KING Site Planner`, `Offline Maps & Routing`, `Architecture & Ports`) are written and structured.
+* **Latest Release Tag:** `v3.9.0` on `origin/main` (native Tactical Client & Chat replacing `@meshtastic/web` `:8450`, full 8+13+17 Meshtastic config/admin parity, live-horizon RF auto-updates, smooth iso-dBm contours, Dark Tactical default, global `Mi`/`Km` toggle, Node Details modal, Bell quick-chat, chat replies, and HTTP/WebView security hardening).
+* **Verification Suite:** `tests/` holds the automated Python `unittest` suite (`76` tests) and Node.js `--test` suite (`28` tests).
+* **Community & Docs:** GitHub Discussions, `.github/SUPPORT.md`, and the GitHub Wiki (`Installation & Quick Start`, `Radio Connection & Switcher`, `Tactical Client & Chat`, `Auto-Trace & Mesh Connectedness`, `RF Engine & Optimal KING Site Planner`, `Offline Maps & Routing`, `Architecture & Ports`) are maintained alongside releases.
 
 ---
 
 ## 3. Architecture, Services & Ports
 
-MeshMaps splits work across four Docker containers plus a native Windows Host BLE daemon (required because Docker Desktop WSL2 lacks native Windows Bluetooth LE pass-through):
+MeshMaps splits work across three Docker containers plus a native Windows Host BLE daemon (required because Docker Desktop WSL2 lacks native Windows Bluetooth LE pass-through):
 
 | Service / Process | Port | Source Path | Responsibilities |
 | :--- | :--- | :--- | :--- |
 | **`meshmaps-ui`** *(Nginx)* | `8513` -> `80` *(or `.env` `MESHMAPS_PORT`, e.g. `8613`)* | `ui/` | Serves MapLibre GL JS frontend, offline Protomaps `.pmtiles`, US Terrarium RGB DEM tiles (`/tiles/terrain-us/{z}/{x}/{y}`), and reverse-proxies `/api/*`. |
-| **`meshmaps-meshtastic-web`** | `8650` -> `8080` | Docker image / `bridge/meshweb_hub.py` | Embedded Meshtastic Web UI synced with MeshMaps radio switching. |
 | **Windows Host BLE Daemon** | `127.0.0.1:8651` *(Host)* | `bridge/mesh_talker.py`, `bridge/trace_history.py`, `bridge/usb_guard.py` | Supervised by `scripts/meshmaps-daemon.ps1` (started via `Start-MeshMaps.bat`, mutex `Local\MeshMapsHostDaemonV5`). Manages Windows BLE GATT (`bleak`), USB Serial, TCP (`:4403`), fast cached NodeDB delta sync, 34s Auto-Trace queue, chat history, and 1-click GitHub self-updates. |
 | **`meshmaps-bridge`** | `8451` *(Internal Docker)* | `bridge/` | Containerized fallback bridge for Linux / Docker-only TCP & USB Serial deployments. |
 | **`meshmaps-rf`** | `8460` *(Internal Docker)* | `rf-engine/rf_engine.py`, `rf-engine/relay_planner.py` | Python/NumPy 906.875 MHz propagation solver (`300x300` DSM = DEM + 3D buildings, `56-step` rays, 2-edge Deygout knife-edge diffraction) + Optimal KING Site Planner (`/api/relay-planner`, `POST /api/relay-planner/audit`, `3m–30m` mast scrubber). |
@@ -48,7 +53,7 @@ MeshMaps splits work across four Docker containers plus a native Windows Host BL
 1. **Security (CodeQL `py/http-response-splitting` / CWE-113):** NEVER reflect request headers (`self.headers.get(...)`), query params, or user input into `send_header(...)` across any Python HTTP handler (`mesh_talker.py`, `meshweb_hub.py`, `trace_history.py`, `usb_guard.py`, `relay_planner.py`). Keep CORS headers strictly static constants.
 2. **Meshtastic Firmware Cooldown:** Firmware enforces a ~30s rate limit on `TRACEROUTE_APP`. Preserve the `34s` Auto-Trace probe spacing, manual single-node priority queue, and automatic probe indicator clear on completion.
 3. **KING & Multi-Hop Live Promotion:** Intermediate infrastructure relays that actively forward a confirmed `TRACEROUTE_APP` packet must be treated as RF-live even if their own `NODEINFO` broadcast is older than the time window. Nodes anchoring `>= 2` multi-hop destinations (or `>= 34%` on small meshes) earn KING status.
-4. **Multi-Radio Switching:** Changing radios must increment `switch_epoch`, isolate per-radio NodeDB/chat caches under `data/ui/`, clear stale per-origin route caches, and notify the embedded Meshtastic Web client.
+4. **Multi-Radio Switching:** Changing radios must increment `switch_epoch`, isolate per-radio NodeDB/chat caches under `data/ui/`, clear stale per-origin route caches, and notify the Tactical Client.
 5. **Windows PowerShell 5.1 Compatibility:**
    * Guard command outputs against `$null` before calling `.Trim()` (use `(((cmd) -join "").Trim())`).
    * Write UTF-8 **without BOM** (`New-Object System.Text.UTF8Encoding($false)`) and normalize CRLF -> LF (`Replace("`r`n", "`n")`) when patching Python, shell, or Docker files.

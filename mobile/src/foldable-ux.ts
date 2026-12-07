@@ -127,6 +127,16 @@ export function installFoldableMobileUX(): void {
       font-size: 11.5px !important;
       text-align: center !important;
     }
+    body[data-mm-mobile="1"] .nd-action-grid {
+      display: grid !important;
+      grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+      gap: 6px !important;
+    }
+    body[data-mm-mobile="1"] .nd-action-grid button {
+      min-height: 38px !important;
+      padding: 6px 6px !important;
+      font-size: 11px !important;
+    }
 
     /* Unified Top-Left Map Status Pill Stack (prevents Viewshed, Route Pins & Past Trace pills from colliding or covering ☰) */
     #mmTopPillStack {
@@ -242,12 +252,14 @@ export function installFoldableMobileUX(): void {
       font-weight: 800 !important;
       cursor: pointer;
     }
+    .nd-action-grid button.b-viewshed,
     .nd-btns button.b-viewshed {
       background: #0e7490 !important;
       border-color: #22d3ee !important;
       color: #ecfeff !important;
       font-weight: 700 !important;
     }
+    .nd-action-grid button.b-viewshed.active,
     .nd-btns button.b-viewshed.active {
       background: #059669 !important;
       border-color: #34d399 !important;
@@ -308,12 +320,17 @@ export function installFoldableMobileUX(): void {
       flex-shrink: 0;
     }
     .mm-pseg-btn {
-      padding: 7px 2px !important;
+      display: flex !important;
+      flex-direction: column !important;
+      align-items: center !important;
+      justify-content: center !important;
+      gap: 2px !important;
+      padding: 6px 2px !important;
       border-radius: 7px !important;
       border: 1px solid transparent !important;
       background: transparent !important;
       color: #94a3b8 !important;
-      font-size: 11px !important;
+      font-size: 10px !important;
       font-weight: 700 !important;
       text-align: center;
       cursor: pointer;
@@ -564,20 +581,35 @@ export function installFoldableMobileUX(): void {
     }
 
     /* =====================================================================
-       UNFOLDED INNER DISPLAY / WIDE MULTI-WINDOW (>= 600px W & >= 460px H)
-       Auto-expands fullscreen; floating top-left control card leaves room for ☰
+       UNFOLDED INNER DISPLAY / Z-FOLD 7 / WIDE MULTI-WINDOW (>= 600px W & >= 460px H)
+       Persistent 380px left Command Rail + unobstructed right Map Canvas
        ===================================================================== */
     body[data-mm-form="unfolded"] #panel {
-      top: calc(10px + var(--mm-safe-top)) !important;
-      left: 10px !important;
+      top: calc(12px + var(--mm-safe-top)) !important;
+      left: 12px !important;
       right: auto !important;
       bottom: auto !important;
-      width: min(350px, calc(100vw - 74px)) !important;
-      max-height: calc(100dvh - 20px - var(--mm-safe-top) - var(--mm-safe-bottom)) !important;
+      width: min(380px, calc(100vw - 74px)) !important;
+      max-height: calc(100dvh - 24px - var(--mm-safe-top) - var(--mm-safe-bottom)) !important;
+      border-radius: 14px !important;
+      background: rgba(15, 20, 30, 0.94) !important;
+      border: 1px solid #334155 !important;
       z-index: 1500 !important;
     }
     body[data-mm-form="unfolded"] #panel.collapsed {
-      width: min(268px, calc(100vw - 74px)) !important;
+      width: min(278px, calc(100vw - 74px)) !important;
+    }
+    body[data-mm-form="unfolded"] #mmTopPillStack {
+      top: calc(12px + var(--mm-safe-top)) !important;
+      left: calc(min(380px, calc(100vw - 74px)) + 24px) !important;
+      right: 64px !important;
+      transition: left 0.16s ease;
+    }
+    body[data-mm-form="unfolded"]:has(#panel.collapsed) #mmTopPillStack {
+      left: calc(min(278px, calc(100vw - 74px)) + 24px) !important;
+    }
+    body[data-mm-form="unfolded"] .maplibregl-ctrl-bottom-right {
+      bottom: calc(12px + var(--mm-safe-bottom)) !important;
     }
   `;
   document.head.appendChild(style);
@@ -598,7 +630,7 @@ export function installFoldableMobileUX(): void {
         ws.style.removeProperty("height");
         ws.style.removeProperty("max-height");
       }
-      ["mmFrameSwitcher", "mmFrameMeshWeb"].forEach((id) => {
+      ["mmFrameSwitcher", "mmFrameChat"].forEach((id) => {
         const fr = document.getElementById(id);
         if (fr) {
           fr.style.removeProperty("height");
@@ -608,7 +640,7 @@ export function installFoldableMobileUX(): void {
     };
 
     // Neutralize MESHMAPS_IFRAME_FIT_V2's 400ms inline style clobber whenever it touches style attributes
-    ["mmFrameSwitcher", "mmFrameMeshWeb"].forEach((id) => {
+    ["mmFrameSwitcher", "mmFrameChat"].forEach((id) => {
       const fr = document.getElementById(id);
       if (fr) {
         const mo = new MutationObserver(() => {
@@ -680,14 +712,15 @@ export function installFoldableMobileUX(): void {
     const setActiveTab = (tab: PanelTab) => {
       document.body.dataset.mmPtab = tab;
       document.querySelectorAll(".mm-pseg-btn").forEach((b) => {
-        b.classList.toggle("active", b.getAttribute("data-ptab") === tab);
+        const bTab = b.getAttribute("data-ptab") || b.getAttribute("data-mm-ptab-btn");
+        b.classList.toggle("active", bTab === tab);
       });
       if (tab === "layers") {
         applySavedLayersCollapsedState();
         void refreshOfflineCacheCard();
       } else {
         const mapIds: Record<Exclude<PanelTab, "layers">, string[]> = {
-          trace: ["mmSecTrace", "mmConnCard"],
+          trace: ["mmSecTrace"],
           king: ["mmSecPlanner"],
           nodes: ["mmSecFilters"],
           route: ["mmSecNav"],
@@ -754,43 +787,35 @@ export function installFoldableMobileUX(): void {
       rfCard.className = "mm-subcard";
       rfCard.innerHTML = `
         <div class="mm-sc-hdr" title="Tap to expand/collapse RF Heatmap &amp; Viewshed controls">
-          <div class="mm-sc-lhs"><span>&#128225; RF Heatmap &amp; Viewshed</span></div>
+          <div class="mm-sc-lhs"><span>&#128225; 906.875 MHz SPLAT RF</span></div>
           <div class="mm-sc-rhs">
             <span id="mmBadgeRfMode" class="mm-sc-badge">Signal dBm</span>
             <span class="mm-sc-chev">&#9662;</span>
           </div>
         </div>
-        <div class="mm-sc-body">
-          <div id="mmRfTogglesRow" class="mm-rf-toggles-grid">
-            <label class="toggle" id="mmLblContours" title="Overlay -125 / -115 / -105 dBm iso-signal contour rings">
-              <input type="checkbox" id="mmChkRfContours" /> Contours
-            </label>
+        <div class="mm-sc-body" style="display:flex;flex-direction:column;gap:7px">
+          <div class="mm-rf-grp-lbl">View Mode</div>
+          <div id="mmRfViewSeg" class="mm-rf-seg">
+            <button type="button" class="mm-rf-seg-btn active" data-rf-view="dbm">Signal dBm</button>
+            <button type="button" class="mm-rf-seg-btn" data-rf-view="hops">0-Hop / Relay</button>
+            <button type="button" class="mm-rf-seg-btn" data-rf-view="margin">Link Margin</button>
           </div>
-          <div>
-            <div class="mm-rf-grp-lbl">Color &amp; Data View</div>
-            <div id="mmRfViewSeg" class="mm-rf-seg">
-              <button type="button" class="mm-rf-seg-btn active" data-rf-vm="dbm">&#127752; Signal dBm</button>
-              <button type="button" class="mm-rf-seg-btn" data-rf-vm="hops">&#128256; 0-Hop / Relay</button>
-              <button type="button" class="mm-rf-seg-btn" data-rf-vm="margin">&#128246; Link Margin</button>
-            </div>
+          <div class="mm-rf-grp-lbl">TX Scope</div>
+          <div id="mmRfScopeSeg" class="mm-rf-seg">
+            <button type="button" class="mm-rf-seg-btn active" data-rf-scope="reachable">Live Mesh</button>
+            <button type="button" class="mm-rf-seg-btn" data-rf-scope="my_radio">My Radio</button>
+            <button type="button" class="mm-rf-seg-btn" data-rf-scope="all_nodes">All GPS</button>
           </div>
-          <div>
-            <div class="mm-rf-grp-lbl">Transmitter Scope</div>
-            <div id="mmRfScopeSeg" class="mm-rf-seg">
-              <button type="button" class="mm-rf-seg-btn active" data-rf-sc="reachable">&#127760; Live Mesh</button>
-              <button type="button" class="mm-rf-seg-btn" data-rf-sc="my_radio">&#128205; My Radio</button>
-              <button type="button" class="mm-rf-seg-btn" data-rf-sc="all_nodes">&#128506;&#65039; All GPS</button>
-            </div>
+          <div class="mm-rf-toggles-grid">
+            <label class="toggle" title="Show dBm iso-contour lines"><input type="checkbox" id="chkRfContours" /> Iso-Contours</label>
           </div>
           <div id="mmRfDynamicScale" style="display:flex;flex-direction:column;gap:3px;padding-top:2px"></div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:2px">
-            <span style="font-size:11px;font-weight:700;color:#cbd5e1">Overlay Opacity</span>
-            <span id="mmSplatOpVal" style="font-size:11px;font-weight:700;color:#38bdf8">74%</span>
+          <div class="row" style="align-items:center;gap:8px">
+            <span class="hint" style="white-space:nowrap">Opacity:</span>
+            <input type="range" id="rngRfOpacity" min="15" max="100" value="50" style="flex:1" />
+            <span id="lblRfOpacity" style="font-size:11px;font-weight:700;color:#38bdf8;min-width:34px;text-align:right">50%</span>
           </div>
-          <input type="range" id="mmSplatOpRange" min="15" max="100" step="1" value="74" style="width:100%;accent-color:#38bdf8;margin:0" />
-          <div id="mmSplatCalReadout" style="font-size:10.5px;color:#94a3b8;line-height:1.35">
-            Calibrating 448px 906.875 MHz terrain diffraction with live mesh SNR...
-          </div>
+          <div id="rfSplatMeta" class="hint">Calibrating 906.875 MHz terrain diffraction with live mesh SNR...</div>
         </div>
       `;
 
@@ -805,55 +830,72 @@ export function installFoldableMobileUX(): void {
     if (rfCard && !rfCard.dataset.mmBound) {
       rfCard.dataset.mmBound = "1";
 
-      // Relocate #lblRf ("RF Coverage") and #chkTraceRf ("Trace-Weight RF") into #mmRfTogglesRow
-      const togglesRow = document.getElementById("mmRfTogglesRow");
+      const scBody = rfCard.querySelector(".mm-sc-body");
+      if (scBody && !document.getElementById("mmRfDynamicScale")) {
+        const dynScale = document.createElement("div");
+        dynScale.id = "mmRfDynamicScale";
+        dynScale.style.cssText = "display:flex;flex-direction:column;gap:3px;padding-top:2px";
+        const metaNode = document.getElementById("rfSplatMeta") || document.getElementById("mmSplatCalReadout");
+        if (metaNode && metaNode.parentElement === scBody) {
+          scBody.insertBefore(dynScale, metaNode);
+        } else {
+          scBody.appendChild(dynScale);
+        }
+      }
+
+      const togglesRow = rfCard.querySelector(".mm-rf-toggles-grid") || document.getElementById("mmRfTogglesRow");
       const lblRf = document.getElementById("lblRf");
       const chkRf = document.getElementById("chkRf") as HTMLInputElement | null;
       const chkTraceRf = document.getElementById("chkTraceRf") as HTMLInputElement | null;
       const lblTraceRf = chkTraceRf?.closest("label.toggle") as HTMLElement | null;
-      const lblContours = document.getElementById("mmLblContours");
 
       if (togglesRow) {
-        if (lblRf && chkRf) {
-          lblRf.innerHTML = "";
-          lblRf.appendChild(chkRf);
-          lblRf.appendChild(document.createTextNode(" Heatmap"));
-          togglesRow.insertBefore(lblRf, lblContours);
+        if (lblRf && chkRf && !togglesRow.contains(lblRf)) {
+          togglesRow.insertBefore(lblRf, togglesRow.firstChild);
         }
-        if (lblTraceRf && chkTraceRf) {
-          lblTraceRf.innerHTML = "";
-          lblTraceRf.appendChild(chkTraceRf);
-          lblTraceRf.appendChild(document.createTextNode(" Trace Glow"));
+        if (lblTraceRf && chkTraceRf && !togglesRow.contains(lblTraceRf)) {
           togglesRow.appendChild(lblTraceRf);
-
-          // Default artificial neon Trace Glow tubes OFF unless user explicitly enabled them so SPLAT terrain looks natural!
-          const savedGlow = localStorage.getItem("mm_rf_trace_glow_v1");
-          const wantGlow = savedGlow === "1";
-          if (chkTraceRf.checked !== wantGlow) {
-            chkTraceRf.checked = wantGlow;
-            setTimeout(() => chkTraceRf.dispatchEvent(new Event("change")), 750);
-          }
-          chkTraceRf.addEventListener("change", () => {
-            try {
-              localStorage.setItem("mm_rf_trace_glow_v1", chkTraceRf.checked ? "1" : "0");
-            } catch {
-              /* ignore */
-            }
-            if (chkTraceRf.checked) {
-              if (chkRf && !chkRf.checked) {
-                chkRf.checked = true;
-                chkRf.dispatchEvent(new Event("change"));
-              }
-              const calEl = document.getElementById("mmSplatCalReadout");
-              const st = window.MeshMapsNative?.getSplatState?.();
-              if (calEl && (!st || st.calibration.anchoredLinks === 0)) {
-                calEl.textContent =
-                  "✨ Trace Glow ON — run Auto-Trace (📡 Trace tab) or tap Trace on a node to collect & light up verified RF corridors!";
-              }
-            }
-          });
         }
       }
+
+      if (chkTraceRf) {
+        const savedGlow = localStorage.getItem("mm_rf_trace_glow_v1");
+        const wantGlow = savedGlow !== "0";
+        if (chkTraceRf.checked !== wantGlow) {
+          chkTraceRf.checked = wantGlow;
+          setTimeout(() => chkTraceRf.dispatchEvent(new Event("change")), 750);
+        }
+        chkTraceRf.addEventListener("change", () => {
+          try {
+            localStorage.setItem("mm_rf_trace_glow_v1", chkTraceRf.checked ? "1" : "0");
+          } catch {
+            /* ignore */
+          }
+          if (chkTraceRf.checked) {
+            if (chkRf && !chkRf.checked) {
+              chkRf.checked = true;
+              chkRf.dispatchEvent(new Event("change"));
+            }
+            const calEl = document.getElementById("rfSplatMeta") || document.getElementById("mmSplatCalReadout");
+            const st = window.MeshMapsNative?.getSplatState?.();
+            if (calEl && (!st || st.calibration.anchoredLinks === 0)) {
+              calEl.textContent =
+                "Trace Glow ON — run Auto-Trace (Trace tab) or tap Trace on a node to collect & light up verified RF corridors.";
+            }
+          }
+        });
+      }
+
+      const getViewBtns = () =>
+        Array.from(rfCard!.querySelectorAll("#mmRfViewSeg [data-rf-view], #mmRfViewSeg [data-rf-vm]")) as HTMLButtonElement[];
+      const getScopeBtns = () =>
+        Array.from(rfCard!.querySelectorAll("#mmRfScopeSeg [data-rf-scope], #mmRfScopeSeg [data-rf-sc]")) as HTMLButtonElement[];
+      const getContoursEl = () =>
+        (document.getElementById("chkRfContours") || document.getElementById("mmChkRfContours")) as HTMLInputElement | null;
+      const getOpacityRange = () =>
+        (document.getElementById("rngRfOpacity") || document.getElementById("mmSplatOpRange")) as HTMLInputElement | null;
+      const getOpacityVal = () =>
+        document.getElementById("lblRfOpacity") || document.getElementById("mmSplatOpVal");
 
       const syncRfControlState = () => {
         const opts = window.MeshMapsNative?.getRfOptions?.() || {
@@ -861,36 +903,48 @@ export function installFoldableMobileUX(): void {
           scopeMode: "reachable" as const,
           contoursOn: false,
         };
-        document.querySelectorAll("#mmRfViewSeg .mm-rf-seg-btn").forEach((b) => {
-          b.classList.toggle("active", b.getAttribute("data-rf-vm") === opts.viewMode);
+        getViewBtns().forEach((b) => {
+          const val = b.getAttribute("data-rf-view") ?? b.getAttribute("data-rf-vm");
+          b.classList.toggle("active", val === opts.viewMode);
         });
-        document.querySelectorAll("#mmRfScopeSeg .mm-rf-seg-btn").forEach((b) => {
-          b.classList.toggle("active", b.getAttribute("data-rf-sc") === opts.scopeMode);
+        getScopeBtns().forEach((b) => {
+          const val = b.getAttribute("data-rf-scope") ?? b.getAttribute("data-rf-sc");
+          b.classList.toggle("active", val === opts.scopeMode);
         });
-        const chkContours = document.getElementById("mmChkRfContours") as HTMLInputElement | null;
+        const chkContours = getContoursEl();
         if (chkContours) chkContours.checked = Boolean(opts.contoursOn);
+        const opRange = getOpacityRange();
+        const opVal = getOpacityVal();
+        const initOp = Math.round((window.MeshMapsNative?.getRfOpacity?.() ?? 0.5) * 100);
+        if (opRange) opRange.value = String(initOp);
+        if (opVal) opVal.textContent = `${initOp}%`;
         renderDynamicRfScale(opts.viewMode);
       };
 
       document.getElementById("mmRfViewSeg")?.addEventListener("click", (ev) => {
-        const btn = (ev.target as HTMLElement).closest(".mm-rf-seg-btn") as HTMLButtonElement | null;
+        const btn = (ev.target as HTMLElement).closest("[data-rf-view], [data-rf-vm]") as HTMLButtonElement | null;
         if (!btn) return;
-        const vm = (btn.getAttribute("data-rf-vm") || "dbm") as "dbm" | "hops" | "margin";
-        document.querySelectorAll("#mmRfViewSeg .mm-rf-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        const vm = (btn.getAttribute("data-rf-view") ?? btn.getAttribute("data-rf-vm") ?? "dbm") as "dbm" | "hops" | "margin";
+        getViewBtns().forEach((b) => b.classList.toggle("active", b === btn));
         renderDynamicRfScale(vm);
         if (chkRf && !chkRf.checked) {
           chkRf.checked = true;
           chkRf.dispatchEvent(new Event("change"));
         }
-        void window.MeshMapsNative?.setRfOptions?.({ viewMode: vm });
+        // Only invoke MeshMapsNative if ui/index.html rfCtl() has not already bound btn.onclick
+        if (typeof btn.onclick !== "function") {
+          void window.MeshMapsNative?.setRfOptions?.({ viewMode: vm });
+        }
       });
 
       document.getElementById("mmRfScopeSeg")?.addEventListener("click", (ev) => {
-        const btn = (ev.target as HTMLElement).closest(".mm-rf-seg-btn") as HTMLButtonElement | null;
+        const btn = (ev.target as HTMLElement).closest("[data-rf-scope], [data-rf-sc]") as HTMLButtonElement | null;
         if (!btn) return;
-        const sc = (btn.getAttribute("data-rf-sc") || "reachable") as "reachable" | "my_radio" | "all_nodes";
-        document.querySelectorAll("#mmRfScopeSeg .mm-rf-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        // Clear single-node Viewshed lock if user switches transmitter scope
+        const sc = (btn.getAttribute("data-rf-scope") ?? btn.getAttribute("data-rf-sc") ?? "reachable") as
+          | "reachable"
+          | "my_radio"
+          | "all_nodes";
+        getScopeBtns().forEach((b) => b.classList.toggle("active", b === btn));
         if (window.MeshMapsNative?.getRfFocusNode?.()) {
           void window.MeshMapsNative.setRfFocusNode(null);
         }
@@ -898,29 +952,36 @@ export function installFoldableMobileUX(): void {
           chkRf.checked = true;
           chkRf.dispatchEvent(new Event("change"));
         }
-        void window.MeshMapsNative?.setRfOptions?.({ scopeMode: sc });
+        if (typeof btn.onclick !== "function") {
+          void window.MeshMapsNative?.setRfOptions?.({ scopeMode: sc });
+        }
       });
 
-      const chkContoursEl = document.getElementById("mmChkRfContours") as HTMLInputElement | null;
+      const chkContoursEl = getContoursEl();
       chkContoursEl?.addEventListener("change", () => {
         if (chkContoursEl.checked && chkRf && !chkRf.checked) {
           chkRf.checked = true;
           chkRf.dispatchEvent(new Event("change"));
         }
-        void window.MeshMapsNative?.setRfOptions?.({ contoursOn: Boolean(chkContoursEl.checked) });
+        if (typeof chkContoursEl.onchange !== "function") {
+          void window.MeshMapsNative?.setRfOptions?.({ contoursOn: Boolean(chkContoursEl.checked) });
+        }
       });
 
-      const opRange = document.getElementById("mmSplatOpRange") as HTMLInputElement | null;
-      const opVal = document.getElementById("mmSplatOpVal");
-      const initOp = Math.round((window.MeshMapsNative?.getRfOpacity?.() ?? 0.74) * 100);
-      if (opRange) opRange.value = String(initOp);
-      if (opVal) opVal.textContent = `${initOp}%`;
-
-      opRange?.addEventListener("input", () => {
-        const pct = Number(opRange.value) || 74;
-        if (opVal) opVal.textContent = `${pct}%`;
-        window.MeshMapsNative?.setRfOpacity?.(pct / 100);
-      });
+      const opRange = getOpacityRange();
+      const opVal = getOpacityVal();
+      if (opRange) {
+        const initOp = Math.round((window.MeshMapsNative?.getRfOpacity?.() ?? 0.5) * 100);
+        opRange.value = String(initOp);
+        if (opVal) opVal.textContent = `${initOp}%`;
+        opRange.addEventListener("input", () => {
+          const pct = Math.max(15, Math.min(100, Number(opRange.value) || 50));
+          if (opVal) opVal.textContent = `${pct}%`;
+          if (typeof opRange.oninput !== "function") {
+            window.MeshMapsNative?.setRfOpacity?.(pct / 100);
+          }
+        });
+      }
 
       chkRf?.addEventListener("change", () => {
         window.MeshMapsNative?.syncSplatVisibility?.();
@@ -969,16 +1030,35 @@ export function installFoldableMobileUX(): void {
       `;
       pillStack.appendChild(vPill);
     }
+    const updateViewshedBtnUi = (btn: Element, isFocused: boolean, isSolving = false) => {
+      const wantActive = Boolean(isFocused);
+      if (btn.classList.contains("active") !== wantActive) {
+        btn.classList.toggle("active", wantActive);
+      }
+      const nextText = isSolving ? "Solving..." : isFocused ? "Full Mesh" : "VS Node";
+      const hasIco = Boolean(btn.querySelector("[data-mm-ico], svg"));
+      const lbl = btn.querySelector("span:last-child");
+      if (hasIco && lbl && !lbl.hasAttribute("data-mm-ico")) {
+        if (lbl.textContent !== nextText) {
+          lbl.textContent = nextText;
+        }
+      } else if (btn.textContent !== nextText) {
+        btn.textContent = nextText;
+      }
+    };
+
     const vsExitBtn = document.getElementById("mmViewshedExitBtn");
     if (vsExitBtn && !vsExitBtn.dataset.mmBound) {
       vsExitBtn.dataset.mmBound = "1";
       vsExitBtn.onclick = async (ev) => {
         ev.stopPropagation();
-        await window.MeshMapsNative?.setRfFocusNode?.(null);
-        document.querySelectorAll(".b-viewshed").forEach((b) => {
-          b.className = "b-viewshed";
-          b.textContent = "📡 Viewshed";
-        });
+        const w = window as unknown as { mmToggleNodeViewshed?: (id: string | null, lbl: string | null) => Promise<void> };
+        if (typeof w.mmToggleNodeViewshed === "function") {
+          await w.mmToggleNodeViewshed(null, null);
+        } else {
+          await window.MeshMapsNative?.setRfFocusNode?.(null);
+        }
+        document.querySelectorAll(".b-viewshed").forEach((b) => updateViewshedBtnUi(b, false));
       };
     }
 
@@ -989,15 +1069,31 @@ export function installFoldableMobileUX(): void {
         return;
       }
       nat.onSplatUpdated((st) => {
-        const calEl = document.getElementById("mmSplatCalReadout");
+        const calEl = document.getElementById("rfSplatMeta") || document.getElementById("mmSplatCalReadout");
+        const calLegacyEl = document.getElementById("mmSplatCalReadout");
         const metaEl = document.getElementById("rfMeta");
         const vPill = document.getElementById("mmViewshedPill");
         const vLbl = document.getElementById("mmViewshedLbl");
-        if (!st) return;
+        if (!st) {
+          const emptyTxt = "Live Mesh · 0 live emitters for selected horizon";
+          if (calEl) calEl.textContent = emptyTxt;
+          if (calLegacyEl && calLegacyEl !== calEl) calLegacyEl.textContent = emptyTxt;
+          if (metaEl) metaEl.textContent = emptyTxt;
+          if (vPill) vPill.classList.remove("visible");
+          return;
+        }
 
         const c = st.calibration;
         renderDynamicRfScale(c.viewMode || "dbm");
         const sign = c.meanErpDeltaDb > 0 ? "+" : "";
+        const lwLabel =
+          c.liveWindowSec === null
+            ? "All"
+            : typeof c.liveWindowSec === "number"
+            ? c.liveWindowSec >= 3600
+              ? `${Math.round(c.liveWindowSec / 3600)}h`
+              : `${Math.round(c.liveWindowSec / 60)}m`
+            : "2h";
         const scopeLabel =
           c.mode === "viewshed"
             ? `Viewshed: ${c.focusNodeName || c.focusNodeId}`
@@ -1005,41 +1101,41 @@ export function installFoldableMobileUX(): void {
             ? `My Radio 0-Hop (1 emitter)`
             : c.scopeMode === "all_nodes"
             ? `All Regional GPS (${c.emitterCount} emitters)`
-            : `Live Mesh (${c.emitterCount} emitters)`;
+            : `Live Mesh · ${lwLabel} (${c.emitterCount} emitters)`;
         const calTxt =
           c.anchoredLinks > 0
             ? `${scopeLabel} · Calibrated from ${c.anchoredLinks} SNR/trace links (avg ${sign}${c.meanErpDeltaDb} dB)`
             : `${scopeLabel} · 448px Mercator Terrain Diffraction`;
 
         if (calEl) calEl.textContent = calTxt;
+        if (calLegacyEl && calLegacyEl !== calEl) calLegacyEl.textContent = calTxt;
         if (metaEl) metaEl.textContent = calTxt;
 
         if (vPill && vLbl) {
           if (c.mode === "viewshed") {
-            vLbl.textContent = `📡 Viewshed: ${c.focusNodeName || c.focusNodeId}`;
+            vLbl.textContent = `Viewshed: ${c.focusNodeName || c.focusNodeId}`;
             vPill.classList.add("visible");
           } else {
             vPill.classList.remove("visible");
           }
         }
         const curFocusNow = (nat.getRfFocusNode?.() || "").toLowerCase();
-        document.querySelectorAll(".b-viewshed[data-vs-id]").forEach((btn) => {
+        document.querySelectorAll(".b-viewshed").forEach((btn) => {
           const bid = (btn.getAttribute("data-vs-id") || "").toLowerCase();
-          const active = Boolean(curFocusNow && curFocusNow === bid);
-          btn.className = "b-viewshed" + (active ? " active" : "");
+          const active = bid ? Boolean(curFocusNow && curFocusNow === bid) : Boolean(curFocusNow);
           if ((btn as HTMLButtonElement).disabled === false) {
-            btn.textContent = active ? "✓ Full Mesh" : "📡 Viewshed";
+            updateViewshedBtnUi(btn, active);
           }
         });
       });
     };
     bindSplatCallbacks();
 
-    // Inject 1-Tap "📡 Viewshed" button into Node Info Cards (.nomad-pop .nd-btns) whenever opened!
+    // Sync or inject Viewshed button inside Node Info Cards (.nomad-pop .nd-action-grid or .nd-btns) without stripping icons
     const popObserver = new MutationObserver(() => {
       document.querySelectorAll(".nomad-pop").forEach((pop) => {
-        const btnRow = pop.querySelector(".nd-btns");
-        if (!btnRow || btnRow.querySelector(".b-viewshed")) return;
+        const btnRow = pop.querySelector(".nd-action-grid") || pop.querySelector(".nd-btns");
+        if (!btnRow) return;
         const cardEl = pop.querySelector("[data-node-id]");
         let nodeId = (cardEl?.getAttribute("data-node-id") || "").trim().toLowerCase();
         if (!nodeId) {
@@ -1049,17 +1145,46 @@ export function installFoldableMobileUX(): void {
         }
         if (!nodeId) return;
 
+        const isFocused = (window.MeshMapsNative?.getRfFocusNode?.() || "").toLowerCase() === nodeId;
+        const syncSig = `${nodeId}|${isFocused ? 1 : 0}`;
+        const popEl = pop as HTMLElement;
+        const existingVs = btnRow.querySelector(".b-viewshed") as HTMLButtonElement | null;
+        if (existingVs) {
+          if (
+            popEl.dataset.mmPopSynced === syncSig &&
+            existingVs.dataset.mmVsSynced === syncSig &&
+            existingVs.getAttribute("data-vs-id") === nodeId
+          ) {
+            return;
+          }
+          if (existingVs.getAttribute("data-vs-id") !== nodeId) {
+            existingVs.setAttribute("data-vs-id", nodeId);
+          }
+          if (!existingVs.disabled) {
+            updateViewshedBtnUi(existingVs, isFocused);
+          }
+          popEl.dataset.mmPopSynced = syncSig;
+          existingVs.dataset.mmVsSynced = syncSig;
+          return;
+        }
+
         const vsBtn = document.createElement("button");
         vsBtn.type = "button";
         vsBtn.setAttribute("data-vs-id", nodeId);
-        const isFocused = (window.MeshMapsNative?.getRfFocusNode?.() || "") === nodeId;
-        vsBtn.className = "b-viewshed" + (isFocused ? " active" : "");
-        vsBtn.textContent = isFocused ? "✓ Full Mesh" : "📡 Viewshed";
+        vsBtn.className = "nd-act-btn b-viewshed" + (isFocused ? " active" : "");
+        const wIco = window as unknown as { mmIcon?: (name: string, size?: number) => string };
+        if (typeof wIco.mmIcon === "function") {
+          vsBtn.innerHTML = `${wIco.mmIcon("visibility", 13)}<span>${isFocused ? "Full Mesh" : "VS Node"}</span>`;
+        } else {
+          vsBtn.textContent = isFocused ? "Full Mesh" : "VS Node";
+        }
+        vsBtn.dataset.mmVsSynced = syncSig;
+        popEl.dataset.mmPopSynced = syncSig;
         vsBtn.onclick = async (ev) => {
           ev.stopPropagation();
           const nat = window.MeshMapsNative;
           if (!nat) return;
-          const curFocus = nat.getRfFocusNode?.() || null;
+          const curFocus = (nat.getRfFocusNode?.() || "").toLowerCase() || null;
           const nextFocus = curFocus === nodeId ? null : nodeId;
           const chkRf = document.getElementById("chkRf") as HTMLInputElement | null;
           if (chkRf && !chkRf.checked) {
@@ -1067,14 +1192,21 @@ export function installFoldableMobileUX(): void {
             chkRf.dispatchEvent(new Event("change"));
           }
           vsBtn.disabled = true;
-          vsBtn.textContent = "Solving...";
+          updateViewshedBtnUi(vsBtn, Boolean(nextFocus), true);
           try {
-            await nat.setRfFocusNode(nextFocus);
+            const w = window as unknown as { mmToggleNodeViewshed?: (id: string | null, lbl: string | null) => Promise<void> };
+            if (typeof w.mmToggleNodeViewshed === "function") {
+              await w.mmToggleNodeViewshed(nextFocus, nodeId);
+            } else {
+              await nat.setRfFocusNode(nextFocus);
+            }
           } finally {
             vsBtn.disabled = false;
-            const nowFocus = (nat.getRfFocusNode?.() || "") === nodeId;
-            vsBtn.className = "b-viewshed" + (nowFocus ? " active" : "");
-            vsBtn.textContent = nowFocus ? "✓ Full Mesh" : "📡 Viewshed";
+            const nowFocus = (nat.getRfFocusNode?.() || "").toLowerCase() === nodeId;
+            updateViewshedBtnUi(vsBtn, nowFocus, false);
+            const nextSig = `${nodeId}|${nowFocus ? 1 : 0}`;
+            vsBtn.dataset.mmVsSynced = nextSig;
+            popEl.dataset.mmPopSynced = nextSig;
           }
         };
         btnRow.appendChild(vsBtn);
@@ -1100,6 +1232,10 @@ export function installFoldableMobileUX(): void {
       }
     };
 
+    const getDemBtnHtml = () => ((window as unknown as { mmDistUnit?: () => string }).mmDistUnit?.() === "km"
+      ? "&#9968; Cache ~35km DEM"
+      : "&#9968; Cache ~22mi DEM");
+
     if (panelBody && !document.getElementById("mmSecOfflineCache")) {
       const offCard = document.createElement("div");
       offCard.id = "mmSecOfflineCache";
@@ -1115,7 +1251,7 @@ export function installFoldableMobileUX(): void {
         <div class="mm-sc-body">
           <div id="mmOffCacheStats" class="hint" style="color:#cbd5e1;line-height:1.35">Checking on-device tile cache...</div>
           <div class="row" style="flex-wrap:wrap;gap:6px">
-            <button type="button" id="mmBtnPrecacheDem" style="flex:1;background:#0284c7;border-color:#38bdf8;color:#fff;font-weight:700">&#9968; Cache ~35km DEM</button>
+            <button type="button" id="mmBtnPrecacheDem" style="flex:1;background:#0284c7;border-color:#38bdf8;color:#fff;font-weight:700">${getDemBtnHtml()}</button>
             <button type="button" id="mmBtnImportPmt" style="flex:1">&#128229; Import .pmtiles</button>
             <button type="button" id="mmBtnClearPmt" style="display:none;color:#fca5a5;border-color:#7f1d1d" title="Remove imported .pmtiles archives">&#10005; Clear .pmtiles</button>
             <input id="mmInputPmtFile" type="file" accept=".pmtiles" style="display:none" />
@@ -1138,25 +1274,32 @@ export function installFoldableMobileUX(): void {
         btnClrPmt.onclick = async () => {
           const nat = window.MeshMapsNative;
           if (!nat || !confirm("Remove all imported offline .pmtiles archives from device storage?")) return;
-          const prevArchives = (await nat.getTileCacheStats()).pmtilesArchives;
-          await nat.clearPmtiles();
-          const selBase = document.getElementById("selBase") as HTMLSelectElement | null;
-          if (selBase) {
-            const wasActiveOffline = prevArchives.includes(selBase.value);
-            Array.from(selBase.options).forEach((opt) => {
-              if (prevArchives.includes(opt.value)) opt.remove();
-            });
-            if (wasActiveOffline) {
-              try { localStorage.setItem("meshmaps_basemap", "ofm:liberty"); } catch {}
-              location.reload();
-              return;
+          try {
+            const prevArchives = (await nat.getTileCacheStats()).pmtilesArchives;
+            await nat.clearPmtiles();
+            const selBase = document.getElementById("selBase") as HTMLSelectElement | null;
+            if (selBase) {
+              const wasActiveOffline = prevArchives.includes(selBase.value);
+              Array.from(selBase.options).forEach((opt) => {
+                if (prevArchives.includes(opt.value)) opt.remove();
+              });
+              if (wasActiveOffline) {
+                try { localStorage.setItem("meshmaps_basemap", "ofm:dark"); } catch {}
+                location.reload();
+                return;
+              }
             }
+          } catch (err) {
+            alert(`Failed to clear .pmtiles archives: ${err instanceof Error ? err.message : String(err)}`);
           }
           void refreshOfflineCacheCard();
         };
       }
 
       if (btnDem) {
+        window.addEventListener("mm-unit-changed", () => {
+          if (!btnDem.disabled) btnDem.innerHTML = getDemBtnHtml();
+        });
         btnDem.onclick = async () => {
           const nat = window.MeshMapsNative;
           if (!nat) return;
@@ -1168,7 +1311,7 @@ export function installFoldableMobileUX(): void {
           } finally {
             setTimeout(() => {
               btnDem.disabled = false;
-              btnDem.innerHTML = "&#9968; Cache ~35km DEM";
+              btnDem.innerHTML = getDemBtnHtml();
               void refreshOfflineCacheCard();
             }, 1800);
           }
@@ -1180,16 +1323,22 @@ export function installFoldableMobileUX(): void {
           const f = inpPmt.files?.[0];
           const nat = window.MeshMapsNative;
           if (!f || !nat) return;
-          const info = await nat.importPmtiles(f);
-          const selBase = document.getElementById("selBase") as HTMLSelectElement | null;
-          if (selBase && !Array.from(selBase.options).some((o) => o.value === info.name)) {
-            const opt = document.createElement("option");
-            opt.value = info.name;
-            opt.textContent = `Offline PMTiles (${info.name})`;
-            selBase.insertBefore(opt, selBase.firstChild);
+          try {
+            const info = await nat.importPmtiles(f);
+            const selBase = document.getElementById("selBase") as HTMLSelectElement | null;
+            if (selBase && !Array.from(selBase.options).some((o) => o.value === info.name)) {
+              const opt = document.createElement("option");
+              opt.value = info.name;
+              opt.textContent = `Offline PMTiles (${info.name})`;
+              selBase.insertBefore(opt, selBase.firstChild);
+            }
+            alert(`Imported ${info.name}.pmtiles (${info.sizeMb} MB). Select "Offline PMTiles (${info.name})" in Basemap when offline (Protomaps schema).`);
+          } catch (err) {
+            alert(`Failed to import .pmtiles: ${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            inpPmt.value = "";
+            void refreshOfflineCacheCard();
           }
-          alert(`Imported ${info.name}.pmtiles (${info.sizeMb} MB). Select "Offline PMTiles (${info.name})" in Basemap when offline (Protomaps schema).`);
-          void refreshOfflineCacheCard();
         };
       }
       setTimeout(() => void refreshOfflineCacheCard(), 900);
@@ -1286,11 +1435,15 @@ export function installFoldableMobileUX(): void {
     }
     if (seg && !seg.dataset.mmBound) {
       seg.dataset.mmBound = "1";
-      seg.addEventListener("click", (ev) => {
-        const btn = (ev.target as HTMLElement).closest(".mm-pseg-btn") as HTMLButtonElement | null;
-        if (!btn) return;
-        setActiveTab((btn.getAttribute("data-ptab") || "trace") as PanelTab);
-      });
+      seg.addEventListener(
+        "click",
+        (ev) => {
+          const btn = (ev.target as HTMLElement).closest(".mm-pseg-btn") as HTMLButtonElement | null;
+          if (!btn) return;
+          setActiveTab((btn.getAttribute("data-ptab") || btn.getAttribute("data-mm-ptab-btn") || "trace") as PanelTab);
+        },
+        true
+      );
     }
 
     if (panel && !document.getElementById("mmSheetGripWrap")) {
@@ -1382,8 +1535,9 @@ export function installFoldableMobileUX(): void {
         if (nextForm === "cover" && panel) {
           setDetent("peek");
         } else if (nextForm === "unfolded" && panel) {
-          // Clear cover peek attribute so unfolded floating card expands/collapses cleanly
+          // Clear cover peek attribute and expand the 380px persistent left Command Rail cleanly
           delete panel.dataset.detent;
+          panel.classList.remove("collapsed");
         }
       }
       if (w !== lastW || h !== lastH) {
@@ -1442,7 +1596,12 @@ export function installFoldableMobileUX(): void {
 
       stepsBtn.onclick = (ev) => {
         ev.stopPropagation();
-        setActiveTab("route");
+        const w = window as unknown as { __mmLastRoute?: unknown; openTurnModal?: () => void };
+        if (w.__mmLastRoute && typeof w.openTurnModal === "function") {
+          w.openTurnModal();
+        } else {
+          setActiveTab("route");
+        }
       };
 
       // Poll lightly & listen on map clicks so programmatic `input.value = ...` updates show immediately

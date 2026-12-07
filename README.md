@@ -1,8 +1,8 @@
 # MeshMaps — Off-Grid LoRa Mesh & 906.875 MHz RF Mapper
 
-MeshMaps is an offline-capable all-in-one topology mapper, **906.875 MHz 3D Terrain RF & Fresnel coverage engine**, **multi-radio switcher** (Bluetooth LE, USB Serial, and Wi-Fi/TCP), **Optimal KING Relay Site Planner**, and embedded **Meshtastic Web Client** for **Meshtastic** networks.
+MeshMaps is an offline-capable all-in-one topology mapper, **906.875 MHz 3D Terrain RF & Fresnel coverage engine**, **multi-radio switcher** (Bluetooth LE, USB Serial, and Wi-Fi/TCP), **Optimal KING Relay Site Planner**, and native **Tactical Client & Chat** for **Meshtastic** networks.
 
-📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.8.0`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
+📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.0`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
 
 [![License: UFL-3.8 Noncommercial](https://img.shields.io/badge/license-UFL--3.8%20Noncommercial-blue)](LICENSE) [![Scope: UFL-N-1a](https://img.shields.io/badge/scope-UFL--N--1a-informational)](LICENSE) [![SPDX: LicenseRef-UFL-3.8-N](https://img.shields.io/badge/SPDX-LicenseRef--UFL--3.8--N-lightgrey)](LICENSE)
 
@@ -14,19 +14,20 @@ Each platform is packaged independently so you never have to download binaries o
 
 | Platform | Download / Install Method | Footprint | Radio Transports |
 | :--- | :--- | :--- | :--- |
-| **📱 Android Standalone (`.apk`)**<br>*(Phones, Tablets & Foldables)* | Direct download from **[GitHub Releases](https://github.com/Prymz1/MeshMaps/releases/latest/download/MeshMaps-Android.apk)** — no PC, Docker, or Git clone needed | **`15.3 MB`** signed `.apk` | Bluetooth LE (BLE) & Wi-Fi/TCP |
-| **🍓 Raspberry Pi & Docker (`ghcr.io`)**<br>*(`linux/arm64` & `linux/amd64`, CasaOS, Portainer)* | Single [`docker-compose.ghcr.yml`](docker-compose.ghcr.yml) — pulls prebuilt multi-arch images with no repo clone or Android files | **`~2 KB`** compose + GHCR layers | USB Serial & Wi-Fi/TCP |
+| **📱 Android Standalone (`.apk`)**<br>*(Phones, Tablets & Foldables)* | Direct download from **[GitHub Releases](https://github.com/Prymz1/MeshMaps/releases/latest/download/MeshMaps-Android.apk)** — no PC, Docker, or Git clone needed | **Compact signed `.apk`** | Bluetooth LE (BLE), Wi-Fi/TCP & opt-in `127.0.0.1:4403` TCP relay |
+| **🍓 Raspberry Pi & Docker (`ghcr.io`)**<br>*(`linux/arm64` & `linux/amd64`, CasaOS, Portainer)* | Single [`docker-compose.ghcr.yml`](docker-compose.ghcr.yml) — pulls prebuilt multi-arch images with no repo clone or Android files | **`~2 KB`** compose + GHCR layers | Linux BlueZ BLE, USB Serial & Wi-Fi/TCP |
 | **🖥️ Windows / Linux / macOS Desktop**<br>*(Local Host BLE + Docker Stack)* | `git clone` or **Download ZIP** + `Start-MeshMaps.bat` / `start-meshmaps.sh` *(zero `.apk` binaries in Git)* | Source repo only | Bluetooth LE (Windows), USB Serial & Wi-Fi/TCP |
 
 ---
 
-## Highlights (`v3.8.0`)
+## Highlights (`v3.9.0`)
 
-* **906.875 MHz 3D Terrain RF & Single-Node Viewshed:** Solves 2-edge Deygout knife-edge diffraction and Fresnel clearance over Terrarium DEM elevation tiles in both flat **2D** and **3D Terrain**, with 1-tap single-node **`📡 Viewshed`** isolation on any node card.
-* **Auto-Trace Sweeps, Hop Timeline & Node Spiderweb:** Spaces `TRACEROUTE_APP` probes automatically (`34s` firmware-safe cooldown — including screen-off background sweeps on Android), crowns **👑 KING** backbone relays, and visualizes routes in an interactive **Traceroute Hop Timeline** (`Fit | 2× | 4× | Spaced`) and **Node Connectedness Spiderweb**.
-* **5-Pillar Mesh Connectedness & Optimal KING Site Planner:** Grades live mesh resilience (`0–100`), simulates **Single-Point-of-Failure (SPOF)** tower drops, and ranks the top `#1–#5` candidate relay coordinates and mast heights (`3m–30m`).
-* **Node Power, Solar & Custom `mAh` Estimator:** Tracks battery voltage/percentage curves, supports toggling solar charging, and lets you set a **custom battery pack capacity (`100`–`500,000 mAh`)** or quick preset per node (`<N>mAh ✎`).
-* **Unified 3-in-1 Workspace:** Switch seamlessly between the **Live Mesh Map**, **Radio Switcher**, and embedded **Meshtastic Web** (`@meshtastic/web` — channels, DMs, node config) from the top-right **`☰`** menu without dropping your radio link.
+* **Native Tactical Client & Full Meshtastic Config Parity:** Replaces the legacy embedded `@meshtastic/web` proxy (`:8450`) with a unified, offline-native Tactical Client & Chat (`mobile-chat.html`) featuring all **8 Radio Config** sections, **User/Owner** config, **13 Module Config** sections, `SESSIONKEY_CONFIG` passkey & key preservation, and **17 `AdminMessage` actions** across Web/Bridge and standalone Android BLE/TCP (while preserving the opt-in `127.0.0.1:4403` TCP relay server for external apps).
+* **Replies, Bell Radial Quick-Chat & Click-to-View Node Details:** Quote-jump chat replies (`reply_id` with self-reply blocking), a radial Bell quick-chat launcher (with default Star slot, `<260ms` single-click auto-print, and `{{total_nodes}}` template substitution), and a 5-section **Node Details** modal (Identity/PKI, RF/Neighbors/Traces, GPS/Distance/Bearing, Battery/Power sparkline & Environment telemetry, and Timestamps/State) with decimal `hrs ago` formatting (`1.25 hrs ago`).
+* **Dark Tactical Basemap, Smooth Iso-dBm Contours & Global `Mi`/`Km` Units:** Opens on **Dark Tactical (`ofm:dark`)** with 3D terrain & buildings, renders smooth cartographic iso-dBm RF contours, provides a single dynamic `ScaleControl` + global **`Mi` / `Km`** toggle across Map, Past Node Tracing, Relay Planner, Mobile/Foldable UX, and Tactical Client, and includes a clickable top-left node status pill dropdown.
+* **Dynamic Live-Horizon RF Calculation & Past Node Tracing Sweeps:** RF coverage and Optimal KING Relay Site Planner live-node counts dynamically track the Nodes tab live time horizon (`1hr` … `all cached`, default `2hrs Optimal`) and auto-recompute immediately on horizon changes; Past Node Tracing adds an **`All(x)` sweeps timeline** and Auto-Trace **`Plot Last Sweep`**.
+* **906.875 MHz 3D Terrain RF, Viewshed & Optimal KING Site Planner:** Solves 2-edge Deygout knife-edge diffraction and Fresnel clearance over Terrarium DEM elevation tiles in both **2D** and **3D Terrain**, grades 5-pillar mesh resilience (`0–100`), simulates **SPOF** drops, and ranks top `#1–#5` relay candidates (`3m–30m` mast heights).
+* **Reliable Mobile Chat Sync & Security Hardening:** Multi-wave S&F history drains, per-radio cache isolation, `Sec-Fetch-Site` cross-site & simple-POST guards, private-key redaction (`hasPrivateKey`), SSRF/self-loop target validation on TCP connect, and WebView hardening.
 * **True Off-Grid Operation:** Supports on-device **`⛰ Cache ~35km DEM`**, local `.pmtiles` regional vector basemap imports, and Car / Bike / Foot turn-by-turn routing.
 
 ---
@@ -35,7 +36,7 @@ Each platform is packaged independently so you never have to download binaries o
 
 ### 📱 Option A: Android Standalone Offline App (`.apk`)
 
-Run the entire 906.875 MHz RF Web Worker, BLE/TCP radio bridge, screen-off Auto-Trace foreground service, offline tile cache, and embedded `@meshtastic/web` client natively on Android 7.0+ (optimized for standard phones, tablets, foldables, and Android OS split-screen):
+Run the entire 906.875 MHz RF Web Worker, BLE/TCP radio bridge, screen-off Auto-Trace foreground service, offline tile cache, and Tactical Client & Chat natively on Android 7.0+ (optimized for standard phones, tablets, foldables, and Android OS split-screen):
 
 1. Download **[`MeshMaps-Android.apk`](https://github.com/Prymz1/MeshMaps/releases/latest/download/MeshMaps-Android.apk)** from **[GitHub Releases](https://github.com/Prymz1/MeshMaps/releases/latest)**.
 2. Open **`MeshMaps-Android.apk`** on your device to install, launch **MeshMaps**, and grant **Nearby Devices (Bluetooth)**, **Location**, and **Notifications** when prompted.
@@ -93,7 +94,7 @@ Open the top-right menu (**`☰`**) → **Radio Switcher**:
 * **Bluetooth LE (Android & Windows):** Wake your radio's screen, ensure no other app holds an active BLE connection to it, and tap **Scan**. On Windows first-time pairing, click **`🔑 PIN`** and enter the 6-digit code shown on your radio's OLED screen.
 * **USB Serial (Windows, Linux & Raspberry Pi):** Plug in a **data-capable USB cable**, click **Scan Radios**, and connect to `COMx` or `/dev/ttyACM0` / `/dev/ttyUSB0`.
 * **Wi-Fi / TCP (All Platforms, LAN or Tailscale):** Enter your node's IP (e.g., `192.168.1.50` or `192.168.1.50:4403`), assign a label, and click **Connect TCP**.
-* **Messaging & Radio Settings:** Open **`☰` → Meshtastic Web** to send/read broadcast & direct messages, view node hardware telemetry, and configure LoRa channels/modules.
+* **Messaging & Radio Settings:** Open **`☰` → Tactical Client & Chat** to send/read broadcast & direct messages, view node hardware telemetry, and configure LoRa channels/modules.
 
 ---
 
@@ -105,7 +106,6 @@ Copy `.env.example` to `.env` to override any local port before running `Start-M
 | Service | `.env` Variable | Default Port | Local URL |
 | :--- | :--- | :--- | :--- |
 | **MeshMaps Main UI** | `MESHMAPS_PORT` | `8513` | `http://127.0.0.1:8513` |
-| **Embedded Meshtastic Web** | `MESHTASTIC_WEB_PORT` | `8450` | `http://127.0.0.1:8450` |
 | **Windows Host BLE/USB Bridge** | `MESHMAPS_BRIDGE_PORT` | `8651` | Managed automatically |
 
 ### Offline Vector Basemaps (`.pmtiles`)
@@ -137,10 +137,10 @@ MeshMaps/
 ├── docker-compose.ghcr.yml   # Standalone prebuilt GHCR stack (Raspberry Pi / CasaOS / Portainer)
 ├── bridge/                   # BLE/USB/TCP radio switcher, PIN pairing & RAM cache
 ├── rf-engine/                # Desktop/Pi 906.875 MHz DEM terrain & Fresnel LOS solver
-├── ui/                       # Shared MapLibre 3D RF map, Timeline/Spiderweb & workspace shell
-├── meshtastic-web/           # Patched @meshtastic/web bridge & auto-connect script
-├── nginx/                    # Reverse proxy & local elevation tile cache config
-├── mobile/                   # Standalone Offline Android app (Capacitor + BLE + RF Web Worker)
+├── ui/                       # Shared MapLibre 3D RF map, Timeline/Spiderweb, tactical CSS/icons & workspace shell
+├── nginx/                    # Reverse proxy, mobile-chat route & local elevation tile cache config
+├── mobile/                   # Standalone Offline Android app (Capacitor + BLE/TCP + RF Web Worker + Tactical Client)
+├── tests/                    # Automated Python unittest & Node.js verification suites
 └── data/                     # Local runtime caches (git-ignored) & .pmtiles folder
 ```
 

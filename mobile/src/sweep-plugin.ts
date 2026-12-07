@@ -8,23 +8,17 @@ export interface MeshMapsSweepPlugin {
   tcpConnect(options: { host: string; port: number }): Promise<{ ok: boolean }>;
   tcpWrite(options: { dataBase64: string }): Promise<{ ok: boolean }>;
   tcpDisconnect(): Promise<{ ok: boolean }>;
-  updateMeshWebSession(options: {
-    sessionJson: string;
-    chatsJson: string;
-  }): Promise<{ ok: boolean }>;
-  pushMeshWebFromRadio(options: {
+  pushTcpFromRadio(options: {
     cid?: string;
-    replaceQueue?: boolean;
     framesBase64: string[];
   }): Promise<{ ok: boolean }>;
-  ackMeshWebToRadio(options: {
+  ackTcpToRadio(options: {
     reqId: number;
     cid: string;
-    replaceQueue?: boolean;
     framesBase64: string[];
   }): Promise<{ ok: boolean }>;
-  resetMeshWebClients(): Promise<{ ok: boolean }>;
-  getBridgeInfo(): Promise<{ ok: boolean; authToken: string; tcpRelayEnabled: boolean }>;
+  resetTcpClients(): Promise<{ ok: boolean }>;
+  getBridgeInfo(): Promise<{ ok: boolean; tcpRelayEnabled: boolean }>;
   setTcpRelay(options: { enabled: boolean }): Promise<{ ok: boolean; tcpRelayEnabled: boolean }>;
   shareCsv(options: { fileName: string; content: string }): Promise<{ ok: boolean }>;
   addListener(
@@ -40,8 +34,8 @@ export interface MeshMapsSweepPlugin {
     listenerFunc: (data: { reason: string }) => void
   ): Promise<PluginListenerHandle>;
   addListener(
-    eventName: "meshwebToRadio",
-    listenerFunc: (data: { reqId: number; cid: string; hasOpfs: boolean; dataBase64: string }) => void
+    eventName: "tcpToRadio",
+    listenerFunc: (data: { reqId: number; cid: string; dataBase64: string }) => void
   ): Promise<PluginListenerHandle>;
 }
 

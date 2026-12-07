@@ -3,7 +3,7 @@
 
   var STORAGE_OPEN_KEY = "mm_conn_card_open";
   var uiState = {
-    open: localStorage.getItem(STORAGE_OPEN_KEY) !== "0",
+    open: localStorage.getItem(STORAGE_OPEN_KEY) === "1",
     lastReport: null,
     apiData: null,
     fetching: false,
@@ -64,6 +64,11 @@
         provenHops: 0,
         avgSnr: null,
         meanHops: 0,
+        multiHopCount: 0,
+        multiHopAckPct: 0,
+        backboneSharePct: 0,
+        worstSpof: null,
+        spofCount: 0,
         pillars: { reach: 0, qual: 0, spof: 0, hops: 0, king: 0 }
       };
     }
@@ -103,6 +108,11 @@
         provenHops: 0,
         avgSnr: avgSnr != null ? Math.round(avgSnr * 10) / 10 : null,
         meanHops: 0,
+        multiHopCount: 0,
+        multiHopAckPct: 0,
+        backboneSharePct: 0,
+        worstSpof: null,
+        spofCount: 0,
         pillars: { reach: 0, qual: 0, spof: 0, hops: 0, king: 0 }
       };
     }
@@ -117,13 +127,21 @@
     var pQual = Math.round(20 * conf * (0.65 * snrNorm + 0.35 * edgeRel) * 10) / 10;
 
     var activeKings = kingsArr.filter(function (k) { return !droppedSet || !droppedSet.has(k.id); });
+    var activeKingIds = new Set(activeKings.map(function (k) { return k.id; }));
     var sWorst = 1.0, sAvg = 1.0;
+    var worstSpof = null;
+    var spofCount = 0;
     if (activeKings.length > 0 && nActiveTraced >= 2) {
       var survs = activeKings.map(function (k) {
         var cut = activeRoutes.filter(function (rt) {
           var mids = (rt.pathIds || []).slice(1);
           return mids.indexOf(k.id) !== -1;
         }).length;
+        var dropPct = Math.round((cut / Math.max(1, nActiveTraced)) * 100);
+        if (cut >= 2 || dropPct >= 15) spofCount++;
+        if (!worstSpof || cut > worstSpof.cut) {
+          worstSpof = { id: k.id, label: k.label || k.id, cut: cut, dropPct: dropPct };
+        }
         return clamp((nActiveTraced - cut) / Math.max(1, nActiveTraced), 0, 1);
       }).sort(function (a, b) { return a - b; });
       sWorst = survs[0];
@@ -136,6 +154,16 @@
     var le3 = hopsArr.filter(function (h) { return h <= 3; }).length / Math.max(1, hopsArr.length);
     var hopEff = clamp((4.5 - meanHops) / 3.5, 0, 1);
     var pHops = Math.round(15 * conf * (0.65 * le3 + 0.35 * hopEff) * 10) / 10;
+
+    var backboneCovered = new Set();
+    activeRoutes.forEach(function (rt) {
+      var mids = (rt.pathIds || []).slice(1, -1);
+      if (mids.some(function (id) { return activeKingIds.has(id); })) {
+        backboneCovered.add(rt.to);
+      }
+    });
+    var backboneSharePct = nActiveTraced > 0 ? Math.round((backboneCovered.size / nActiveTraced) * 100) : 0;
+    var multiHopAckPct = Math.round(le3 * 100);
 
     var pKing;
     if (multiHopTotal === 0) {
@@ -164,6 +192,11 @@
       provenHops: nEdges,
       avgSnr: avgSnr != null ? Math.round(avgSnr * 10) / 10 : null,
       meanHops: Math.round(meanHops * 100) / 100,
+      multiHopCount: multiHopTotal,
+      multiHopAckPct: multiHopAckPct,
+      backboneSharePct: backboneSharePct,
+      worstSpof: (worstSpof && worstSpof.cut > 0) ? worstSpof : null,
+      spofCount: spofCount,
       pillars: { reach: pReach, qual: pQual, spof: pSpof, hops: pHops, king: pKing }
     };
   }
@@ -172,6 +205,11 @@
     var topoApi = window.MeshMapsTopologyAPI;
     var snap = (topoApi && typeof topoApi.getSnapshot === "function") ? topoApi.getSnapshot() : null;
     var api = uiState.apiData;
+    var apiStaleForOrigin = Boolean(
+      api && api.active_node_id && snap && snap.originId &&
+      String(api.active_node_id).toLowerCase() !== String(snap.originId).toLowerCase()
+    );
+    var effApi = apiStaleForOrigin ? null : api;
     var tracesReady = Boolean(uiState.bootSettled || (snap && snap.hasTraceStore));
     var pastCtx = (topoApi && typeof topoApi.getPastTraceContext === "function") ? topoApi.getPastTraceContext() : (window.__mmPastTraceCtx || null);
     if (pastCtx && Array.isArray(pastCtx.traces) && pastCtx.traces.length > 0) {
@@ -233,6 +271,14 @@
         provenHops: pCurEval.provenHops,
         avgSnr: pCurEval.avgSnr,
         meanHops: pCurEval.meanHops,
+        multiHopCount: pCurEval.multiHopCount,
+        multiHopAckPct: pCurEval.multiHopAckPct,
+        backboneSharePct: pCurEval.backboneSharePct,
+        worstSpof: pCurEval.worstSpof,
+        spofCount: pCurEval.spofCount,
+        medianRssi: null,
+        baseScore: pDropped.size > 0 ? pBaseEval.score : null,
+        basePillars: pDropped.size > 0 ? pBaseEval.pillars : null,
         activeRadio: radioTag + (pastCtx.isSweep ? " (Sweep)" : " (Trace)"),
         dropped: pDropped,
         pillars: pPillars
@@ -240,7 +286,7 @@
     }
 
 
-    if (snap && snap.originId && snap.routes && snap.routes.size > 0 && (tracesReady || !api || Number(api.probed_nodes || 0) === 0)) {
+    if (snap && snap.originId && snap.routes && (snap.routes.size > 0 ? (tracesReady || !effApi || Number(effApi.probed_nodes || 0) === 0) : (!effApi || Number(effApi.probed_nodes || 0) === 0))) {
       var dropped = snap.dropped || new Set();
       var kingsArr = [];
       if (snap.kings) {
@@ -267,10 +313,20 @@
       });
 
       var nLive = 0;
+      var rssis = [];
       if (Array.isArray(snap.nodes)) {
         snap.nodes.forEach(function (n) {
-          if (n && n._live && !n.isLocalActive && n._id !== snap.originId) nLive++;
+          if (n && n._live && !n.isLocalActive && n._id !== snap.originId) {
+            nLive++;
+            var rv = typeof n.rssi === "number" ? n.rssi : (typeof n.rxRssi === "number" ? n.rxRssi : null);
+            if (rv != null && isFinite(rv) && rv < 0 && rv > -160) rssis.push(rv);
+          }
         });
+      }
+      var medianRssi = null;
+      if (rssis.length > 0) {
+        rssis.sort(function (a, b) { return a - b; });
+        medianRssi = Math.round(rssis[Math.floor(rssis.length / 2)]);
       }
 
       var curEval = scoreFromRoutes(allTracedRoutes, nFailed, nLive, kingsArr, dropped);
@@ -296,39 +352,57 @@
         provenHops: curEval.provenHops,
         avgSnr: curEval.avgSnr,
         meanHops: curEval.meanHops,
-        activeRadio: (api && api.active_radio) || snap.originLabel || "Live Radio",
+        multiHopCount: curEval.multiHopCount,
+        multiHopAckPct: curEval.multiHopAckPct,
+        backboneSharePct: curEval.backboneSharePct,
+        worstSpof: curEval.worstSpof,
+        spofCount: curEval.spofCount,
+        medianRssi: medianRssi,
+        baseScore: dropped.size > 0 ? baseEval.score : null,
+        basePillars: dropped.size > 0 ? baseEval.pillars : null,
+        activeRadio: (effApi && effApi.active_radio) || snap.originLabel || "Live Radio",
         dropped: dropped,
         pillars: curEval.pillars
       };
     }
 
-    if (api && api.ok) {
-      var unv = api.tier === "Unverified" || (Number(api.probed_nodes || 0) === 0 && Number(api.traced_nodes || 0) === 0);
-      var sc = Number(api.score || 0);
+    if (effApi && effApi.ok) {
+      var unv = effApi.tier === "Unverified" || (Number(effApi.probed_nodes || 0) === 0 && Number(effApi.traced_nodes || 0) === 0);
+      var sc = Number(effApi.score || 0);
       var pal2 = paletteFor(sc, unv);
-      var pObj = api.pillars || {};
-      var apiKings = Array.isArray(api.king_nodes) ? api.king_nodes.map(function (k) {
+      var pObj = effApi.pillars || {};
+      var apiKings = Array.isArray(effApi.king_nodes) ? effApi.king_nodes.map(function (k) {
         return { id: k.id, label: k.short || k.name || k.id.slice(-4), fullName: k.name || "", count: k.count || 0, sharePct: k.share_pct || 0 };
       }) : [];
+      var apiTraced = Number(effApi.traced_nodes || 0);
+      var apiTopKing = apiKings.length > 0 ? apiKings[0] : null;
       return {
         unverified: unv,
         score: sc,
         spofDelta: 0,
-        tier: api.tier || pal2.tier,
+        tier: effApi.tier || pal2.tier,
         color: pal2.color,
         tierBg: pal2.bg,
         kings: apiKings,
         totalKings: apiKings.length,
         activeKingCount: apiKings.length,
-        tracedNodes: Number(api.traced_nodes || 0),
-        totalTracedNodes: Number(api.traced_nodes || 0),
+        tracedNodes: apiTraced,
+        totalTracedNodes: apiTraced,
         severedRoutes: 0,
-        probedNodes: Number(api.probed_nodes || 0),
-        liveNodes: Number(api.live_nodes || 0),
-        provenHops: Number(api.proven_hops || 0),
-        avgSnr: api.avg_snr != null ? Number(api.avg_snr) : null,
-        meanHops: Number(api.mean_hops || 0),
-        activeRadio: String(api.active_radio || "Live Radio"),
+        probedNodes: Number(effApi.probed_nodes || 0),
+        liveNodes: Number(effApi.live_nodes || 0),
+        provenHops: Number(effApi.proven_hops || 0),
+        avgSnr: effApi.avg_snr != null ? Number(effApi.avg_snr) : null,
+        meanHops: Number(effApi.mean_hops || 0),
+        multiHopCount: 0,
+        multiHopAckPct: effApi.multi_hop_ack_pct != null ? Number(effApi.multi_hop_ack_pct) : null,
+        backboneSharePct: apiTopKing ? Number(apiTopKing.sharePct || 0) : 0,
+        worstSpof: apiTopKing && apiTraced > 0 ? { id: apiTopKing.id, label: apiTopKing.label, cut: apiTopKing.count || 0, dropPct: Math.round(((apiTopKing.count || 0) / apiTraced) * 100) } : null,
+        spofCount: apiTopKing && (apiTopKing.count >= 2) ? 1 : 0,
+        medianRssi: effApi.median_rssi != null ? Number(effApi.median_rssi) : null,
+        baseScore: null,
+        basePillars: null,
+        activeRadio: String(effApi.active_radio || "Live Radio"),
         dropped: new Set(),
         pillars: {
           reach: Number(pObj.reachability || 0),
@@ -352,7 +426,7 @@
       var st = document.createElement("style");
       st.id = "mm-conn-card-css";
       st.textContent = [
-        ".mm-conn-card{background:#141b29;border:1px solid #283548;border-radius:8px;padding:7px 9px;display:flex;flex-direction:column;gap:6px;color:#e2e8f0;user-select:none;}",
+        ".mm-conn-card{background:rgba(20,27,41,0.92);border:1px solid #334155;border-radius:12px;padding:9px 10px;display:flex;flex-direction:column;gap:6px;color:#e2e8f0;user-select:none;}",
         ".mm-conn-hdr{display:flex;justify-content:space-between;align-items:center;gap:6px;cursor:pointer;}",
         ".mm-conn-hdr:hover .mm-conn-title{color:#f8fafc;}",
         ".mm-conn-lhs{display:flex;align-items:center;gap:7px;min-width:0;}",
@@ -416,10 +490,18 @@
     var rep = buildReport();
     if (!rep) {
       card.innerHTML =
-        '<div class="mm-conn-hdr">' +
-          '<div class="mm-conn-lhs"><span class="mm-conn-dot" style="background:#64748b;"></span><span class="mm-conn-title">Mesh Connectedness</span></div>' +
-          '<span style="font-size:11px;color:#94a3b8;">Syncing...</span>' +
+        '<div id="connectednessCardBtn" class="mm-conn-top" role="button" tabindex="0" aria-label="Open Mesh Connectedness Calculations & Charts">' +
+          '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;">' +
+            '<div class="mm-conn-lhs"><span class="mm-conn-dot" style="background:#64748b;"></span><span class="mm-conn-title">Mesh Connectedness</span><span style="color:#38bdf8;display:inline-flex;align-items:center;">' + (typeof window.mmIcon === "function" ? window.mmIcon("hub", 14) : "") + '</span></div>' +
+            '<div class="mm-conn-sub">Syncing mesh topology...</div>' +
+          '</div>' +
+          '<div class="mm-conn-score-col">' +
+            '<div class="mm-conn-big-row"><span class="mm-conn-big-val" style="color:#94a3b8;">0</span><span class="mm-conn-big-den">/100</span></div>' +
+            '<span class="mm-conn-calc-lbl">Calculations</span>' +
+          '</div>' +
         '</div>';
+      var syncBtn = document.getElementById("connectednessCardBtn");
+      if (syncBtn) syncBtn.onclick = function (ev) { ev.stopPropagation(); if (typeof window.openMeshwebModal === "function") window.openMeshwebModal(); };
       return;
     }
 
@@ -438,18 +520,11 @@
       ? (rep.activeKingCount + '/' + rep.totalKings + ' Kings')
       : (rep.totalKings + ' King' + (rep.totalKings === 1 ? '' : 's'));
 
-    var metaParts = [
-      '<span style="color:#fde68a;font-weight:600;">\uD83D\uDC51 ' + kingLbl + '</span>',
-      '<span style="color:#c084fc;font-weight:600;">\u2713 ' + rep.tracedNodes + ' Traced</span>',
-      '<span>' + rep.provenHops + ' Hop' + (rep.provenHops === 1 ? '' : 's') + '</span>'
-    ];
-    if (rep.severedRoutes > 0) {
-      metaParts.push('<span style="color:#fb923c;font-weight:700;">\u26A0 ' + rep.severedRoutes + ' Severed</span>');
-    }
-
     var snrHopStr = (rep.avgSnr != null ? (rep.avgSnr + ' dB') : 'n/a') + ' \u00B7 ' + rep.meanHops + ' hops';
     var sweepStr = rep.probedNodes + ' / ' + rep.liveNodes + (rep.isHistorical ? ' sweep probed' : ' live probed');
 
+    var crownIco = typeof window.mmIcon === "function" ? window.mmIcon("crown", 11) : "\uD83D\uDC51";
+    var warnIco = typeof window.mmIcon === "function" ? window.mmIcon("warning", 11) : "\u26A0";
     var kingRowsHtml = "";
     if (rep.kings.length > 0) {
       kingRowsHtml = '<div class="mm-k-list">' + rep.kings.map(function (k, idx) {
@@ -465,26 +540,46 @@
     } else {
       kingRowsHtml = '<div style="font-size:10.5px;color:#94a3b8;">' +
         (rep.unverified
-          ? 'Run <b>\u25B6 Auto-Trace</b> below to score live mesh &amp; identify KING relays.'
+          ? 'Run <b>Auto-Trace</b> below to score live mesh &amp; identify KING relays.'
           : 'No multi-hop KING relays in current Auto-Trace routes.') +
       '</div>';
     }
 
+    var reachPct = rep.liveNodes > 0 ? Math.min(100, Math.round((rep.tracedNodes / rep.liveNodes) * 100)) : 0;
+    var summaryLine = rep.unverified
+      ? ('0/' + rep.liveNodes + ' traced \u00B7 Run Auto-Trace to score')
+      : (rep.tracedNodes + '/' + rep.liveNodes + ' traced \u00B7 ' + rep.activeKingCount + ' KING relay' + (rep.activeKingCount === 1 ? '' : 's') + ' \u00B7 ' + reachPct + '% reach');
+
     card.innerHTML =
-      '<div class="mm-conn-hdr" id="mmConnHdr" title="Click to expand/collapse Auto-Trace Connectedness &amp; KING Relays">' +
-        '<div class="mm-conn-lhs">' +
-          '<span class="mm-conn-dot" style="background:' + rep.color + ';box-shadow:0 0 8px ' + rep.color + ';"></span>' +
-          '<span class="mm-conn-title">' + (rep.isHistorical ? esc(rep.historicalLabel) : 'Mesh Connectedness') + '</span>' +
+      '<div id="connectednessCardBtn" class="mm-conn-top" role="button" tabindex="0" aria-label="Open Mesh Connectedness Calculations & Charts">' +
+        '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;">' +
+          '<div class="mm-conn-lhs">' +
+            '<span class="mm-conn-dot" style="background:' + rep.color + ';box-shadow:0 0 8px ' + rep.color + ';"></span>' +
+            '<span class="mm-conn-title">' + (rep.isHistorical ? esc(rep.historicalLabel) : 'Mesh Connectedness') + '</span>' +
+            '<span style="color:#38bdf8;display:inline-flex;align-items:center;">' + (typeof window.mmIcon === "function" ? window.mmIcon("hub", 14) : "") + '</span>' +
+          '</div>' +
+          '<div class="mm-conn-sub">' + esc(summaryLine) + '</div>' +
         '</div>' +
-        '<div class="mm-conn-rhs">' +
-          (rep.spofDelta < 0 ? ('<span class="mm-conn-delta" title="SPOF What-If score impact">' + rep.spofDelta + '</span>') : '') +
-          '<span class="mm-conn-score" style="color:' + rep.color + ';">' + rep.score + '/100</span>' +
-          '<span class="mm-conn-tier" style="color:' + rep.color + ';background:' + rep.tierBg + ';border-color:' + rep.color + '55;">' + esc(rep.tier) + '</span>' +
-          '<span class="mm-conn-chev">&#9662;</span>' +
+        '<div class="mm-conn-score-col">' +
+          '<div class="mm-conn-big-row">' +
+            (rep.spofDelta < 0 ? ('<span class="mm-conn-delta" style="margin-right:4px;" title="SPOF What-If score impact">' + rep.spofDelta + '</span>') : '') +
+            '<span class="mm-conn-big-val" style="color:' + rep.color + ';">' + rep.score + '</span>' +
+            '<span class="mm-conn-big-den">/100</span>' +
+          '</div>' +
+          '<span class="mm-conn-calc-lbl">Calculations</span>' +
         '</div>' +
       '</div>' +
       '<div class="mm-conn-bar-wrap"><div class="mm-conn-bar-fill" style="width:' + clamp(rep.score, 0, 100) + '%;background:' + rep.color + ';"></div></div>' +
-      '<div class="mm-conn-meta">' + metaParts.join('<span>&middot;</span>') + '</div>' +
+      '<div class="mm-conn-foot-row">' +
+        '<span class="mm-conn-tier" style="color:' + rep.color + ';background:' + rep.tierBg + ';border-color:' + rep.color + '55;">' + esc(rep.tier) + '</span>' +
+        '<div style="display:flex;align-items:center;gap:5px;min-width:0;">' +
+          (rep.severedRoutes > 0 ? ('<span style="font-size:10px;color:#fb923c;font-weight:700;display:inline-flex;align-items:center;gap:3px;">' + warnIco + ' ' + rep.severedRoutes + ' Severed</span>') : '') +
+          '<button type="button" id="mmConnHdr" class="mm-conn-expand-btn" title="Expand/collapse KING Relays &amp; SPOF Simulator">' +
+            '<span style="display:inline-flex;align-items:center;gap:3px;color:#fbbf24">' + crownIco + '</span><span>' + kingLbl + '</span>' +
+            '<span class="mm-conn-chev">&#9662;</span>' +
+          '</button>' +
+        '</div>' +
+      '</div>' +
       '<div class="mm-conn-body">' +
         '<div class="mm-conn-grid">' +
           '<div class="mm-conn-stat"><span>Auto-Trace Proven</span><b style="color:#c084fc;">' + rep.tracedNodes + ' nodes &middot; ' + rep.provenHops + ' hops</b></div>' +
@@ -501,13 +596,39 @@
         '</div>' +
         '<div class="mm-k-sec">' +
           '<div class="mm-k-sec-hdr">' +
-            '<span>\uD83D\uDC51 KING Backbone Relays (' + rep.totalKings + ')</span>' +
+            '<span style="display:inline-flex;align-items:center;gap:4px;">' + crownIco + ' KING Backbone Relays (' + rep.totalKings + ')</span>' +
             (rep.dropped.size > 0 ? '<button type="button" class="mm-k-rst" id="mmConnResetSpof">Restore All (' + rep.dropped.size + ')</button>' : '') +
           '</div>' +
           kingRowsHtml +
         '</div>' +
-        '<button type="button" id="mmOpenSpiderBtn" style="margin-top:7px;width:100%;background:#13203b;border:1px solid #38bdf8;color:#e0f2fe;border-radius:7px;padding:6px 10px;font-size:11.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;">\uD83D\uDD78\uFE0F Open Spiderweb Connectedness Map</button>' +
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:7px;">' +
+          '<button type="button" id="mmOpenMeshwebBtn" style="background:#0f172a;border:1px solid #334155;color:#e0f2fe;border-radius:8px;padding:6px 8px;font-size:11px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:5px;">' + (typeof window.mmIcon === "function" ? window.mmIcon("analytics", 13) : "") + '<span>Calculations</span></button>' +
+          '<button type="button" id="mmOpenSpiderBtn" style="background:rgba(3,105,161,0.28);border:1px solid rgba(56,189,248,0.55);color:#7dd3fc;border-radius:8px;padding:6px 8px;font-size:11px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:5px;">' + (typeof window.mmIcon === "function" ? window.mmIcon("timeline", 13) : "") + '<span>Spiderweb</span></button>' +
+        '</div>' +
       '</div>';
+
+    var connBtn = document.getElementById("connectednessCardBtn");
+    if (connBtn) {
+      connBtn.onclick = function (ev) {
+        ev.stopPropagation();
+        if (typeof window.openMeshwebModal === "function") window.openMeshwebModal();
+      };
+      connBtn.onkeydown = function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (typeof window.openMeshwebModal === "function") window.openMeshwebModal();
+        }
+      };
+    }
+
+    var openMwBtn = document.getElementById("mmOpenMeshwebBtn");
+    if (openMwBtn) {
+      openMwBtn.onclick = function (ev) {
+        ev.stopPropagation();
+        if (typeof window.openMeshwebModal === "function") window.openMeshwebModal();
+      };
+    }
 
     var openSpBtn = document.getElementById("mmOpenSpiderBtn");
     if (openSpBtn) {
@@ -521,7 +642,8 @@
 
     var hdr = document.getElementById("mmConnHdr");
     if (hdr) {
-      hdr.onclick = function () {
+      hdr.onclick = function (ev) {
+        ev.stopPropagation();
         uiState.open = !uiState.open;
         localStorage.setItem(STORAGE_OPEN_KEY, uiState.open ? "1" : "0");
         card.classList.toggle("collapsed", !uiState.open);
@@ -560,6 +682,11 @@
           setTimeout(render, 40);
         }
       };
+    }
+
+    var mwModal = document.getElementById("mmMeshwebModal");
+    if (mwModal && mwModal.classList.contains("open") && typeof window.renderMeshwebModalBody === "function") {
+      window.renderMeshwebModalBody();
     }
   }
 
@@ -603,7 +730,8 @@
   window.MeshMapsPathing = {
     onLiveTopologyUpdated: render,
     refresh: function () { return refreshFromServer(true); },
-    getScore: function () { return uiState.lastReport; }
+    getScore: function () { return uiState.lastReport; },
+    getLastScore: function () { return uiState.lastReport ? uiState.lastReport.score : null; }
   };
   window.refreshMeshConnectedness = function () { return refreshFromServer(true); };
 

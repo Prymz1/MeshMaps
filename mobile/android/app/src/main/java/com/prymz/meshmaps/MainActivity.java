@@ -17,12 +17,11 @@ public class MainActivity extends BridgeActivity {
         if (getBridge() != null && getBridge().getWebView() != null) {
             WebView wv = getBridge().getWebView();
             WebSettings ws = wv.getSettings();
-            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
             ws.setDomStorageEnabled(true);
             ws.setDatabaseEnabled(true);
-            // Allow embedded 127.0.0.1:8450 Meshtastic Web iframe to access OPFS / IndexedDB / Web Locks storage inside https://localhost
             CookieManager.getInstance().setAcceptCookie(true);
-            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false);
         }
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {

@@ -53,8 +53,8 @@ public class MeshMapsSweepPlugin extends Plugin {
     );
     private final AtomicReference<Socket> tcpSocketRef = new AtomicReference<>(null);
     private volatile OutputStream tcpOut;
-    private volatile MeshMapsLocalWebServer localWebServer;
-    private volatile MeshMapsLocalWebServer.ToRadioCallback toRadioCallback;
+    private volatile MeshMapsTcpRelayServer tcpRelayServer;
+    private volatile MeshMapsTcpRelayServer.ToRadioCallback toRadioCallback;
     private volatile MeshMapsSweepService.TickCallback myTickCallback;
     private volatile boolean destroyed = false;
     private volatile String pendingSweepTitle = "MeshMaps Connected";
@@ -76,16 +76,15 @@ public class MeshMapsSweepPlugin extends Plugin {
         };
         MeshMapsSweepService.setTickCallback(myTickCallback);
 
-        toRadioCallback = (reqId, cid, hasOpfs, rawProto) -> {
+        toRadioCallback = (reqId, cid, rawProto) -> {
             if (!canDispatchToWebView()) return;
             JSObject ev = new JSObject();
             ev.put("reqId", reqId);
             ev.put("cid", cid);
-            ev.put("hasOpfs", hasOpfs);
             ev.put("dataBase64", Base64.encodeToString(rawProto, Base64.NO_WRAP));
-            notifyListeners("meshwebToRadio", ev);
+            notifyListeners("tcpToRadio", ev);
         };
-        localWebServer = MeshMapsLocalWebServer.getOrStart(getContext(), toRadioCallback);
+        tcpRelayServer = MeshMapsTcpRelayServer.getOrCreate(getContext(), toRadioCallback);
     }
 
     @Override
@@ -103,9 +102,9 @@ public class MeshMapsSweepPlugin extends Plugin {
                 }
             } catch (Exception ignored) {}
         }
-        if (localWebServer != null) {
-            localWebServer.detachCallback(toRadioCallback);
-            localWebServer = null;
+        if (tcpRelayServer != null) {
+            tcpRelayServer.detachCallback(toRadioCallback);
+            tcpRelayServer = null;
         }
         toRadioCallback = null;
         closeTcpInternal();
@@ -127,24 +126,11 @@ public class MeshMapsSweepPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void updateMeshWebSession(PluginCall call) {
-        String sessionJson = call.getString("sessionJson", "");
-        String chatsJson = call.getString("chatsJson", "");
-        if (localWebServer != null) {
-            localWebServer.updateSessionAndChats(sessionJson, chatsJson);
-        }
-        JSObject ret = new JSObject();
-        ret.put("ok", true);
-        call.resolve(ret);
-    }
-
-    @PluginMethod
-    public void pushMeshWebFromRadio(PluginCall call) {
+    public void pushTcpFromRadio(PluginCall call) {
         String cid = call.getString("cid", "");
-        boolean replaceQueue = Boolean.TRUE.equals(call.getBoolean("replaceQueue", false));
         List<String> frames = jsArrayToStringList(call.getArray("framesBase64"));
-        if (localWebServer != null) {
-            localWebServer.pushFrames(cid, replaceQueue, frames);
+        if (tcpRelayServer != null) {
+            tcpRelayServer.pushFromRadioToTcpClients(cid, frames);
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -152,14 +138,13 @@ public class MeshMapsSweepPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void ackMeshWebToRadio(PluginCall call) {
+    public void ackTcpToRadio(PluginCall call) {
         Long reqObj = call.getLong("reqId");
         long reqId = reqObj != null ? reqObj : call.getInt("reqId", 0);
-        String cid = call.getString("cid", "default");
-        boolean replaceQueue = Boolean.TRUE.equals(call.getBoolean("replaceQueue", false));
+        String cid = call.getString("cid", "");
         List<String> frames = jsArrayToStringList(call.getArray("framesBase64"));
-        if (localWebServer != null) {
-            localWebServer.ackToRadio(reqId, cid, replaceQueue, frames);
+        if (tcpRelayServer != null) {
+            tcpRelayServer.ackToRadio(reqId, cid, frames);
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -167,9 +152,9 @@ public class MeshMapsSweepPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void resetMeshWebClients(PluginCall call) {
-        if (localWebServer != null) {
-            localWebServer.resetAllClients();
+    public void resetTcpClients(PluginCall call) {
+        if (tcpRelayServer != null) {
+            tcpRelayServer.resetTcpClients();
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -180,20 +165,19 @@ public class MeshMapsSweepPlugin extends Plugin {
     public void getBridgeInfo(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("ok", true);
-        ret.put("authToken", localWebServer != null ? localWebServer.getAuthToken() : "");
-        ret.put("tcpRelayEnabled", localWebServer != null && localWebServer.isTcpRelayEnabled());
+        ret.put("tcpRelayEnabled", tcpRelayServer != null && tcpRelayServer.isTcpRelayEnabled());
         call.resolve(ret);
     }
 
     @PluginMethod
     public void setTcpRelay(PluginCall call) {
         boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
-        if (localWebServer != null) {
-            localWebServer.setTcpRelayEnabled(enabled);
+        if (tcpRelayServer != null) {
+            tcpRelayServer.setTcpRelayEnabled(enabled);
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
-        ret.put("tcpRelayEnabled", localWebServer != null && localWebServer.isTcpRelayEnabled());
+        ret.put("tcpRelayEnabled", tcpRelayServer != null && tcpRelayServer.isTcpRelayEnabled());
         call.resolve(ret);
     }
 
@@ -383,7 +367,7 @@ public class MeshMapsSweepPlugin extends Plugin {
             call.reject("Missing TCP host");
             return;
         }
-        if (port < 1 || port > 65535 || port == 8450) {
+        if (port < 1 || port > 65535) {
             call.reject("Invalid TCP port: " + port);
             return;
         }

@@ -190,8 +190,12 @@ export async function handleTurnByTurnRoute(
     try {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), 6500);
-      const resp = await origFetch(url, { signal: ctl.signal });
-      clearTimeout(timer);
+      let resp: Response;
+      try {
+        resp = await origFetch(url, { signal: ctl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
       if (!resp.ok) continue;
       const d = (await resp.json()) as {
         routes?: Array<{

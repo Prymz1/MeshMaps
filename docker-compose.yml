@@ -10,14 +10,11 @@ services:
     restart: unless-stopped
     ports:
       - "${MESHMAPS_PORT:-8513}:80"
-      - "${MESHTASTIC_WEB_PORT:-8450}:8080"
-    environment:
-      - MESHTASTIC_WEB_PORT=${MESHTASTIC_WEB_PORT:-8450}
-      - NGINX_ENVSUBST_FILTER=^MESHTASTIC_WEB_PORT$$
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./ui:/usr/share/nginx/html:ro
+      - ./mobile/static/mobile-chat.html:/usr/share/nginx/mobile/mobile-chat.html:ro
       - ./data/ui:/data/ui:ro
       - ./data/pmtiles:/pmtiles_check:ro
       - ./nginx/05-check-pmtiles.sh:/docker-entrypoint.d/05-check-pmtiles.sh:ro
@@ -25,7 +22,6 @@ services:
       - meshmaps_tile_cache:/var/cache/nginx/tiles
     depends_on:
       - meshmaps-bridge
-      - meshmaps-meshtastic-web
 
   meshmaps-bridge:
     build: ./bridge
@@ -44,12 +40,6 @@ services:
       - ./data/ui:/data
     depends_on:
       - meshmaps-ui
-
-  meshmaps-meshtastic-web:
-    build: ./meshtastic-web
-    image: meshmaps-meshtastic-web:local
-    container_name: meshmaps-meshtastic-web
-    restart: unless-stopped
 
   meshmaps-tiles:
     image: ghcr.io/maplibre/martin:latest

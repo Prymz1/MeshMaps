@@ -25,6 +25,7 @@ export interface WorkerRequest {
     viewMode?: RfViewMode;
     scopeMode?: RfScopeMode;
     contoursOn?: boolean;
+    liveWindowSec?: number | null;
   };
 }
 
@@ -38,6 +39,7 @@ self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
         viewMode: req.options?.viewMode ?? "dbm",
         scopeMode: req.options?.scopeMode ?? "reachable",
         contoursOn: Boolean(req.options?.contoursOn),
+        liveWindowSec: req.options?.liveWindowSec,
       });
       const connectedness = computeConnectednessScore(req.nodes, coverageGeoJson, req.traces || {});
       const transfer: Transferable[] = [];

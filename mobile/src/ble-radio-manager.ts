@@ -3,11 +3,44 @@ import { Preferences } from "@capacitor/preferences";
 import { Geolocation } from "@capacitor/geolocation";
 import {
   BG_NODEDB_CONFIG_ID,
+  CONFIG_TYPE,
   FULL_CONFIG_ID,
+  MODULE_CONFIG_TYPE,
   NODELESS_CONFIG_ID,
   PORTNUM,
+  type ChannelDetailRecord,
+  type DeviceMetadataRecord,
+  type RadioConfigSnapshot,
+  decodeChannelDetail,
   decodeFromRadio,
+  decodeRadioConfigSnapshot,
   decodeToRadio,
+  encodeAdminBeginEdit,
+  encodeAdminCommitEdit,
+  encodeAdminEnterDfu,
+  encodeAdminFactoryResetConfig,
+  encodeAdminFactoryResetDevice,
+  encodeAdminFavoriteNode,
+  encodeAdminGetCannedMessagesRequest,
+  encodeAdminGetConfigRequest,
+  encodeAdminGetDeviceMetadataRequest,
+  encodeAdminGetModuleConfigRequest,
+  encodeAdminIgnoreNode,
+  encodeAdminNodeDbReset,
+  encodeAdminPacket,
+  encodeAdminReboot,
+  encodeAdminRebootOta,
+  encodeAdminRemoveFixedPosition,
+  encodeAdminRemoveNode,
+  encodeAdminSetCannedMessages,
+  encodeAdminSetChannel,
+  encodeAdminSetConfigAndFromRadio,
+  encodeAdminSetFixedPosition,
+  encodeAdminSetModuleConfigAndFromRadio,
+  encodeAdminSetOwner,
+  encodeAdminSetTimeOnly,
+  encodeAdminShutdown,
+  encodeFromRadioChannelDetail,
   encodeFromRadioChatPacket,
   encodeFromRadioConfigComplete,
   encodeFromRadioDefaultChannel,
@@ -18,6 +51,8 @@ import {
   encodeFromRadioNodeInfo,
   encodeFromRadioQueueStatus,
   encodePositionRequestPacket,
+  encodeStoreForwardHistoryRequest,
+  encodeTelemetryRequestPacket,
   encodeTextMessagePacket,
   encodeToRadioHeartbeat,
   encodeToRadioWantConfig,
@@ -28,6 +63,7 @@ import {
   nodeIdToNum,
   numToNodeId,
   rewriteFromRadioSeq,
+  roleEnumToName,
 } from "./meshtastic-proto";
 import { MeshMapsSweep } from "./sweep-plugin";
 import type { RfSurveyObservation, RfSurveyTrackPoint } from "./rf-survey";
@@ -39,15 +75,86 @@ export const FROMNUM_UUID = "ed9da18c-a800-4f66-a670-aa7547e34453";
 
 export const COOLDOWN_SEC = 34; // Strict Meshtastic ~30s firmware TRACEROUTE_APP cooldown + 4s margin
 const PROBE_TIMEOUT_SEC = 36; // Full 3-4 hop LongFast round-trip window before declaring timeout
+const MIN_VALID_MESH_TS = 1577836800; // 2020-01-01T00:00:00Z
+
+export function clampMeshTs(
+  rxTime: number | undefined | null,
+  nowSec = Math.floor(Date.now() / 1000)
+): number {
+  const safeNow = Number.isFinite(nowSec) && nowSec > MIN_VALID_MESH_TS
+    ? Math.floor(nowSec)
+    : Math.floor(Date.now() / 1000);
+  if (typeof rxTime === "number" && Number.isFinite(rxTime)) {
+    const t = Math.floor(rxTime);
+    if (t >= MIN_VALID_MESH_TS && t <= safeNow + 86400) {
+      return t;
+    }
+  }
+  return safeNow;
+}
+
+function normalizeNodeIdStr(val: unknown): string {
+  if (typeof val === "number") {
+    return val > 0 ? numToNodeId(val).toLowerCase() : "";
+  }
+  const s = String(val ?? "").trim().toLowerCase();
+  if (!s || s === "me") return "";
+  if (/^0x[0-9a-f]+$/i.test(s)) {
+    const hexN = Number.parseInt(s.slice(2), 16);
+    return Number.isFinite(hexN) && hexN > 0 ? numToNodeId(hexN).toLowerCase() : "";
+  }
+  const n = nodeIdToNum(s);
+  return n && n !== 0xffffffff ? numToNodeId(n).toLowerCase() : s;
+}
+
+export function isSelfMessage(
+  m: unknown,
+  localId?: string | null,
+  localNum?: number | null
+): boolean {
+  if (!m || typeof m !== "object") return false;
+  const r = m as Record<string, unknown>;
+  if (Boolean(r.outgoing)) return true;
+  const fromStr = String(r.from ?? "").trim().toLowerCase();
+  if (fromStr === "me") return true;
+  const normLocId = normalizeNodeIdStr(localId);
+  const normFromId = normalizeNodeIdStr(fromStr);
+  if (normLocId && normFromId && normFromId === normLocId) return true;
+  const locN = Number(localNum || 0) >>> 0;
+  if (locN > 0) {
+    const rawFromN = r.fromNum ?? r.from_num;
+    const msgFromNum = rawFromN !== undefined && rawFromN !== null
+      ? (Number(rawFromN) >>> 0)
+      : (nodeIdToNum(fromStr) ?? 0);
+    if (msgFromNum > 0 && msgFromNum === locN) return true;
+  }
+  return false;
+}
 
 export interface PowerSample {
   ts: number;
   pct: number;
   v: number;
+  chUtil?: number | null;
+  airUtilTx?: number | null;
   currentMa?: number | null;
   solarV?: number | null;
   txUtil?: number | null;
   extPower?: boolean;
+}
+
+export interface EnvironmentMetricsRecord {
+  ts?: number;
+  temperature?: number;
+  relativeHumidity?: number;
+  barometricPressure?: number;
+  gasResistance?: number;
+  voltage?: number;
+  current?: number;
+  iaq?: number;
+  lux?: number;
+  windSpeed?: number;
+  windDirection?: number;
 }
 
 export interface MeshNodeRecord {
@@ -59,17 +166,26 @@ export interface MeshNodeRecord {
   lon: number | null;
   alt: number;
   satsInView?: number | null;
+  precisionBits?: number | null;
   battery: number | null;
   voltage?: number | null;
   chUtil?: number | null;
+  channelUtilization?: number | null;
   airUtilTx?: number | null;
   uptimeSeconds?: number | null;
   currentMa?: number | null;
   solarV?: number | null;
   extPower?: boolean;
   isFavorite?: boolean;
+  isIgnored?: boolean;
+  isKeyManuallyVerified?: boolean;
+  isLicensed?: boolean;
+  isUnmessagable?: boolean;
+  publicKey?: string;
   powerHistory?: PowerSample[];
+  environmentMetrics?: EnvironmentMetricsRecord | null;
   snr: number | null;
+  rssi?: number | null;
   lastHeard: number;
   hopsAway: number | null;
   relayNode?: number;
@@ -110,10 +226,12 @@ export interface SweepSummary {
   viaRadio: string;
   mode: string;
   totalProbed: number;
+  totalTargets?: number;
   tracedOk: number;
   failedCount: number;
   kingNodes: string[];
   traceIds: string[];
+  completionState?: string;
 }
 
 export interface ChatMessage {
@@ -126,6 +244,7 @@ export interface ChatMessage {
   threadKey: string;
   text: string;
   ts: number;
+  replyId?: number;
   outgoing?: boolean;
   delivery?: "sending" | "sent" | "ack" | "nak";
 }
@@ -174,9 +293,14 @@ export class StandaloneRadioManager {
   public activeName = "";
   public connected = false;
   public connecting = false;
+  public hydrated = false;
+  public hydrationPromise: Promise<void>;
+  private resolveHydration: (() => void) | null = null;
   public statusText = "Standalone Android Ready — Tap Radio Switcher to connect";
   public myNodeNum = 0;
   public packetCount = 0;
+
+  public sentPacketIds = new Set<number>();
 
   public nodes = new Map<number, MeshNodeRecord>();
   public channels = new Map<number, { index: number; name: string; role: number }>();
@@ -191,8 +315,8 @@ export class StandaloneRadioManager {
   public surveyObservations: RfSurveyObservation[] = [];
   public surveyTrack: RfSurveyTrackPoint[] = [];
   public powerHistoryByNode = new Map<string, PowerSample[]>();
-  private lastWebTeeByKey = new Map<string, number>();
-  private lastWebTraceTxSec = 0;
+  private lastTcpTeeByKey = new Map<string, number>();
+  private lastTcpTraceTxSec = 0;
 
   public recordSurveyTrackPoint(lat: number, lon: number): void {
     if (!validCoord(lat, lon)) return;
@@ -251,7 +375,83 @@ export class StandaloneRadioManager {
   private queriedMissingPosIds = new Set<string>();
   private lastPersistedByKey = new Map<string, string>();
   private connGen = 0;
+  private autoHistoryGen = 0;
+  private autoHistoryTimer: ReturnType<typeof setTimeout> | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+  private lastAutoHistoryAtByAddr = new Map<string, number>();
   private tickInFlight = false;
+  private sessionPasskey: Uint8Array | null = null;
+  private cannedMessagesText = "";
+  private deviceMetadata: DeviceMetadataRecord | null = null;
+
+  constructor() {
+    this.hydrationPromise = new Promise<void>((res) => {
+      this.resolveHydration = res;
+    });
+  }
+
+  private scheduleManagedTimeout(fn: () => void, waitMs: number): ReturnType<typeof setTimeout> {
+    let handle: ReturnType<typeof setTimeout>;
+    handle = setTimeout(() => {
+      this.pendingTimers.delete(handle);
+      fn();
+    }, waitMs);
+    this.pendingTimers.add(handle);
+    return handle;
+  }
+
+  private clearPendingTimers(): void {
+    if (this.autoHistoryTimer) {
+      clearTimeout(this.autoHistoryTimer);
+      this.autoHistoryTimer = null;
+    }
+    for (const h of this.pendingTimers) {
+      clearTimeout(h);
+    }
+    this.pendingTimers.clear();
+  }
+
+  private ensureTickTimer(): void {
+    if (this.tickTimer) return;
+    this.tickTimer = setInterval(() => {
+      void this.tickAutoTrace();
+    }, 1000);
+    const maybeTimer = this.tickTimer as unknown as { unref?: () => void };
+    if (maybeTimer && typeof maybeTimer.unref === "function") {
+      maybeTimer.unref();
+    }
+  }
+
+  private stopTickTimer(): void {
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  private sortAndTrimChatMessages(): void {
+    this.chatMessages.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    if (this.chatMessages.length > 500) {
+      this.chatMessages.splice(0, this.chatMessages.length - 500);
+    }
+  }
+
+  private recordSentPacketId(pktId: number | undefined | null): void {
+    const n = Number(pktId || 0) >>> 0;
+    if (!n) return;
+    if (this.sentPacketIds.has(n)) return;
+    if (this.sentPacketIds.size >= 2000) {
+      const oldest = this.sentPacketIds.values().next().value;
+      if (oldest !== undefined) this.sentPacketIds.delete(oldest);
+    }
+    this.sentPacketIds.add(n);
+  }
+
+  public async getChats(): Promise<ChatMessage[]> {
+    await this.hydrationPromise;
+    return this.chatMessages;
+  }
 
   private async setPrefIfChanged(key: string, value: string): Promise<void> {
     if (this.lastPersistedByKey.get(key) === value) return;
@@ -373,7 +573,7 @@ export class StandaloneRadioManager {
     }, ok ? 2400 : 800);
   }
 
-  // Authentic hardware FromRadio raw protobuf cache per active radio (serves 1:1 official @meshtastic/web)
+  // Authentic hardware FromRadio raw protobuf cache per active radio (serves :4403 TCP App Relay & sync tracking)
   private rawCfg: {
     myInfo?: Uint8Array;
     metadata?: Uint8Array;
@@ -389,30 +589,29 @@ export class StandaloneRadioManager {
     nodes: new Map(),
   };
 
-  private webClients = new Map<
+  private tcpRelayClients = new Map<
     string,
     {
       radioKey: string;
       seq: number;
       configDone: boolean;
-      hasOpfs: boolean;
       deliveredChatIds: Set<number>;
       lastSeenMs: number;
     }
   >();
 
-  private pruneStaleWebClients(activeCid?: string): void {
+  private pruneStaleTcpClients(activeCid?: string): void {
     const now = Date.now();
-    for (const [k, v] of this.webClients.entries()) {
+    for (const [k, v] of this.tcpRelayClients.entries()) {
       if (k === activeCid || k.startsWith("tcp4403_")) continue;
       if (now - v.lastSeenMs > 180000) {
-        this.webClients.delete(k);
+        this.tcpRelayClients.delete(k);
       }
     }
-    while (this.webClients.size > 4) {
+    while (this.tcpRelayClients.size > 4) {
       let oldestKey = "";
       let oldestTs = Infinity;
-      for (const [k, v] of this.webClients.entries()) {
+      for (const [k, v] of this.tcpRelayClients.entries()) {
         if (k === activeCid) continue;
         if (v.lastSeenMs < oldestTs) {
           oldestTs = v.lastSeenMs;
@@ -420,7 +619,7 @@ export class StandaloneRadioManager {
         }
       }
       if (!oldestKey) break;
-      this.webClients.delete(oldestKey);
+      this.tcpRelayClients.delete(oldestKey);
     }
   }
 
@@ -443,7 +642,6 @@ export class StandaloneRadioManager {
   }
 
   private emitChange(): void {
-    void this.syncMeshWebHubState();
     for (const cb of this.onStateChangedCallbacks) {
       try {
         cb();
@@ -454,9 +652,11 @@ export class StandaloneRadioManager {
   }
 
   public async init(): Promise<void> {
-    let lastActive: { address: string; type: "ble" | "tcp"; name: string } | null = null;
+    try {
+      let lastActive: { address: string; type: "ble" | "tcp"; name: string } | null = null;
+      let lastSelected: { address: string; type: "ble" | "tcp"; name: string } | null = null;
 
-    // Load global trace history, saved radio directory & last active radio
+    // Load global trace history, saved radio directory & last active/selected radio (isolated per key)
     try {
       const histRaw = await Preferences.get({ key: "mm_trace_history_v1" });
       if (histRaw.value) {
@@ -464,6 +664,10 @@ export class StandaloneRadioManager {
         if (Array.isArray(parsed.traces)) this.traceHistory = parsed.traces;
         if (Array.isArray(parsed.sweeps)) this.sweepHistory = parsed.sweeps;
       }
+    } catch {
+      /* ignore corrupt trace history */
+    }
+    try {
       const savedRaw = await Preferences.get({ key: "mm_saved_radios_v1" });
       if (savedRaw.value) {
         const list: RadioEntry[] = JSON.parse(savedRaw.value);
@@ -471,6 +675,10 @@ export class StandaloneRadioManager {
           this.savedRadios.set(r.address.toUpperCase(), { ...r, state: "disconnected" });
         }
       }
+    } catch {
+      /* ignore corrupt saved radios */
+    }
+    try {
       const knownRaw = await Preferences.get({ key: "mm_known_coords_v1" });
       if (knownRaw.value) {
         const kcObj = JSON.parse(knownRaw.value) || {};
@@ -479,35 +687,43 @@ export class StandaloneRadioManager {
           this.recordKnownCoord(nid, rec?.lat, rec?.lon, rec?.alt, rec?.ts || 0);
         }
       }
-      // Seed known node coordinates from trace history & saved radio caches so stationary base stations
-      // (whose fixed GPS was learned on another session/radio) always render on the map when heard!
-      for (const tr of this.traceHistory) {
-        if (Array.isArray(tr.path) && Array.isArray(tr.path_coords)) {
-          for (let i = 0; i < tr.path.length; i++) {
-            const pc = tr.path_coords[i];
-            if (Array.isArray(pc) && pc.length >= 2) {
-              this.recordKnownCoord(tr.path[i], pc[1], pc[0], 0, tr.ts || 0);
-            }
+    } catch {
+      /* ignore corrupt known coords */
+    }
+    // Seed known node coordinates from trace history & saved radio caches so stationary base stations
+    // (whose fixed GPS was learned on another session/radio) always render on the map when heard!
+    for (const tr of this.traceHistory) {
+      if (Array.isArray(tr.path) && Array.isArray(tr.path_coords)) {
+        for (let i = 0; i < tr.path.length; i++) {
+          const pc = tr.path_coords[i];
+          if (Array.isArray(pc) && pc.length >= 2) {
+            this.recordKnownCoord(tr.path[i], pc[1], pc[0], 0, tr.ts || 0);
           }
         }
       }
-      for (const r of this.savedRadios.values()) {
-        try {
-          const otherRaw = await Preferences.get({ key: `mm_nodes_${this.scopeKey(r.address)}` });
-          if (otherRaw.value) {
-            const parsedOther: { nodes?: MeshNodeRecord[] } = JSON.parse(otherRaw.value);
-            for (const nd of parsedOther.nodes || []) {
-              this.recordKnownCoord(nd.id || numToNodeId(nd.num), nd.lat, nd.lon, nd.alt, nd.lastHeard || 0);
-            }
+    }
+    for (const r of this.savedRadios.values()) {
+      try {
+        const otherRaw = await Preferences.get({ key: `mm_nodes_${this.scopeKey(r.address)}` });
+        if (otherRaw.value) {
+          const parsedOther: { nodes?: MeshNodeRecord[] } = JSON.parse(otherRaw.value);
+          for (const nd of parsedOther.nodes || []) {
+            this.recordKnownCoord(nd.id || numToNodeId(nd.num), nd.lat, nd.lon, nd.alt, nd.lastHeard || 0);
           }
-        } catch {
-          /* ignore */
         }
+      } catch {
+        /* ignore */
       }
+    }
+    try {
       const epochRaw = await Preferences.get({ key: "mm_switch_epoch_v1" });
       if (epochRaw.value) {
         this.switchEpoch = Math.max(1, Number.parseInt(epochRaw.value, 10) || 1);
       }
+    } catch {
+      /* ignore */
+    }
+    try {
       const lastRaw = await Preferences.get({ key: "mm_last_active_radio_v1" });
       if (lastRaw.value) {
         const parsedLast = JSON.parse(lastRaw.value);
@@ -520,10 +736,25 @@ export class StandaloneRadioManager {
         }
       }
     } catch {
-      /* ignore corrupt storage */
+      /* ignore */
+    }
+    try {
+      const selRaw = await Preferences.get({ key: "mm_last_selected_radio_v1" });
+      if (selRaw.value) {
+        const parsedSel = JSON.parse(selRaw.value);
+        if (parsedSel && typeof parsedSel.address === "string" && parsedSel.address.trim()) {
+          lastSelected = {
+            address: parsedSel.address.trim().toUpperCase(),
+            type: parsedSel.type === "tcp" ? "tcp" : "ble",
+            name: String(parsedSel.name || parsedSel.address),
+          };
+        }
+      }
+    } catch {
+      /* ignore */
     }
 
-    // Native foreground tick + TCP stream + local :8450 @meshtastic/web ToRadio listeners
+    // Native foreground tick + TCP stream + local :4403 TCP App Relay ToRadio listeners
     try {
       await MeshMapsSweep.addListener("nativeTick", () => {
         void this.tickAutoTrace();
@@ -536,30 +767,38 @@ export class StandaloneRadioManager {
           this.handleDisconnect("TCP connection closed");
         }
       });
-      await MeshMapsSweep.addListener("meshwebToRadio", (ev) => {
-        void this.handleMeshWebToRadio(ev.reqId, ev.cid, Boolean(ev.hasOpfs), base64ToUint8(ev.dataBase64));
+      await MeshMapsSweep.addListener("tcpToRadio", (ev) => {
+        void this.handleTcpToRadio(ev.reqId, ev.cid, base64ToUint8(ev.dataBase64));
       });
     } catch {
       /* desktop/test fallback */
     }
 
     // Local fallback 1s scheduler tick (augments native Foreground Service tick)
-    setInterval(() => {
-      void this.tickAutoTrace();
-    }, 1000);
+    this.ensureTickTimer();
 
     // Grab initial phone GPS passively if available
     void this.refreshPhoneGps();
 
-    // Seamlessly reclaim/reconnect the active radio across basemap reloads or app launches!
+    // Seamlessly reclaim/reconnect the active radio across basemap reloads or app launches,
+    // or hydrate the last selected / cached radio in standby mode so past chats always load!
     if (lastActive) {
       this.activeAddr = lastActive.address;
       this.activeType = lastActive.type;
       this.activeName = lastActive.name;
       await this.hydrateRadioCache(lastActive.address);
+      await this.setPrefIfChanged(
+        "mm_last_selected_radio_v1",
+        JSON.stringify({ address: lastActive.address, type: lastActive.type, name: lastActive.name })
+      ).catch(() => {});
       this.appendLog("BOOT", `Hydrated cached state for ${lastActive.name} (${lastActive.address}) — ${this.nodes.size} nodes, ${this.chatMessages.length} chats`);
+      this.hydrated = true;
+      if (this.resolveHydration) {
+        this.resolveHydration();
+        this.resolveHydration = null;
+      }
       this.emitChange();
-      setTimeout(() => {
+      this.scheduleManagedTimeout(() => {
         if (this.userDisconnected) return;
         if (lastActive!.type === "ble") {
           void this.connectBle(lastActive!.address, lastActive!.name, { isReclaim: true }).catch(() => {});
@@ -568,8 +807,60 @@ export class StandaloneRadioManager {
         }
       }, 120);
     } else {
-      this.appendLog("BOOT", "MeshMaps Standalone Bridge ready (:8450 HTTP Web + :4403 TCP App Relay)");
-      void this.syncMeshWebHubState();
+      let standbyTarget = lastSelected;
+      if (!standbyTarget && this.savedRadios.size > 0) {
+        const candidates = Array.from(this.savedRadios.values())
+          .filter((r) => r.cachedMessages > 0 || r.cached)
+          .sort((a, b) => (b.seen_ts || 0) - (a.seen_ts || 0));
+        if (candidates.length > 0) {
+          standbyTarget = {
+            address: candidates[0].address.toUpperCase(),
+            type: candidates[0].type === "tcp" ? "tcp" : "ble",
+            name: candidates[0].name || candidates[0].address,
+          };
+        }
+      }
+      if (standbyTarget) {
+        this.activeAddr = standbyTarget.address;
+        this.activeType = standbyTarget.type;
+        this.activeName = standbyTarget.name;
+        await this.hydrateRadioCache(standbyTarget.address);
+        this.appendLog("BOOT", `Standby cache hydrated for ${standbyTarget.name} (${standbyTarget.address}) — ${this.nodes.size} nodes, ${this.chatMessages.length} chats`);
+      } else {
+        // Fallback: restore recent chat snapshot even before any radio is selected
+        try {
+          const lastChatsRaw = await Preferences.get({ key: "mm_chats_last_v1" });
+          if (lastChatsRaw.value) {
+            const parsedBackup = JSON.parse(lastChatsRaw.value);
+            if (parsedBackup && Array.isArray(parsedBackup.chats) && parsedBackup.chats.length > 0) {
+              if (typeof parsedBackup.addr === "string" && parsedBackup.addr.trim()) {
+                this.activeAddr = parsedBackup.addr.trim().toUpperCase();
+              }
+              this.chatMessages = this.normalizeAndDedupeChats(parsedBackup.chats);
+              const myId = this.myNodeNum ? numToNodeId(this.myNodeNum).toLowerCase() : "";
+              for (const m of this.chatMessages) {
+                if (isSelfMessage(m, myId, this.myNodeNum)) this.recordSentPacketId(m.id);
+              }
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        this.appendLog("BOOT", "MeshMaps Standalone Bridge ready (TacChat + :4403 TCP App Relay)");
+      }
+      this.hydrated = true;
+      if (this.resolveHydration) {
+        this.resolveHydration();
+        this.resolveHydration = null;
+      }
+      this.emitChange();
+    }
+    } finally {
+      this.hydrated = true;
+      if (this.resolveHydration) {
+        this.resolveHydration();
+        this.resolveHydration = null;
+      }
     }
   }
 
@@ -648,6 +939,145 @@ export class StandaloneRadioManager {
       modules: new Map(),
       nodes: new Map(),
     };
+    this.sessionPasskey = null;
+    this.cannedMessagesText = "";
+    this.deviceMetadata = null;
+  }
+
+  private normalizeChatMessage(raw: unknown, myNumOverride?: number): ChatMessage | null {
+    if (!raw || typeof raw !== "object") return null;
+    const r = raw as Record<string, unknown>;
+    const text = String(r.text ?? "").trim();
+    if (!text) return null;
+    const myNum = (myNumOverride ?? this.myNodeNum ?? 0) >>> 0;
+    const myId = myNum > 0 ? numToNodeId(myNum).toLowerCase() : "";
+
+    let fromStr = String(r.from ?? "").trim().toLowerCase();
+    if (fromStr === "me" && myId) {
+      fromStr = myId;
+    }
+    const fromNum = nodeIdToNum(fromStr) ?? 0;
+    const rawTo = String(r.to ?? "^all").trim().toLowerCase();
+    const toIsBroadcast = !rawTo || rawTo === "^all" || rawTo === "all" || rawTo === "!ffffffff";
+    const toNorm = toIsBroadcast ? "^all" : (nodeIdToNum(rawTo) ? numToNodeId(nodeIdToNum(rawTo)!).toLowerCase() : rawTo);
+    const channel = Math.max(0, Number(r.channel ?? r.ch ?? 0) || 0);
+    const outgoing = myNum > 0
+      ? (fromNum === myNum || fromStr === "me")
+      : Boolean(r.outgoing);
+    const peerId = toIsBroadcast ? "^all" : (outgoing ? toNorm : (fromStr || toNorm));
+    const threadKey = toIsBroadcast ? `ch:${channel}` : `dm:${peerId}`;
+    const replyRaw = Number(r.replyId ?? r.reply_id ?? 0);
+    const replyId = Number.isFinite(replyRaw) && replyRaw > 0 ? (replyRaw >>> 0) : undefined;
+    const tsRaw = Number(r.ts ?? 0);
+    const ts = clampMeshTs(tsRaw > 0 ? tsRaw : undefined, Math.floor(Date.now() / 1000));
+    const idRaw = Number(r.id ?? 0);
+    const id = Number.isFinite(idRaw) && idRaw > 0 ? (idRaw >>> 0) : (((Math.random() * 0x7fffffff) | 0) + 1000);
+    const deliv = r.delivery;
+    const delivery: ChatMessage["delivery"] =
+      deliv === "sending" || deliv === "sent" || deliv === "ack" || deliv === "nak"
+        ? deliv
+        : (outgoing ? "ack" : undefined);
+
+    return {
+      id,
+      from: fromStr || (outgoing && myId ? myId : "me"),
+      fromName: String(r.fromName ?? r.sender_name ?? fromStr ?? "Node"),
+      fromShort: String(r.fromShort ?? (fromStr ? fromStr.slice(-4) : "Node")),
+      to: toNorm,
+      channel,
+      threadKey,
+      text,
+      ts,
+      ...(replyId ? { replyId } : {}),
+      ...(outgoing ? { outgoing: true } : { outgoing: false }),
+      ...(delivery ? { delivery } : {}),
+    };
+  }
+
+  private normalizeAndDedupeChats(list: unknown[], myNumOverride?: number): ChatMessage[] {
+    const out: ChatMessage[] = [];
+    for (const item of list) {
+      const m = this.normalizeChatMessage(item, myNumOverride);
+      if (!m) continue;
+      const dupIdx = out.findIndex(
+        (x) =>
+          (x.id === m.id && x.from === m.from) ||
+          (x.from === m.from &&
+            x.to === m.to &&
+            x.channel === m.channel &&
+            x.text === m.text &&
+            Math.abs((x.ts || 0) - (m.ts || 0)) <= 5)
+      );
+      if (dupIdx >= 0) {
+        const prev = out[dupIdx];
+        out[dupIdx] = {
+          ...prev,
+          ...m,
+          replyId: m.replyId || prev.replyId,
+          delivery: prev.delivery === "ack" || m.delivery === "ack" ? "ack" : (m.delivery || prev.delivery),
+        };
+      } else {
+        out.push(m);
+      }
+    }
+    out.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    if (out.length > 500) {
+      out.splice(0, out.length - 500);
+    }
+    return out;
+  }
+
+  public reconcileChatsWithMyNodeNum(): boolean {
+    if (this.chatMessages.length === 0) return false;
+    const beforeSig = this.chatMessages
+      .map((m) => `${m.id}:${m.from}:${m.outgoing ? 1 : 0}:${m.threadKey}`)
+      .join("|");
+    this.chatMessages = this.normalizeAndDedupeChats(this.chatMessages, this.myNodeNum);
+    const afterSig = this.chatMessages
+      .map((m) => `${m.id}:${m.from}:${m.outgoing ? 1 : 0}:${m.threadKey}`)
+      .join("|");
+    const changed = beforeSig !== afterSig;
+    const myId = this.myNodeNum ? numToNodeId(this.myNodeNum).toLowerCase() : "";
+    for (const m of this.chatMessages) {
+      if (isSelfMessage(m, myId, this.myNodeNum)) {
+        this.recordSentPacketId(m.id);
+      }
+    }
+    if (changed) {
+      void this.persistChatsOnlyImmediate();
+    }
+    return changed;
+  }
+
+  private async persistChatsOnlyImmediate(): Promise<void> {
+    if (!this.activeAddr) return;
+    this.sortAndTrimChatMessages();
+    const sk = this.scopeKey(this.activeAddr);
+    const slice = this.chatMessages.slice(-300);
+    try {
+      await this.setPrefIfChanged(
+        "mm_chats_last_v1",
+        JSON.stringify({ addr: this.activeAddr, chats: slice })
+      );
+    } catch {
+      /* ignore */
+    }
+    try {
+      await this.setPrefIfChanged(`mm_chats_${sk}`, JSON.stringify(slice));
+    } catch {
+      /* ignore */
+    }
+    const existingSaved = this.savedRadios.get(this.activeAddr);
+    if (existingSaved) {
+      existingSaved.cachedMessages = this.chatMessages.length;
+      existingSaved.cached = existingSaved.cached || this.chatMessages.length > 0;
+      existingSaved.seen_ts = Math.floor(Date.now() / 1000);
+      try {
+        await this.setPrefIfChanged("mm_saved_radios_v1", JSON.stringify(Array.from(this.savedRadios.values())));
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   private async bumpSwitchEpoch(nextAddr: string): Promise<void> {
@@ -660,15 +1090,16 @@ export class StandaloneRadioManager {
     this.nodes.clear();
     this.channels.clear();
     this.clearRawCfg();
-    this.webClients.clear();
-    void MeshMapsSweep.resetMeshWebClients().catch(() => {});
+    this.tcpRelayClients.clear();
+    void MeshMapsSweep.resetTcpClients().catch(() => {});
     this.activeTraces = {};
     this.chatMessages = [];
+    this.sentPacketIds.clear();
     this.neighborLinks = [];
     this.surveyObservations = [];
     this.surveyTrack = [];
     this.powerHistoryByNode.clear();
-    this.lastWebTeeByKey.clear();
+    this.lastTcpTeeByKey.clear();
     this.myNodeNum = 0;
     this.packetCount = 0;
     this.currentProbe = null;
@@ -697,30 +1128,73 @@ export class StandaloneRadioManager {
           });
         }
       }
+    } catch {
+      /* ignore corrupt mm_nodes_ */
+    }
+    try {
       const cRaw = await Preferences.get({ key: `mm_chats_${sk}` });
       if (cRaw.value) {
-        this.chatMessages = JSON.parse(cRaw.value) || [];
+        const parsedChats = JSON.parse(cRaw.value);
+        if (Array.isArray(parsedChats)) {
+          this.chatMessages = this.normalizeAndDedupeChats(parsedChats, this.myNodeNum);
+        }
       }
+    } catch {
+      /* ignore corrupt mm_chats_ */
+    }
+    if (this.chatMessages.length === 0) {
+      try {
+        const bRaw = await Preferences.get({ key: "mm_chats_last_v1" });
+        if (bRaw.value) {
+          const bParsed = JSON.parse(bRaw.value);
+          if (
+            bParsed &&
+            Array.isArray(bParsed.chats) &&
+            (!bParsed.addr || String(bParsed.addr).trim().toUpperCase() === addr.trim().toUpperCase())
+          ) {
+            this.chatMessages = this.normalizeAndDedupeChats(bParsed.chats, this.myNodeNum);
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
       const tRaw = await Preferences.get({ key: `mm_traces_${sk}` });
       if (tRaw.value) {
         this.activeTraces = JSON.parse(tRaw.value) || {};
       }
+    } catch {
+      /* ignore corrupt mm_traces_ */
+    }
+    try {
       const svRaw = await Preferences.get({ key: `mm_survey_${sk}` });
       if (svRaw.value) {
         const parsedSv = JSON.parse(svRaw.value) || {};
         this.surveyObservations = Array.isArray(parsedSv.obs) ? parsedSv.obs : [];
         this.surveyTrack = Array.isArray(parsedSv.track) ? parsedSv.track : [];
       }
+    } catch {
+      /* ignore corrupt mm_survey_ */
+    }
+    try {
       const pwRaw = await Preferences.get({ key: `mm_power_${sk}` });
       if (pwRaw.value) {
         const parsedPw = JSON.parse(pwRaw.value) || {};
         this.powerHistoryByNode.clear();
         for (const [nid, arr] of Object.entries(parsedPw)) {
           if (Array.isArray(arr)) {
-            this.powerHistoryByNode.set(nid.toLowerCase(), arr as PowerSample[]);
+            const clean = this.sanitizePowerSamples(arr as PowerSample[]);
+            if (clean.length > 0) {
+              this.powerHistoryByNode.set(nid.toLowerCase(), clean);
+            }
           }
         }
       }
+    } catch {
+      /* ignore corrupt mm_power_ */
+    }
+    try {
       const rRaw = await Preferences.get({ key: `mm_rawcfg_${sk}` });
       if (rRaw.value) {
         const rc = JSON.parse(rRaw.value);
@@ -750,7 +1224,14 @@ export class StandaloneRadioManager {
         }
       }
     } catch {
-      /* ignore */
+      /* ignore corrupt mm_rawcfg_ */
+    }
+    this.reconcileChatsWithMyNodeNum();
+    const myId = this.myNodeNum ? numToNodeId(this.myNodeNum).toLowerCase() : "";
+    for (const m of this.chatMessages) {
+      if (isSelfMessage(m, myId, this.myNodeNum)) {
+        this.recordSentPacketId(m.id);
+      }
     }
     this.recomputeKings();
     return this.nodes.size;
@@ -783,11 +1264,32 @@ export class StandaloneRadioManager {
   public async persistCurrentRadioCache(): Promise<void> {
     if (!this.activeAddr) return;
     const sk = this.scopeKey(this.activeAddr);
+    const chatSlice = this.chatMessages.slice(-300);
     try {
-      const nodeArr = Array.from(this.nodes.values());
+      await this.setPrefIfChanged(
+        "mm_chats_last_v1",
+        JSON.stringify({ addr: this.activeAddr, chats: chatSlice })
+      );
+    } catch {
+      /* ignore */
+    }
+    try {
+      await this.setPrefIfChanged(`mm_chats_${sk}`, JSON.stringify(chatSlice));
+    } catch {
+      /* ignore quota warnings */
+    }
+    const nodeArr = Array.from(this.nodes.values());
+    try {
       await this.setPrefIfChanged(`mm_nodes_${sk}`, JSON.stringify({ myNodeNum: this.myNodeNum, nodes: nodeArr }));
-      await this.setPrefIfChanged(`mm_chats_${sk}`, JSON.stringify(this.chatMessages.slice(-300)));
+    } catch {
+      /* ignore */
+    }
+    try {
       await this.setPrefIfChanged(`mm_traces_${sk}`, JSON.stringify(this.activeTraces));
+    } catch {
+      /* ignore */
+    }
+    try {
       await this.setPrefIfChanged(
         `mm_survey_${sk}`,
         JSON.stringify({
@@ -795,6 +1297,10 @@ export class StandaloneRadioManager {
           track: this.surveyTrack.slice(-1000),
         })
       );
+    } catch {
+      /* ignore */
+    }
+    try {
       const pwObj: Record<string, PowerSample[]> = {};
       for (const [nid, samples] of this.powerHistoryByNode.entries()) {
         if (samples.length > 0) {
@@ -802,7 +1308,10 @@ export class StandaloneRadioManager {
         }
       }
       await this.setPrefIfChanged(`mm_power_${sk}`, JSON.stringify(pwObj));
-
+    } catch {
+      /* ignore */
+    }
+    try {
       const serMap = (m: Map<number, Uint8Array>): Record<string, string> => {
         const out: Record<string, string> = {};
         for (const [k, v] of m.entries()) {
@@ -822,7 +1331,10 @@ export class StandaloneRadioManager {
           nodes: serMap(this.rawCfg.nodes),
         })
       );
-
+    } catch {
+      /* ignore */
+    }
+    try {
       await this.setPrefIfChanged(
         "mm_trace_history_v1",
         JSON.stringify({
@@ -830,6 +1342,10 @@ export class StandaloneRadioManager {
           sweeps: this.sweepHistory.slice(-200),
         })
       );
+    } catch {
+      /* ignore */
+    }
+    try {
       if (this.knownCoordsById.size > 0) {
         const kcOut: Record<string, { lat: number; lon: number; alt: number; ts: number }> = {};
         for (const [nid, rec] of this.knownCoordsById.entries()) {
@@ -837,14 +1353,17 @@ export class StandaloneRadioManager {
         }
         await this.setPrefIfChanged("mm_known_coords_v1", JSON.stringify(kcOut));
       }
-
+    } catch {
+      /* ignore */
+    }
+    try {
       const entry: RadioEntry = {
         address: this.activeAddr,
         name: this.activeName || this.activeAddr,
         type: this.activeType || "ble",
         state: this.connected ? "connected" : "disconnected",
         packets: this.packetCount,
-        cached: nodeArr.length > 0 || this.rawCfg.configs.size > 0,
+        cached: nodeArr.length > 0 || this.chatMessages.length > 0 || this.rawCfg.configs.size > 0,
         cachedNodes: nodeArr.length,
         cachedMessages: this.chatMessages.length,
         seen_ts: Math.floor(Date.now() / 1000),
@@ -852,7 +1371,7 @@ export class StandaloneRadioManager {
       this.savedRadios.set(this.activeAddr, entry);
       await this.setPrefIfChanged("mm_saved_radios_v1", JSON.stringify(Array.from(this.savedRadios.values())));
     } catch {
-      /* ignore quota warnings */
+      /* ignore */
     }
   }
 
@@ -873,7 +1392,31 @@ export class StandaloneRadioManager {
     ];
     for (const k of keysToWipe) {
       this.lastPersistedByKey.delete(k);
-      await Preferences.remove({ key: k });
+      await Preferences.remove({ key: k }).catch(() => {});
+    }
+    try {
+      const selRaw = await Preferences.get({ key: "mm_last_selected_radio_v1" });
+      if (selRaw.value) {
+        const parsedSel = JSON.parse(selRaw.value);
+        if (parsedSel?.address && String(parsedSel.address).trim().toUpperCase() === norm) {
+          this.lastPersistedByKey.delete("mm_last_selected_radio_v1");
+          await Preferences.remove({ key: "mm_last_selected_radio_v1" }).catch(() => {});
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    try {
+      const lastChatRaw = await Preferences.get({ key: "mm_chats_last_v1" });
+      if (lastChatRaw.value) {
+        const parsedLc = JSON.parse(lastChatRaw.value);
+        if (parsedLc?.addr && String(parsedLc.addr).trim().toUpperCase() === norm) {
+          this.lastPersistedByKey.delete("mm_chats_last_v1");
+          await Preferences.remove({ key: "mm_chats_last_v1" }).catch(() => {});
+        }
+      }
+    } catch {
+      /* ignore */
     }
     this.clearGenByAddr.set(norm, (this.clearGenByAddr.get(norm) || 0) + 1);
     const existing = this.savedRadios.get(norm);
@@ -886,14 +1429,15 @@ export class StandaloneRadioManager {
     if (this.activeAddr === norm) {
       this.nodes.clear();
       this.chatMessages = [];
+      this.sentPacketIds.clear();
       this.activeTraces = {};
       this.surveyObservations = [];
       this.surveyTrack = [];
       this.powerHistoryByNode.clear();
       this.neighborLinks = [];
       this.clearRawCfg();
-      this.webClients.clear();
-      void MeshMapsSweep.resetMeshWebClients().catch(() => {});
+      this.tcpRelayClients.clear();
+      void MeshMapsSweep.resetTcpClients().catch(() => {});
       this.emitChange();
     }
   }
@@ -942,6 +1486,7 @@ export class StandaloneRadioManager {
     if (!isSameRadioHeal) {
       await this.disconnectCurrent(false);
     } else {
+      this.sessionPasskey = null;
       await this.withGattLock(async () => {
         await BleClient.disconnect(norm).catch(() => {});
       });
@@ -1025,22 +1570,38 @@ export class StandaloneRadioManager {
         key: "mm_last_active_radio_v1",
         value: JSON.stringify({ address: norm, type: "ble", name: this.activeName }),
       }).catch(() => {});
+      await this.setPrefIfChanged(
+        "mm_last_selected_radio_v1",
+        JSON.stringify({ address: norm, type: "ble", name: this.activeName })
+      ).catch(() => {});
 
       // Keep Android Foreground Service active while connected so One UI never suspends BLE GATT!
       this.lastNotifSig = "";
       void this.syncForegroundBanner(true);
 
+      this.ensureTickTimer();
       this.startHeartbeat();
+      void this.drainFromRadio();
+      // Drain queued FROMRADIO frames across follow-up BLE ticks so incoming chats/config never wait
+      const expectedBleType: "ble" | "tcp" = "ble";
+      for (const waitMs of [300, 1000, 2500]) {
+        this.scheduleManagedTimeout(() => {
+          if (this.connGen === myGen && this.connected && this.activeType === expectedBleType && this.activeAddr === norm) {
+            void this.drainFromRadio();
+          }
+        }, waitMs);
+      }
       if (!opts?.isReconnect) {
         this.notifyFramesRadioSwitched();
       }
       this.schedulePersist();
       this.emitChange();
       this.scheduleMissingStarredPositionQuery();
+      this.scheduleAutoHistorySync(myGen);
 
       // If we used fast nodeless cache, refresh live lastHeard/hops in background 4s later
       if (!needFullCfg) {
-        setTimeout(() => {
+        this.scheduleManagedTimeout(() => {
           if (this.connGen === myGen && this.connected && this.activeAddr === norm) {
             this.beginSyncTracker(norm, this.activeName, "Refreshing live NodeDB hops & lastHeard...", Math.max(30, this.nodes.size + 4));
             this.appendLog("CACHE", `Background NodeDB delta refresh started for ${this.activeName}`);
@@ -1105,10 +1666,9 @@ export class StandaloneRadioManager {
       lowHost === "::1" ||
       lowHost === "[::1]" ||
       lowHost === "0.0.0.0" ||
-      lowHost.startsWith("127.") ||
-      port === 8450
+      lowHost.startsWith("127.")
     ) {
-      throw new Error("Cannot connect TCP client to localhost/loopback; enter a remote LAN or Hotspot Meshtastic IP");
+      throw new Error("Cannot connect TCP client to localhost/loopback (including :4403 relay); enter a remote LAN or Hotspot Meshtastic IP");
     }
     const normHost = host.includes(":") ? `[${host.toUpperCase()}]` : host.toUpperCase();
     const norm = `${normHost}:${port}`;
@@ -1118,6 +1678,8 @@ export class StandaloneRadioManager {
 
     if (!isSameRadioHeal) {
       await this.disconnectCurrent(false);
+    } else {
+      this.sessionPasskey = null;
     }
     const myGen = ++this.connGen;
     if (!isSameRadioHeal) {
@@ -1153,17 +1715,32 @@ export class StandaloneRadioManager {
         key: "mm_last_active_radio_v1",
         value: JSON.stringify({ address: norm, type: "tcp", name: this.activeName }),
       }).catch(() => {});
+      await this.setPrefIfChanged(
+        "mm_last_selected_radio_v1",
+        JSON.stringify({ address: norm, type: "tcp", name: this.activeName })
+      ).catch(() => {});
 
       this.lastNotifSig = "";
       void this.syncForegroundBanner(true);
 
+      this.ensureTickTimer();
       this.startHeartbeat();
+      void this.drainFromRadio();
+      // Drain queued FROMRADIO frames across follow-up TCP ticks so incoming chats/config never wait
+      for (const waitMs of [300, 1000, 2500]) {
+        this.scheduleManagedTimeout(() => {
+          if (this.connGen === myGen && this.connected && this.activeType === "tcp" && this.activeAddr === norm) {
+            void this.drainFromRadio();
+          }
+        }, waitMs);
+      }
       if (!opts?.isReconnect) {
         this.notifyFramesRadioSwitched();
       }
       this.schedulePersist();
       this.emitChange();
       this.scheduleMissingStarredPositionQuery();
+      this.scheduleAutoHistorySync(myGen);
       this.notifyMapTraceChanged();
     } catch (err) {
       await MeshMapsSweep.tcpDisconnect().catch(() => {});
@@ -1180,7 +1757,7 @@ export class StandaloneRadioManager {
   }
 
   private scheduleMissingStarredPositionQuery(): void {
-    setTimeout(() => {
+    this.scheduleManagedTimeout(() => {
       if (!this.connected || this.currentProbe) return;
       const nowSec = Math.floor(Date.now() / 1000);
       const missing = Array.from(this.nodes.values())
@@ -1197,7 +1774,7 @@ export class StandaloneRadioManager {
       missing.forEach((n, idx) => {
         const idLow = (n.id || numToNodeId(n.num)).toLowerCase();
         this.queriedMissingPosIds.add(idLow);
-        setTimeout(() => {
+        this.scheduleManagedTimeout(() => {
           if (!this.connected || this.currentProbe) return;
           const pktId = ((Math.random() * 0x7fffffff) | 0) + 1000;
           const reqBytes = encodePositionRequestPacket(n.num, pktId, Math.min(5, Math.max(2, (n.hopsAway ?? 1) + 2)));
@@ -1212,9 +1789,16 @@ export class StandaloneRadioManager {
       this.connGen += 1;
       this.userDisconnected = true;
       this.cancelReconnectTimer();
+      this.stopTickTimer();
+      if (this.saveTimer) {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+      }
       await Preferences.remove({ key: "mm_last_active_radio_v1" }).catch(() => {});
     }
+    this.clearPendingTimers();
     this.stopHeartbeat();
+    this.sessionPasskey = null;
     const prevAddr = this.activeAddr;
     const prevType = this.activeType;
     this.connected = false;
@@ -1256,7 +1840,9 @@ export class StandaloneRadioManager {
   }
 
   private handleDisconnect(reason: string): void {
+    this.clearPendingTimers();
     this.stopHeartbeat();
+    this.sessionPasskey = null;
     this.connected = false;
     this.connecting = false;
     this.statusText = reason;
@@ -1327,8 +1913,11 @@ export class StandaloneRadioManager {
     try {
       do {
         this.drainAgain = false;
-        for (let iter = 0; iter < 260; iter++) {
+        for (let iter = 0; iter < 2500; iter++) {
           if (!this.activeAddr || this.activeType !== "ble") break;
+          if (iter > 0 && iter % 80 === 0) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
           const addr = this.activeAddr;
           const dv = await this.withGattLock(() => BleClient.read(addr, MESH_SERVICE_UUID, FROMRADIO_UUID));
           if (!dv || dv.byteLength === 0) break;
@@ -1348,7 +1937,7 @@ export class StandaloneRadioManager {
     this.packetCount += 1;
     const nowSec = Math.floor(Date.now() / 1000);
 
-    // 1. Capture authentic hardware FromRadio frames for official @meshtastic/web (:8450)
+    // 1. Capture authentic hardware FromRadio frames for sync state & :4403 TCP App Relay
     const rawInfo = inspectFromRadioRaw(bytes);
     const cloned = new Uint8Array(bytes);
     if (rawInfo.variant === "my_info") {
@@ -1376,6 +1965,9 @@ export class StandaloneRadioManager {
 
     try {
       const fr = decodeFromRadio(bytes);
+      if (fr.rebooted) {
+        this.sessionPasskey = null;
+      }
       if (fr.myNodeNum) {
         const hadMyNum = this.myNodeNum;
         this.myNodeNum = fr.myNodeNum;
@@ -1385,11 +1977,19 @@ export class StandaloneRadioManager {
           existing.hopsAway = 0;
           existing.lastHeard = nowSec;
         }
-        // If TCP/BLE delivered myNodeNum asynchronously after initial connect, notify :8450 Web immediately!
+        // Reconcile cached chats with the newly learned local node number
+        const chatsReconciled = (hadMyNum !== fr.myNodeNum) ? this.reconcileChatsWithMyNodeNum() : false;
+        // If TCP/BLE delivered myNodeNum asynchronously after initial connect, notify TacChat immediately!
         if (hadMyNum !== fr.myNodeNum) {
-          void this.syncMeshWebHubState();
           this.notifyFramesRadioSwitched();
+          if (chatsReconciled) {
+            this.emitChange();
+          }
         }
+      }
+
+      if (fr.metadata) {
+        this.deviceMetadata = fr.metadata;
       }
 
       if (fr.channel) {
@@ -1430,20 +2030,36 @@ export class StandaloneRadioManager {
           lon,
           alt: ni.position?.altitude ?? prev?.alt ?? 0,
           satsInView: ni.position?.satsInView ?? prev?.satsInView ?? null,
+          precisionBits:
+            typeof ni.position?.precisionBits === "number" && ni.position.precisionBits > 0
+              ? ni.position.precisionBits
+              : (prev?.precisionBits ?? null),
           battery: normBatt,
           voltage: ni.deviceMetrics?.voltage ?? prev?.voltage ?? null,
           chUtil: ni.deviceMetrics?.channelUtilization ?? prev?.chUtil ?? null,
+          channelUtilization: ni.deviceMetrics?.channelUtilization ?? prev?.chUtil ?? null,
           airUtilTx: ni.deviceMetrics?.airUtilTx ?? prev?.airUtilTx ?? null,
           uptimeSeconds: ni.deviceMetrics?.uptimeSeconds ?? prev?.uptimeSeconds ?? null,
           currentMa: prev?.currentMa ?? null,
           solarV: prev?.solarV ?? null,
           extPower: extPwr,
           isFavorite: ni.isFavorite ?? prev?.isFavorite ?? false,
+          isIgnored: ni.isIgnored ?? prev?.isIgnored ?? false,
+          isKeyManuallyVerified: ni.isKeyManuallyVerified ?? prev?.isKeyManuallyVerified,
+          isLicensed: ni.user?.isLicensed ?? prev?.isLicensed,
+          isUnmessagable: ni.user?.isUnmessagable ?? prev?.isUnmessagable,
+          publicKey: ni.user?.publicKey || prev?.publicKey || undefined,
+          environmentMetrics: prev?.environmentMetrics ?? null,
           snr: ni.snr ?? prev?.snr ?? null,
+          rssi: prev?.rssi ?? null,
           lastHeard: isLocal ? nowSec : Math.max(ni.lastHeard || 0, prev?.lastHeard || 0),
           hopsAway: isLocal ? 0 : (ni.hopsAway ?? prev?.hopsAway ?? null),
+          relayNode: prev?.relayNode,
           role: ni.user?.role || prev?.role || "CLIENT",
-          hwModel: ni.user?.hwModel ?? prev?.hwModel,
+          hwModel:
+            ni.user?.hwModel && ni.user.hwModel !== "Meshtastic"
+              ? ni.user.hwModel
+              : (prev?.hwModel ?? ni.user?.hwModel),
           viaMqtt: ni.viaMqtt ?? prev?.viaMqtt ?? false,
           isLocalActive: isLocal,
           isKing: prev?.isKing ?? false,
@@ -1467,16 +2083,26 @@ export class StandaloneRadioManager {
         this.schedulePersist();
         this.emitChange();
         this.scheduleForegroundBannerSync();
+        if (this.activeType === "ble") {
+          if (this.draining) this.drainAgain = true;
+          const genSnap = this.connGen;
+          const addrSnap = this.activeAddr;
+          this.scheduleManagedTimeout(() => {
+            if (this.connGen === genSnap && this.connected && this.activeType === "ble" && this.activeAddr === addrSnap) {
+              void this.drainFromRadio();
+            }
+          }, 180);
+        }
+        this.scheduleAutoHistorySync(this.connGen);
       }
 
       if (fr.packet && fr.packet.from > 0) {
         this.ingestMeshPacket(fr.packet, nowSec);
       }
 
-      // 2. Tee live packets (chats, ADMIN_APP config reads/ACKs, throttled node_info/telemetry) to :8450 web clients
-      //    without flooding :8450's SQLite OPFS worker during background Auto-Trace sweeps!
+      // 2. Tee live packets (chats, ADMIN_APP config reads/ACKs, throttled node_info/telemetry) to :4403 TCP App Relay clients
       if (
-        this.webClients.size > 0 &&
+        this.tcpRelayClients.size > 0 &&
         (rawInfo.variant === "packet" ||
           rawInfo.variant === "node_info" ||
           rawInfo.variant === "queue_status" ||
@@ -1485,36 +2111,36 @@ export class StandaloneRadioManager {
           rawInfo.variant === "module_config" ||
           rawInfo.variant === "channel")
       ) {
-        let allowWebTee = true;
+        let allowTcpTee = true;
         const pnum = fr.packet?.portnum;
         if (rawInfo.variant === "packet") {
-          if (pnum === PORTNUM.TRACEROUTE_APP && nowSec - this.lastWebTraceTxSec > 60) {
-            allowWebTee = false;
+          if (pnum === PORTNUM.TRACEROUTE_APP && nowSec - this.lastTcpTraceTxSec > 60) {
+            allowTcpTee = false;
           } else if (pnum === PORTNUM.NEIGHBORINFO_APP) {
-            allowWebTee = false;
+            allowTcpTee = false;
           } else if (pnum === PORTNUM.TELEMETRY_APP || pnum === PORTNUM.POSITION_APP) {
             const k = `${pnum}:${fr.packet?.from || 0}`;
-            const prevTee = this.lastWebTeeByKey.get(k) || 0;
+            const prevTee = this.lastTcpTeeByKey.get(k) || 0;
             if (fr.packet?.from !== this.myNodeNum && nowSec - prevTee < 45) {
-              allowWebTee = false;
+              allowTcpTee = false;
             } else {
-              this.lastWebTeeByKey.set(k, nowSec);
+              this.lastTcpTeeByKey.set(k, nowSec);
             }
           }
         } else if (rawInfo.variant === "node_info" && rawInfo.nodeNum && rawInfo.nodeNum !== this.myNodeNum) {
           const k = `ni:${rawInfo.nodeNum}`;
-          const prevTee = this.lastWebTeeByKey.get(k) || 0;
+          const prevTee = this.lastTcpTeeByKey.get(k) || 0;
           if (nowSec - prevTee < 45) {
-            allowWebTee = false;
+            allowTcpTee = false;
           } else {
-            this.lastWebTeeByKey.set(k, nowSec);
+            this.lastTcpTeeByKey.set(k, nowSec);
           }
         }
 
-        if (allowWebTee) {
+        if (allowTcpTee) {
           const pktId = fr.packet?.id ? fr.packet.id >>> 0 : 0;
           const isChat = pnum === PORTNUM.TEXT_MESSAGE_APP;
-          for (const [cid, cState] of this.webClients.entries()) {
+          for (const [cid, cState] of this.tcpRelayClients.entries()) {
             if (isChat && pktId && cState.deliveredChatIds.has(pktId)) {
               continue;
             }
@@ -1527,9 +2153,8 @@ export class StandaloneRadioManager {
             }
             cState.seq += 1;
             const stamped = rewriteFromRadioSeq(cloned, cState.seq);
-            void MeshMapsSweep.pushMeshWebFromRadio({
+            void MeshMapsSweep.pushTcpFromRadio({
               cid,
-              replaceQueue: false,
               framesBase64: [uint8ToBase64(stamped)],
             }).catch(() => {});
           }
@@ -1550,72 +2175,19 @@ export class StandaloneRadioManager {
     const hex = addr.replace(/[^0-9A-Fa-f]/g, "");
     if (hex.length >= 8) {
       const parsed = Number.parseInt(hex.slice(-8), 16) >>> 0;
-      // Note: BLE MAC on ESP32/nRF52 often equals Wi-Fi/Base MAC + 1 or + 2; still unique per radio (never Base Station!)
       if (parsed > 0) return parsed;
     }
     return 0x4d4d0001;
   }
 
-  private async syncMeshWebHubState(): Promise<void> {
-    const hasCached = Boolean(this.connected || this.activeAddr || this.savedRadios.size > 0);
-    const targetAddr =
-      this.activeAddr ||
-      (this.savedRadios.size > 0 ? Array.from(this.savedRadios.keys())[this.savedRadios.size - 1] : "");
-    const clearGen = targetAddr ? this.clearGenByAddr.get(targetAddr) || 0 : 0;
-    const myNodeId = this.myNodeNum ? numToNodeId(this.myNodeNum) : "";
-
-    const sessionPayload = {
-      ok: true,
-      connected: this.connected,
-      active_addr: targetAddr,
-      cached_addr: targetAddr,
-      has_cached_radio: hasCached,
-      switcher_cache_key: hasCached ? `radio_cache#${clearGen}` : "",
-      active_node_id: myNodeId,
-      active_name: this.activeName || targetAddr || "MeshMaps Radio",
-      switch_epoch: this.switchEpoch,
-      chat_count: this.chatMessages.length,
-      cfg_schema: "v6",
-    };
-
-    const fallbackNum = this.myNodeNum || this.deriveFallbackNodeNumFromAddr(targetAddr);
-    const chatsPayload = {
-      ok: true,
-      active_name: this.activeName || targetAddr || "MeshMaps Radio",
-      chats: this.chatMessages.slice(-250).map((m) => ({
-        id: m.id >>> 0,
-        from: m.from,
-        from_num: nodeIdToNum(m.from) || fallbackNum,
-        to: m.to,
-        to_num: m.to === "^all" ? 0xffffffff : (nodeIdToNum(m.to) || 0xffffffff),
-        ch: m.channel,
-        text: m.text,
-        ts: m.ts,
-        sender_name: m.fromName,
-      })),
-    };
-
-    await MeshMapsSweep.updateMeshWebSession({
-      sessionJson: JSON.stringify(sessionPayload),
-      chatsJson: JSON.stringify(chatsPayload),
-    }).catch(() => {});
-  }
-
-  private buildMeshWebConfigBurst(
-    cid: string,
-    wantCfgId: number,
-    hasOpfs: boolean
-  ): { framesBase64: string[]; replaceQueue: boolean } {
+  private buildTcpConfigBurst(cid: string, wantCfgId: number): string[] {
     const rKey = this.getCurrentRadioKey();
-    const prev = this.webClients.get(cid);
+    const prev = this.tcpRelayClients.get(cid);
     const sameRadio = Boolean(prev && prev.radioKey === rKey);
     const delivered = sameRadio ? new Set(prev!.deliveredChatIds) : new Set<number>();
-    const skipWebSent = Boolean(hasOpfs || (sameRadio && prev!.hasOpfs));
     let seq = sameRadio ? prev!.seq : 0;
 
     const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
-    const isStage1 = (wantCfgId >>> 0) === 69420;
-    const isStage2 = (wantCfgId >>> 0) === 69421;
     const out: string[] = [];
 
     const pushFrame = (raw: Uint8Array) => {
@@ -1631,15 +2203,13 @@ export class StandaloneRadioManager {
     }
 
     // 2. DeviceMetadata
-    if (!isStage2) {
-      if (this.rawCfg.metadata) pushFrame(this.rawCfg.metadata);
-      else {
-        seq += 1;
-        out.push(uint8ToBase64(encodeFromRadioMetadata(seq)));
-      }
+    if (this.rawCfg.metadata) pushFrame(this.rawCfg.metadata);
+    else {
+      seq += 1;
+      out.push(uint8ToBase64(encodeFromRadioMetadata(seq)));
     }
 
-    // 3. Own NodeInfo first (required by @meshtastic/web before config_complete_id!)
+    // 3. Own NodeInfo first
     const ownRaw = this.rawCfg.nodes.get(myNum);
     const ownRec = this.nodes.get(myNum) || {
       num: myNum,
@@ -1658,189 +2228,163 @@ export class StandaloneRadioManager {
     }
 
     // 4. Channels 0..7 + Configs 1..9 + ModuleConfigs 1..13
-    if (!isStage2) {
-      for (let chIdx = 0; chIdx < 8; chIdx++) {
-        const rawCh = this.rawCfg.channels.get(chIdx);
-        if (rawCh) pushFrame(rawCh);
-        else {
-          seq += 1;
-          const knownName = this.channels.get(chIdx)?.name || "";
-          out.push(uint8ToBase64(encodeFromRadioDefaultChannel(seq, chIdx, knownName)));
-        }
-      }
-      for (let cfgTag = 1; cfgTag <= 9; cfgTag++) {
-        const rawC = this.rawCfg.configs.get(cfgTag);
-        if (rawC) pushFrame(rawC);
-        else {
-          seq += 1;
-          out.push(uint8ToBase64(encodeFromRadioDefaultConfig(seq, cfgTag)));
-        }
-      }
-      const extraCfgTags = Array.from(this.rawCfg.configs.keys())
-        .filter((t) => t > 9)
-        .sort((a, b) => a - b);
-      for (const cfgTag of extraCfgTags) {
-        const rawC = this.rawCfg.configs.get(cfgTag);
-        if (rawC) pushFrame(rawC);
-      }
-      for (let modTag = 1; modTag <= 13; modTag++) {
-        const rawM = this.rawCfg.modules.get(modTag);
-        if (rawM) pushFrame(rawM);
-        else {
-          seq += 1;
-          out.push(uint8ToBase64(encodeFromRadioDefaultModuleConfig(seq, modTag)));
-        }
-      }
-      const extraModTags = Array.from(this.rawCfg.modules.keys())
-        .filter((t) => t > 13)
-        .sort((a, b) => a - b);
-      for (const modTag of extraModTags) {
-        const rawM = this.rawCfg.modules.get(modTag);
-        if (rawM) pushFrame(rawM);
-      }
-      if (this.rawCfg.deviceui) {
-        pushFrame(this.rawCfg.deviceui);
-      }
-    }
-
-    // 5. All other NodeInfo entries (authentic raw bytes preferred, synthesized fallback from cached nodes)
-    if (!isStage1) {
-      const emittedNums = new Set<number>([myNum]);
-      for (const [nNum, rawNi] of this.rawCfg.nodes.entries()) {
-        if (emittedNums.has(nNum)) continue;
-        emittedNums.add(nNum);
-        pushFrame(rawNi);
-      }
-      for (const n of this.nodes.values()) {
-        if (emittedNums.has(n.num)) continue;
-        emittedNums.add(n.num);
+    for (let chIdx = 0; chIdx < 8; chIdx++) {
+      const rawCh = this.rawCfg.channels.get(chIdx);
+      if (rawCh) pushFrame(rawCh);
+      else {
         seq += 1;
-        out.push(uint8ToBase64(encodeFromRadioNodeInfo(seq, n)));
+        const knownName = this.channels.get(chIdx)?.name || "";
+        out.push(uint8ToBase64(encodeFromRadioDefaultChannel(seq, chIdx, knownName)));
       }
     }
+    for (let cfgTag = 1; cfgTag <= 9; cfgTag++) {
+      const rawC = this.rawCfg.configs.get(cfgTag);
+      if (rawC) pushFrame(rawC);
+      else {
+        seq += 1;
+        out.push(uint8ToBase64(encodeFromRadioDefaultConfig(seq, cfgTag)));
+      }
+    }
+    for (const cfgTag of Array.from(this.rawCfg.configs.keys()).filter((t) => t > 9).sort((a, b) => a - b)) {
+      const rawC = this.rawCfg.configs.get(cfgTag);
+      if (rawC) pushFrame(rawC);
+    }
+    for (let modTag = 1; modTag <= 13; modTag++) {
+      const rawM = this.rawCfg.modules.get(modTag);
+      if (rawM) pushFrame(rawM);
+      else {
+        seq += 1;
+        out.push(uint8ToBase64(encodeFromRadioDefaultModuleConfig(seq, modTag)));
+      }
+    }
+    for (const modTag of Array.from(this.rawCfg.modules.keys()).filter((t) => t > 13).sort((a, b) => a - b)) {
+      const rawM = this.rawCfg.modules.get(modTag);
+      if (rawM) pushFrame(rawM);
+    }
+    if (this.rawCfg.deviceui) {
+      pushFrame(this.rawCfg.deviceui);
+    }
 
-    // 6. config_complete_id matching @meshtastic/web's requested want_config_id
+    // 5. All other NodeInfo entries
+    const emittedNums = new Set<number>([myNum]);
+    for (const [nNum, rawNi] of this.rawCfg.nodes.entries()) {
+      if (emittedNums.has(nNum)) continue;
+      emittedNums.add(nNum);
+      pushFrame(rawNi);
+    }
+    for (const n of this.nodes.values()) {
+      if (emittedNums.has(n.num)) continue;
+      emittedNums.add(n.num);
+      seq += 1;
+      out.push(uint8ToBase64(encodeFromRadioNodeInfo(seq, n)));
+    }
+
+    // 6. config_complete_id matching requested want_config_id
     seq += 1;
     out.push(uint8ToBase64(encodeFromRadioConfigComplete(seq, wantCfgId >>> 0)));
 
     // 7. Replay cached chat history (deduplicated per client)
-    if (!isStage1) {
-      for (const m of this.chatMessages.slice(-250)) {
-        const pid = m.id >>> 0;
-        if (!pid || delivered.has(pid)) continue;
-        delivered.add(pid);
-        const fromNum = nodeIdToNum(m.from) || (m.outgoing ? myNum : 0);
-        if ((skipWebSent || sameRadio) && (m.outgoing || fromNum === myNum)) {
-          continue;
-        }
-        if (!fromNum) continue;
-        const toNum = m.to === "^all" ? 0xffffffff : (nodeIdToNum(m.to) || 0xffffffff);
-        seq += 1;
-        out.push(
-          uint8ToBase64(
-            encodeFromRadioChatPacket(seq, {
-              id: pid,
-              fromNum,
-              toNum,
-              channel: m.channel || 0,
-              text: m.text,
-              ts: m.ts,
-            })
-          )
-        );
+    const hadConfigDone = Boolean(sameRadio && prev!.configDone);
+    for (const m of this.chatMessages.slice(-250)) {
+      const pid = m.id >>> 0;
+      if (!pid || delivered.has(pid)) continue;
+      delivered.add(pid);
+      const fromNum = nodeIdToNum(m.from) || (m.outgoing ? myNum : 0);
+      if (hadConfigDone && (m.outgoing || fromNum === myNum)) {
+        continue;
       }
+      if (!fromNum) continue;
+      const toNum = m.to === "^all" ? 0xffffffff : (nodeIdToNum(m.to) || 0xffffffff);
+      seq += 1;
+      out.push(
+        uint8ToBase64(
+          encodeFromRadioChatPacket(seq, {
+            id: pid,
+            fromNum,
+            toNum,
+            channel: m.channel || 0,
+            text: m.text,
+            ts: m.ts,
+            replyId: m.replyId,
+          })
+        )
+      );
     }
 
-    this.webClients.set(cid, {
+    this.tcpRelayClients.set(cid, {
       radioKey: rKey,
       seq,
-      configDone: !isStage1,
-      hasOpfs: skipWebSent,
+      configDone: true,
       deliveredChatIds: delivered,
       lastSeenMs: Date.now(),
     });
-    this.pruneStaleWebClients(cid);
+    this.pruneStaleTcpClients(cid);
 
-    return {
-      framesBase64: out,
-      replaceQueue: !(sameRadio && isStage2),
-    };
+    return out;
   }
 
-  private async handleMeshWebToRadio(
-    reqId: number,
-    cid: string,
-    hasOpfs: boolean,
-    rawBody: Uint8Array
-  ): Promise<void> {
+  private async handleTcpToRadio(reqId: number, cid: string, rawBody: Uint8Array): Promise<void> {
     try {
-      const existingClient = this.webClients.get(cid);
+      const existingClient = this.tcpRelayClients.get(cid);
       if (existingClient) {
         existingClient.lastSeenMs = Date.now();
       }
-      this.pruneStaleWebClients(cid);
+      this.pruneStaleTcpClients(cid);
       const tr = decodeToRadio(rawBody);
 
-      // A. @meshtastic/web want_config_id handshake -> serve full authentic config + nodes + chats immediately!
+      // A. :4403 TCP client want_config_id handshake -> serve cached config + nodes + chats from RAM
       if (tr.wantConfigId !== undefined) {
-        // Wait briefly (up to 1.1s) if radio is actively mid-handshake and myNodeNum hasn't arrived yet!
         if (this.connecting && !this.myNodeNum) {
           for (let w = 0; w < 11 && this.connecting && !this.myNodeNum; w++) {
             await new Promise((r) => setTimeout(r, 100));
           }
         }
-        const burst = this.buildMeshWebConfigBurst(cid, tr.wantConfigId, hasOpfs);
-        this.appendLog("WEB-CACHE", `Served ${burst.framesBase64.length} frames to ${cid} (want_config_id=${tr.wantConfigId})`);
-        await MeshMapsSweep.ackMeshWebToRadio({
+        const framesBase64 = this.buildTcpConfigBurst(cid, tr.wantConfigId);
+        this.appendLog("TCP-RELAY", `Served ${framesBase64.length} frames to ${cid} (want_config_id=${tr.wantConfigId})`);
+        await MeshMapsSweep.ackTcpToRadio({
           reqId,
           cid,
-          replaceQueue: burst.replaceQueue,
-          framesBase64: burst.framesBase64,
+          framesBase64,
         });
-        // If connected over BLE and we didn't have full hardware configs cached yet, request fresh ones from radio too
         if (this.connected && this.rawCfg.configs.size < 4) {
           void this.sendRawToRadio(encodeToRadioWantConfig(NODELESS_CONFIG_ID)).then(() => this.drainFromRadio());
         }
         return;
       }
 
-      // B. @meshtastic/web HTTP heartbeat -> reply with RAM-only QueueStatus (zero extra BLE airtime)
+      // B. :4403 TCP heartbeat -> reply with RAM-only QueueStatus (zero extra BLE airtime)
       if (tr.heartbeat) {
-        const cState = this.webClients.get(cid);
+        const cState = this.tcpRelayClients.get(cid);
         const frames: string[] = [];
         if (cState && cState.configDone) {
           cState.seq += 1;
           frames.push(uint8ToBase64(encodeFromRadioQueueStatus(cState.seq)));
         }
-        await MeshMapsSweep.ackMeshWebToRadio({
+        await MeshMapsSweep.ackTcpToRadio({
           reqId,
           cid,
-          replaceQueue: false,
           framesBase64: frames,
         });
         return;
       }
 
       if (tr.disconnect) {
-        this.webClients.delete(cid);
-        await MeshMapsSweep.ackMeshWebToRadio({
+        this.tcpRelayClients.delete(cid);
+        await MeshMapsSweep.ackTcpToRadio({
           reqId,
           cid,
-          replaceQueue: true,
           framesBase64: [],
         });
         return;
       }
 
-      // Ack HTTP PUT immediately so @meshtastic/web UI stays snappy while BLE GATT transmits
-      await MeshMapsSweep.ackMeshWebToRadio({
+      await MeshMapsSweep.ackTcpToRadio({
         reqId,
         cid,
-        replaceQueue: false,
         framesBase64: [],
       });
 
-      // C. Real outbound MeshPacket (Settings ADMIN_APP read/save, Channel edit, Reboot, or Chat TX!)
+      // C. Real outbound MeshPacket from :4403 client
       if (tr.packet) {
         if (tr.packet.text && tr.packet.text.includes("__MM_PTEST__")) {
           return;
@@ -1854,10 +2398,12 @@ export class StandaloneRadioManager {
             const isBcast = destNum === 0xffffffff;
             const chIdx = tr.packet.channel || 0;
             const pid = (tr.packet.id || Math.floor(Math.random() * 1e9)) >>> 0;
-            for (const st of this.webClients.values()) {
+            for (const st of this.tcpRelayClients.values()) {
               st.deliveredChatIds.add(pid);
             }
             if (!this.chatMessages.some((m) => m.id === pid)) {
+              const replyId = tr.packet.replyId && tr.packet.replyId > 0 ? (tr.packet.replyId >>> 0) : undefined;
+              this.recordSentPacketId(pid);
               this.chatMessages.push({
                 id: pid,
                 from: me?.id || numToNodeId(myNum),
@@ -1868,9 +2414,12 @@ export class StandaloneRadioManager {
                 threadKey: isBcast ? `ch:${chIdx}` : `dm:${numToNodeId(destNum).toLowerCase()}`,
                 text: txt,
                 ts: Math.floor(Date.now() / 1000),
+                ...(replyId ? { replyId } : {}),
                 outgoing: true,
                 delivery: "sent",
               });
+              this.sortAndTrimChatMessages();
+              void this.persistChatsOnlyImmediate();
               this.schedulePersist();
               this.emitChange();
             }
@@ -1881,13 +2430,12 @@ export class StandaloneRadioManager {
           if (tr.packet.portnum === PORTNUM.TRACEROUTE_APP) {
             const nowT = Math.floor(Date.now() / 1000);
             this.lastTxSec = nowT;
-            this.lastWebTraceTxSec = nowT;
+            this.lastTcpTraceTxSec = nowT;
           }
           await this.sendRawToRadio(rawBody);
-          // Poll BLE FROMRADIO aggressively after ADMIN_APP / Chat TX so config reads & ACKs return immediately
           if (this.activeType === "ble") {
             for (const waitMs of [180, 550, 1200, 2500, 4200]) {
-              setTimeout(() => {
+              this.scheduleManagedTimeout(() => {
                 if (this.connected && this.activeType === "ble") {
                   void this.drainFromRadio();
                 }
@@ -1897,10 +2445,9 @@ export class StandaloneRadioManager {
         }
       }
     } catch {
-      await MeshMapsSweep.ackMeshWebToRadio({
+      await MeshMapsSweep.ackTcpToRadio({
         reqId,
         cid,
-        replaceQueue: false,
         framesBase64: [],
       }).catch(() => {});
     }
@@ -1936,7 +2483,10 @@ export class StandaloneRadioManager {
     if (!pkt.viaMqtt) {
       sender.lastHeard = Math.max(sender.lastHeard, pkt.rxTime || nowSec);
     }
-    if (typeof pkt.rxSnr === "number") sender.snr = pkt.rxSnr;
+    if (typeof pkt.rxSnr === "number" && Number.isFinite(pkt.rxSnr)) sender.snr = pkt.rxSnr;
+    if (typeof pkt.rxRssi === "number" && Number.isFinite(pkt.rxRssi) && pkt.rxRssi !== 0) {
+      sender.rssi = pkt.rxRssi;
+    }
     if (pkt.hopStart !== undefined && pkt.hopLimit !== undefined && pkt.hopStart >= pkt.hopLimit) {
       sender.hopsAway = pkt.hopStart - pkt.hopLimit;
     }
@@ -1987,11 +2537,20 @@ export class StandaloneRadioManager {
       if (pkt.user.shortName) sender.shortName = pkt.user.shortName;
       if (pkt.user.longName) sender.name = pkt.user.longName;
       if (pkt.user.role) sender.role = pkt.user.role;
+      if (pkt.user.hwModel && (pkt.user.hwModel !== "Meshtastic" || !sender.hwModel)) {
+        sender.hwModel = pkt.user.hwModel;
+      }
+      if (pkt.user.publicKey) sender.publicKey = pkt.user.publicKey;
+      if (pkt.user.isLicensed !== undefined) sender.isLicensed = pkt.user.isLicensed;
+      if (pkt.user.isUnmessagable !== undefined) sender.isUnmessagable = pkt.user.isUnmessagable;
     }
 
     if (pkt.position) {
       if (pkt.position.satsInView !== undefined) {
         sender.satsInView = pkt.position.satsInView;
+      }
+      if (typeof pkt.position.precisionBits === "number" && pkt.position.precisionBits > 0) {
+        sender.precisionBits = pkt.position.precisionBits;
       }
       if (validCoord(pkt.position.lat, pkt.position.lon)) {
         sender.lat = pkt.position.lat!;
@@ -2043,7 +2602,48 @@ export class StandaloneRadioManager {
       this.recordNodePowerSample(sender, pkt.rxTime || nowSec);
     }
 
+    if (pkt.environmentMetrics) {
+      const em = pkt.environmentMetrics;
+      const nextEm: EnvironmentMetricsRecord = {
+        ...(sender.environmentMetrics || {}),
+        ts: clampMeshTs(pkt.rxTime, nowSec),
+      };
+      if (typeof em.temperature === "number" && Number.isFinite(em.temperature)) {
+        nextEm.temperature = Math.round(em.temperature * 100) / 100;
+      }
+      if (typeof em.relativeHumidity === "number" && Number.isFinite(em.relativeHumidity)) {
+        nextEm.relativeHumidity = Math.round(em.relativeHumidity * 100) / 100;
+      }
+      if (typeof em.barometricPressure === "number" && Number.isFinite(em.barometricPressure)) {
+        nextEm.barometricPressure = Math.round(em.barometricPressure * 100) / 100;
+      }
+      if (typeof em.gasResistance === "number" && Number.isFinite(em.gasResistance)) {
+        nextEm.gasResistance = Math.round(em.gasResistance * 100) / 100;
+      }
+      if (typeof em.voltage === "number" && Number.isFinite(em.voltage)) {
+        nextEm.voltage = Math.round(em.voltage * 1000) / 1000;
+      }
+      if (typeof em.current === "number" && Number.isFinite(em.current)) {
+        nextEm.current = Math.round(em.current * 100) / 100;
+      }
+      if (typeof em.iaq === "number" && Number.isFinite(em.iaq)) {
+        nextEm.iaq = Math.round(em.iaq);
+      }
+      if (typeof em.lux === "number" && Number.isFinite(em.lux)) {
+        nextEm.lux = Math.round(em.lux * 100) / 100;
+      }
+      if (typeof em.windSpeed === "number" && Number.isFinite(em.windSpeed)) {
+        nextEm.windSpeed = Math.round(em.windSpeed * 100) / 100;
+      }
+      if (typeof em.windDirection === "number" && Number.isFinite(em.windDirection)) {
+        nextEm.windDirection = Math.round(em.windDirection);
+      }
+      sender.environmentMetrics = nextEm;
+    }
+
     this.scheduleForegroundBannerSync();
+
+    let chatMutated = false;
 
     if (pkt.portnum === PORTNUM.TEXT_MESSAGE_APP && pkt.text) {
       const isBroadcast = pkt.to === 0xffffffff;
@@ -2055,6 +2655,7 @@ export class StandaloneRadioManager {
         : sender.id.toLowerCase();
       const chIdx = pkt.channel || 0;
       const threadKey = isBroadcast ? `ch:${chIdx}` : `dm:${peerId}`;
+      const replyId = pkt.replyId && pkt.replyId > 0 ? (pkt.replyId >>> 0) : undefined;
 
       const msg: ChatMessage = {
         id: pkt.id || Math.floor(Math.random() * 1e9),
@@ -2065,19 +2666,20 @@ export class StandaloneRadioManager {
         channel: chIdx,
         threadKey,
         text: pkt.text,
-        ts: pkt.rxTime || nowSec,
+        ts: clampMeshTs(pkt.rxTime, nowSec),
+        ...(replyId ? { replyId } : {}),
         outgoing: isFromMe,
         delivery: isFromMe ? "ack" : undefined,
       };
+      if (isFromMe) this.recordSentPacketId(msg.id);
       if (!this.chatMessages.some((m) => m.id === msg.id && m.from === msg.from)) {
         this.chatMessages.push(msg);
-        if (this.chatMessages.length > 500) {
-          this.chatMessages.splice(0, this.chatMessages.length - 500);
-        }
+        this.sortAndTrimChatMessages();
+        chatMutated = true;
         this.appendLog("CHAT-LOG", `${sender.shortName} (${sender.id}) -> ${isBroadcast ? `Ch ${chIdx}` : peerId}: ${pkt.text}`);
         if (!isFromMe) {
-          const mwActive = !document.hidden && Boolean(document.getElementById("mmFrameMeshWeb")?.classList.contains("active"));
-          if (!mwActive) {
+          const chatActive = !document.hidden && Boolean(document.getElementById("mmFrameChat")?.classList.contains("active"));
+          if (!chatActive) {
             void MeshMapsSweep.notifyChat({
               title: isBroadcast
                 ? `${sender.shortName} on Ch ${chIdx}`
@@ -2089,10 +2691,122 @@ export class StandaloneRadioManager {
       }
     }
 
+    if (pkt.portnum === PORTNUM.STORE_FORWARD_APP && pkt.storeForward?.text) {
+      const sfText = pkt.storeForward.text;
+      // StoreAndForward.RequestResponse: ROUTER_TEXT_DIRECT = 8, ROUTER_TEXT_BROADCAST = 9
+      const isBroadcast = pkt.to === 0xffffffff || pkt.storeForward.rr === 9;
+      const isFromMe = pkt.from === this.myNodeNum;
+      const toNum = isBroadcast ? 0xffffffff : ((pkt.to && pkt.to > 0 ? pkt.to : this.myNodeNum) || 0xffffffff);
+      const toId = isBroadcast ? "^all" : numToNodeId(toNum).toLowerCase();
+      const peerId = isBroadcast ? "^all" : (isFromMe ? toId : sender.id.toLowerCase());
+      const chIdx = pkt.channel || 0;
+      const threadKey = isBroadcast ? `ch:${chIdx}` : `dm:${peerId}`;
+      const msgTs = clampMeshTs(pkt.rxTime, nowSec);
+      const msgId = (pkt.id || Math.floor(Math.random() * 1e9)) >>> 0;
+      const replyId = pkt.replyId && pkt.replyId > 0 ? (pkt.replyId >>> 0) : undefined;
+      if (isFromMe) this.recordSentPacketId(msgId);
+
+      const msg: ChatMessage = {
+        id: msgId,
+        from: sender.id,
+        fromName: sender.name,
+        fromShort: sender.shortName,
+        to: toId,
+        channel: chIdx,
+        threadKey,
+        text: sfText,
+        ts: msgTs,
+        ...(replyId ? { replyId } : {}),
+        outgoing: isFromMe,
+        delivery: isFromMe ? "ack" : undefined,
+      };
+      const isDup = this.chatMessages.some(
+        (m) =>
+          (m.id === msg.id && m.from === msg.from) ||
+          (m.from === msg.from &&
+            m.to === msg.to &&
+            m.channel === msg.channel &&
+            m.text === msg.text &&
+            Math.abs((m.ts || 0) - msgTs) <= 180)
+      );
+      if (!isDup) {
+        this.chatMessages.push(msg);
+        this.sortAndTrimChatMessages();
+        chatMutated = true;
+        this.appendLog(
+          "S&F-HISTORY",
+          `Recovered ${isBroadcast ? `Ch ${chIdx}` : peerId} message from ${sender.shortName} (${sender.id}): ${sfText.slice(0, 60)}`
+        );
+        if (this.tcpRelayClients.size > 0) {
+          const synRaw = encodeFromRadioChatPacket(1, {
+            id: msgId,
+            fromNum: pkt.from >>> 0,
+            toNum: toNum >>> 0,
+            channel: chIdx,
+            text: sfText,
+            ts: msgTs,
+            replyId,
+          });
+          for (const [cid, cState] of this.tcpRelayClients.entries()) {
+            if (cState.deliveredChatIds.has(msgId)) continue;
+            if (cState.deliveredChatIds.size >= 600) {
+              const first = cState.deliveredChatIds.values().next().value;
+              if (first !== undefined) cState.deliveredChatIds.delete(first);
+            }
+            cState.deliveredChatIds.add(msgId);
+            cState.seq += 1;
+            const stamped = rewriteFromRadioSeq(synRaw, cState.seq);
+            void MeshMapsSweep.pushTcpFromRadio({
+              cid,
+              framesBase64: [uint8ToBase64(stamped)],
+            }).catch(() => {});
+          }
+        }
+      }
+    }
+
+    if (pkt.portnum === PORTNUM.ADMIN_APP && pkt.adminMessage) {
+      const adm = pkt.adminMessage;
+      if (adm.sessionPasskey && adm.sessionPasskey.byteLength > 0) {
+        this.sessionPasskey = new Uint8Array(adm.sessionPasskey);
+      }
+      if (adm.cannedMessages !== undefined) {
+        this.cannedMessagesText = adm.cannedMessages;
+      }
+      if (adm.metadata) {
+        this.deviceMetadata = adm.metadata;
+      }
+      if (adm.metadataFromRadioBytes) {
+        this.rawCfg.metadata = adm.metadataFromRadioBytes;
+      }
+      if (adm.configSubTag && adm.configFromRadioBytes) {
+        this.rawCfg.configs.set(adm.configSubTag, adm.configFromRadioBytes);
+      }
+      if (adm.moduleSubTag && adm.moduleFromRadioBytes) {
+        this.rawCfg.modules.set(adm.moduleSubTag, adm.moduleFromRadioBytes);
+      }
+      if (adm.channel) {
+        this.channels.set(adm.channel.index, {
+          index: adm.channel.index,
+          name: adm.channel.name,
+          role: adm.channel.role,
+        });
+        this.rawCfg.channels.set(adm.channel.index, encodeFromRadioChannelDetail(1, adm.channel));
+      }
+      if (adm.owner && this.myNodeNum) {
+        const own = this.nodes.get(this.myNodeNum);
+        if (own) {
+          if (adm.owner.longName) own.name = adm.owner.longName;
+          if (adm.owner.shortName) own.shortName = adm.owner.shortName;
+        }
+      }
+    }
+
     if (pkt.portnum === PORTNUM.ROUTING_APP && pkt.requestId) {
       const matched = this.chatMessages.find((m) => m.outgoing && m.id === pkt.requestId);
       if (matched) {
         matched.delivery = (pkt.routingError ?? 0) === 0 ? "ack" : "nak";
+        chatMutated = true;
       }
       // If radio firmware rate-limited or duty-limited an outbound traceroute probe, re-queue cleanly instead of failing!
       if (this.currentProbe && this.currentProbe.reqId === pkt.requestId && (pkt.routingError ?? 0) !== 0) {
@@ -2131,7 +2845,12 @@ export class StandaloneRadioManager {
       this.handleTracerouteResponse(pkt.from, pkt.to, pkt.requestId, pkt.rxSnr, pkt.routeDiscovery, nowSec);
     }
 
-    this.schedulePersist();
+    if (chatMutated) {
+      void this.persistChatsOnlyImmediate();
+      this.schedulePersist();
+    } else {
+      this.schedulePersist();
+    }
     this.emitChange();
   }
 
@@ -2539,12 +3258,38 @@ export class StandaloneRadioManager {
     });
   }
 
+  public getActiveSweepPreview(): SweepSummary | null {
+    if (!this.activeSweepAcc || this.activeSweepAcc.okSet.size <= 0) return null;
+    const originNode = this.myNodeNum ? this.nodes.get(this.myNodeNum) : undefined;
+    const kings = Array.from(this.nodes.values())
+      .filter((n) => n.isKing)
+      .map((n) => n.id);
+    const probed = Math.max(this.activeSweepAcc.probedSet.size, this.activeSweepAcc.okSet.size);
+    return {
+      id: this.activeSweepAcc.id,
+      startedAt: this.activeSweepAcc.startedAt,
+      endedAt: Math.floor(Date.now() / 1000),
+      originId: originNode?.id || (this.myNodeNum ? numToNodeId(this.myNodeNum) : ""),
+      originName: originNode?.name || this.activeName || "Mobile Radio",
+      viaRadio: this.activeName || this.activeAddr,
+      mode: this.autoMode,
+      totalProbed: probed,
+      totalTargets: Math.max(this.autoTotal || 0, probed),
+      tracedOk: this.activeSweepAcc.okSet.size,
+      failedCount: this.activeSweepAcc.failSet.size,
+      kingNodes: kings,
+      traceIds: [...this.activeSweepAcc.traceIds],
+      completionState: "in_progress",
+    };
+  }
+
   private finishActiveSweep(): void {
     if (this.activeSweepAcc && this.activeSweepAcc.okSet.size > 0) {
       const originNode = this.myNodeNum ? this.nodes.get(this.myNodeNum) : undefined;
       const kings = Array.from(this.nodes.values())
         .filter((n) => n.isKing)
         .map((n) => n.id);
+      const probed = Math.max(this.activeSweepAcc.probedSet.size, this.activeSweepAcc.okSet.size);
       this.sweepHistory.push({
         id: this.activeSweepAcc.id,
         startedAt: this.activeSweepAcc.startedAt,
@@ -2553,11 +3298,13 @@ export class StandaloneRadioManager {
         originName: originNode?.name || this.activeName || "Mobile Radio",
         viaRadio: this.activeName || this.activeAddr,
         mode: this.autoMode,
-        totalProbed: this.activeSweepAcc.probedSet.size,
+        totalProbed: probed,
+        totalTargets: Math.max(this.autoTotal || 0, probed),
         tracedOk: this.activeSweepAcc.okSet.size,
         failedCount: this.activeSweepAcc.failSet.size,
         kingNodes: kings,
-        traceIds: this.activeSweepAcc.traceIds,
+        traceIds: [...this.activeSweepAcc.traceIds],
+        completionState: "completed",
       });
       this.schedulePersist();
     }
@@ -2821,7 +3568,7 @@ export class StandaloneRadioManager {
       const txBytes = encodeTraceroutePacket(0, target.destNum, pktId, 7);
       await this.sendRawToRadio(txBytes);
       if (this.activeType === "ble") {
-        setTimeout(() => {
+        this.scheduleManagedTimeout(() => {
           if (this.connected && this.activeType === "ble") void this.drainFromRadio();
         }, 450);
       }
@@ -2865,26 +3612,63 @@ export class StandaloneRadioManager {
     }
   }
 
-  public async sendChatMessage(text: string, channel = 0, destId = "^all"): Promise<boolean> {
+  public async sendChatMessage(text: string, channel = 0, destId = "^all", replyId?: number): Promise<boolean> {
     if (!this.connected || !text.trim()) return false;
+    const trimmed = text.trim();
     const normDest = destId.trim().toLowerCase();
     const isBroadcast = !normDest || normDest === "^all" || normDest === "all";
     const destNum = isBroadcast ? 0xffffffff : (nodeIdToNum(normDest) ?? 0xffffffff);
-    const pktId = ((Math.random() * 0x7fffffff) | 0) + 1000;
+    const pktId = (((Math.random() * 0x7fffffff) | 0) + 1000) >>> 0;
     const chIdx = isBroadcast ? Math.max(0, channel) : 0;
     const threadKey = isBroadcast ? `ch:${chIdx}` : `dm:${numToNodeId(destNum).toLowerCase()}`;
+    const normReplyId = replyId && Number.isFinite(replyId) && replyId > 0 ? (replyId >>> 0) : undefined;
 
-    const bytes = encodeTextMessagePacket(0, destNum, chIdx, text.trim(), pktId, 7);
+    if (normReplyId) {
+      const localId = this.myNodeNum ? numToNodeId(this.myNodeNum).toLowerCase() : "";
+      if (this.sentPacketIds.has(normReplyId)) {
+        throw new Error("Cannot reply to your own message");
+      }
+      const matchChat = (m: unknown): boolean => {
+        if (!m || typeof m !== "object") return false;
+        const r = m as Record<string, unknown>;
+        const mid = Number(r.id ?? 0) >>> 0;
+        const mpid = Number(r.packetId ?? 0) >>> 0;
+        return (mid === normReplyId || mpid === normReplyId) && isSelfMessage(r, localId, this.myNodeNum);
+      };
+      if (this.chatMessages.some(matchChat)) {
+        throw new Error("Cannot reply to your own message");
+      }
+      const savedEntry = this.activeAddr
+        ? (this.savedRadios.get(this.activeAddr) as unknown as {
+            cachedMessages?: unknown;
+            cachedChatMessages?: unknown;
+            cachedMessagesList?: unknown;
+          } | undefined)
+        : undefined;
+      for (const candidate of [
+        savedEntry?.cachedMessages,
+        savedEntry?.cachedChatMessages,
+        savedEntry?.cachedMessagesList,
+      ]) {
+        if (Array.isArray(candidate) && candidate.some(matchChat)) {
+          throw new Error("Cannot reply to your own message");
+        }
+      }
+    }
+
+    const bytes = encodeTextMessagePacket(0, destNum, chIdx, trimmed, pktId, 7, normReplyId);
     await this.sendRawToRadio(bytes);
+    this.recordSentPacketId(pktId);
     // Drain radio shortly after write to catch immediate firmware ROUTING_APP ACK/status
-    setTimeout(() => {
+    this.scheduleManagedTimeout(() => {
       if (this.activeType === "ble") void this.drainFromRadio();
     }, 350);
-    setTimeout(() => {
+    this.scheduleManagedTimeout(() => {
       if (this.activeType === "ble") void this.drainFromRadio();
     }, 2200);
 
     const nowSec = Math.floor(Date.now() / 1000);
+    const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
     const me = this.myNodeNum ? this.nodes.get(this.myNodeNum) : undefined;
     this.chatMessages.push({
       id: pktId,
@@ -2894,11 +3678,42 @@ export class StandaloneRadioManager {
       to: isBroadcast ? "^all" : numToNodeId(destNum).toLowerCase(),
       channel: chIdx,
       threadKey,
-      text: text.trim(),
+      text: trimmed,
       ts: nowSec,
+      ...(normReplyId ? { replyId: normReplyId } : {}),
       outgoing: true,
       delivery: "sent",
     });
+    this.sortAndTrimChatMessages();
+
+    // Tee outgoing Tactical Client message into active :4403 TCP App Relay clients so connected apps stay synchronized
+    if (this.tcpRelayClients.size > 0) {
+      const synRaw = encodeFromRadioChatPacket(1, {
+        id: pktId,
+        fromNum: myNum,
+        toNum: destNum >>> 0,
+        channel: chIdx,
+        text: trimmed,
+        ts: nowSec,
+        replyId: normReplyId,
+      });
+      for (const [cid, cState] of this.tcpRelayClients.entries()) {
+        if (cState.deliveredChatIds.has(pktId)) continue;
+        if (cState.deliveredChatIds.size >= 600) {
+          const first = cState.deliveredChatIds.values().next().value;
+          if (first !== undefined) cState.deliveredChatIds.delete(first);
+        }
+        cState.deliveredChatIds.add(pktId);
+        cState.seq += 1;
+        const stamped = rewriteFromRadioSeq(synRaw, cState.seq);
+        void MeshMapsSweep.pushTcpFromRadio({
+          cid,
+          framesBase64: [uint8ToBase64(stamped)],
+        }).catch(() => {});
+      }
+    }
+
+    void this.persistChatsOnlyImmediate();
     this.schedulePersist();
     this.emitChange();
     return true;
@@ -2917,6 +3732,579 @@ export class StandaloneRadioManager {
       });
     }
     return out.length ? out : [{ index: 0, name: "LongFast (Primary)" }];
+  }
+
+  private scheduleBleDrainBurst(): void {
+    if (this.activeType !== "ble") return;
+    for (const waitMs of [180, 550, 1200, 2500]) {
+      this.scheduleManagedTimeout(() => {
+        if (this.connected && this.activeType === "ble") {
+          void this.drainFromRadio();
+        }
+      }, waitMs);
+    }
+  }
+
+  private scheduleAutoHistorySync(connGenSnap: number): void {
+    if (connGenSnap <= 0 || this.autoHistoryGen === connGenSnap) return;
+    if (this.autoHistoryTimer) {
+      clearTimeout(this.autoHistoryTimer);
+      this.pendingTimers.delete(this.autoHistoryTimer);
+      this.autoHistoryTimer = null;
+    }
+    const addrSnap = this.activeAddr;
+    this.autoHistoryTimer = this.scheduleManagedTimeout(() => {
+      this.autoHistoryTimer = null;
+      if (this.connGen !== connGenSnap || !this.connected || !this.activeAddr) return;
+      if (this.myNodeNum <= 0) {
+        // Wait for myNodeNum / configCompleteId to settle before triggering S&F sync
+        this.scheduleManagedTimeout(() => {
+          if (this.connGen !== connGenSnap || !this.connected || this.myNodeNum <= 0 || !this.activeAddr) return;
+          if (this.autoHistoryGen === connGenSnap) return;
+          const nowMs = Date.now();
+          const prevAt = this.lastAutoHistoryAtByAddr.get(this.activeAddr) || 0;
+          if (nowMs - prevAt < 60000) {
+            this.autoHistoryGen = connGenSnap;
+            return;
+          }
+          this.autoHistoryGen = connGenSnap;
+          this.lastAutoHistoryAtByAddr.set(this.activeAddr, nowMs);
+          void this.requestRadioHistory(1440, 100);
+        }, 2000);
+        return;
+      }
+      const nowMs = Date.now();
+      const prevAt = this.lastAutoHistoryAtByAddr.get(addrSnap || this.activeAddr) || 0;
+      if (nowMs - prevAt < 60000) {
+        this.autoHistoryGen = connGenSnap;
+        return;
+      }
+      this.autoHistoryGen = connGenSnap;
+      this.lastAutoHistoryAtByAddr.set(addrSnap || this.activeAddr, nowMs);
+      void this.requestRadioHistory(1440, 100);
+    }, 2500);
+  }
+
+  private scheduleHistoryDrainWaves(): void {
+    if (this.activeType !== "ble") return;
+    const genSnap = this.connGen;
+    const addrSnap = this.activeAddr;
+    for (const waitMs of [1500, 4000, 8000, 15000, 25000, 35000]) {
+      this.scheduleManagedTimeout(() => {
+        if (this.connGen === genSnap && this.connected && this.activeType === "ble" && this.activeAddr === addrSnap) {
+          void this.drainFromRadio();
+        }
+      }, waitMs);
+    }
+  }
+
+  public async requestRadioHistory(windowMin = 1440, maxMessages = 100): Promise<boolean> {
+    if (!this.connected || !this.activeAddr) return false;
+    const fromNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const packetId = ((Math.random() * 0x7fffffff) | 0) + 1000;
+    const reqBytes = encodeStoreForwardHistoryRequest(fromNum, packetId, windowMin, maxMessages);
+    await this.sendRawToRadio(reqBytes);
+    this.appendLog("HISTORY", `Requested Store & Forward history (${windowMin}m, max ${maxMessages})`);
+    this.scheduleBleDrainBurst();
+    this.scheduleHistoryDrainWaves();
+    return true;
+  }
+
+  private async ensureSessionPasskey(timeoutMs = 1500): Promise<Uint8Array | undefined> {
+    if (this.sessionPasskey && this.sessionPasskey.byteLength > 0) {
+      return this.sessionPasskey;
+    }
+    if (!this.connected || !this.activeAddr) return undefined;
+    const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const pktId = (((Math.random() * 0x7fffffff) | 0) + 1000) >>> 0;
+    const reqAdmin = encodeAdminGetConfigRequest(CONFIG_TYPE.SESSIONKEY_CONFIG);
+    const txBytes = encodeAdminPacket(myNum, myNum, pktId, reqAdmin, true);
+    try {
+      await this.sendRawToRadio(txBytes);
+    } catch {
+      return this.sessionPasskey ?? undefined;
+    }
+    const deadline = Date.now() + Math.max(200, timeoutMs);
+    let step = 0;
+    while (Date.now() < deadline) {
+      if (this.sessionPasskey && this.sessionPasskey.byteLength > 0) {
+        return this.sessionPasskey;
+      }
+      if (!this.connected) break;
+      if (this.activeType === "ble" && step % 2 === 0) {
+        await this.drainFromRadio();
+        if (this.sessionPasskey && this.sessionPasskey.byteLength > 0) {
+          return this.sessionPasskey;
+        }
+      }
+      step += 1;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return this.sessionPasskey ?? undefined;
+  }
+
+  public async rebootNode(): Promise<boolean> {
+    if (!this.connected || !this.activeAddr) return false;
+    const passkey = await this.ensureSessionPasskey();
+    const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const pktId = ((Math.random() * 0x7fffffff) | 0) + 1000;
+    const adminBytes = encodeAdminReboot(2, passkey);
+    const txBytes = encodeAdminPacket(myNum, myNum, pktId, adminBytes, true);
+    await this.sendRawToRadio(txBytes);
+    this.sessionPasskey = null;
+    this.appendLog("ADMIN", "Sent node reboot");
+    if (this.activeType === "ble") {
+      this.scheduleManagedTimeout(() => {
+        if (this.connected && this.activeType === "ble") {
+          void this.drainFromRadio();
+        }
+      }, 250);
+    }
+    return true;
+  }
+
+  public async requestTelemetry(destId: string): Promise<boolean> {
+    if (!this.connected || !this.activeAddr) return false;
+    const destNum = nodeIdToNum(destId);
+    if (!destNum || destNum === 0xffffffff) return false;
+    const fromNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const pktId = ((Math.random() * 0x7fffffff) | 0) + 1000;
+    const targetNode = this.nodes.get(destNum);
+    const hopLimit = typeof targetNode?.hopsAway === "number" ? Math.min(7, Math.max(3, targetNode.hopsAway + 2)) : 5;
+    const txBytes = encodeTelemetryRequestPacket(fromNum, destNum, pktId, hopLimit);
+    await this.sendRawToRadio(txBytes);
+    this.appendLog("TELEMETRY", `Requested device metrics from ${targetNode?.shortName || numToNodeId(destNum)}`);
+    this.scheduleBleDrainBurst();
+    return true;
+  }
+
+  public getChannelDetails(): ChannelDetailRecord[] {
+    const out: ChannelDetailRecord[] = [];
+    for (let idx = 0; idx < 8; idx++) {
+      const raw = this.rawCfg.channels.get(idx);
+      if (raw) {
+        const dec = decodeChannelDetail(raw, true);
+        dec.index = idx;
+        out.push(dec);
+      } else {
+        const basic = this.channels.get(idx);
+        out.push({
+          index: idx,
+          role: basic?.role ?? (idx === 0 ? 1 : 0),
+          name: basic?.name ?? "",
+          pskBase64: idx === 0 ? "AQ==" : "",
+          uplinkEnabled: false,
+          downlinkEnabled: false,
+          positionPrecision: idx === 0 ? 32 : 0,
+          isMuted: false,
+          moduleSettings: {
+            positionPrecision: idx === 0 ? 32 : 0,
+            isMuted: false,
+          },
+        });
+      }
+    }
+    return out;
+  }
+
+  public async saveChannelConfig(ch: ChannelDetailRecord): Promise<boolean> {
+    if (!this.connected || !this.activeAddr) return false;
+    const passkey = await this.ensureSessionPasskey();
+    const idx = Math.max(0, Math.min(7, Math.round(ch.index)));
+    const normCh: ChannelDetailRecord = { ...ch, index: idx };
+    const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const pktId = ((Math.random() * 0x7fffffff) | 0) + 1000;
+    const existingRaw = this.rawCfg.channels.get(idx);
+    const adminBytes = encodeAdminSetChannel(normCh, existingRaw, passkey);
+    const txBytes = encodeAdminPacket(myNum, myNum, pktId, adminBytes, true);
+    await this.sendRawToRadio(txBytes);
+
+    this.channels.set(idx, { index: idx, name: normCh.name, role: normCh.role });
+    this.rawCfg.channels.set(idx, encodeFromRadioChannelDetail(1, normCh, existingRaw));
+    this.appendLog("ADMIN", `Saved channel #${idx} (${normCh.name || (idx === 0 ? "LongFast" : "Unnamed")}, role=${normCh.role})`);
+    this.scheduleBleDrainBurst();
+    this.schedulePersist();
+    this.emitChange();
+    return true;
+  }
+
+  public getConfigSnapshot(): RadioConfigSnapshot {
+    const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const ownNode = myNum ? this.nodes.get(myNum) : undefined;
+    const snap = decodeRadioConfigSnapshot({
+      deviceBytes: this.rawCfg.configs.get(1),
+      positionBytes: this.rawCfg.configs.get(2),
+      powerBytes: this.rawCfg.configs.get(3),
+      networkBytes: this.rawCfg.configs.get(4),
+      displayBytes: this.rawCfg.configs.get(5),
+      loraBytes: this.rawCfg.configs.get(6),
+      bluetoothBytes: this.rawCfg.configs.get(7),
+      securityBytes: this.rawCfg.configs.get(8),
+      mqttBytes: this.rawCfg.modules.get(1),
+      serialBytes: this.rawCfg.modules.get(2),
+      externalNotificationBytes: this.rawCfg.modules.get(3),
+      storeForwardBytes: this.rawCfg.modules.get(4),
+      rangeTestBytes: this.rawCfg.modules.get(5),
+      telemetryBytes: this.rawCfg.modules.get(6),
+      cannedMessageBytes: this.rawCfg.modules.get(7),
+      audioBytes: this.rawCfg.modules.get(8),
+      remoteHardwareBytes: this.rawCfg.modules.get(9),
+      neighborInfoBytes: this.rawCfg.modules.get(10),
+      ambientLightingBytes: this.rawCfg.modules.get(11),
+      detectionSensorBytes: this.rawCfg.modules.get(12),
+      paxcounterBytes: this.rawCfg.modules.get(13),
+      cannedMessagesText: this.cannedMessagesText || undefined,
+      metadataBytes: this.rawCfg.metadata,
+      ownNodeBytes: myNum ? this.rawCfg.nodes.get(myNum) : undefined,
+      fallbackUser: {
+        longName: ownNode?.name || this.activeName || "",
+        shortName: ownNode?.shortName || "",
+      },
+    });
+    if (!snap.metadata && this.deviceMetadata) {
+      snap.metadata = { ...this.deviceMetadata };
+    }
+    return snap;
+  }
+
+  public async refreshConfigSnapshot(): Promise<boolean> {
+    if (!this.connected || !this.activeAddr) return false;
+    const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const nextId = () => (((Math.random() * 0x7fffffff) | 0) + 1000) >>> 0;
+    const pause = () => new Promise<void>((r) => setTimeout(r, 35));
+    const reqs: Uint8Array[] = [
+      encodeAdminGetDeviceMetadataRequest(),
+      encodeAdminGetCannedMessagesRequest(),
+    ];
+    for (let ct = 0; ct <= 8; ct++) {
+      reqs.push(encodeAdminGetConfigRequest(ct));
+    }
+    for (let mt = 0; mt <= 12; mt++) {
+      reqs.push(encodeAdminGetModuleConfigRequest(mt));
+    }
+    for (const payload of reqs) {
+      const tx = encodeAdminPacket(myNum, myNum, nextId(), payload, true);
+      await this.sendRawToRadio(tx);
+      await pause();
+    }
+    this.appendLog("ADMIN", "Requested full radio/module config, metadata & canned messages refresh");
+    this.scheduleBleDrainBurst();
+    return true;
+  }
+
+  public async saveRadioConfigBatch(
+    patch: Partial<RadioConfigSnapshot> & { rebootAfter?: boolean }
+  ): Promise<boolean> {
+    if (!this.connected || !this.activeAddr) return false;
+    const passkey = await this.ensureSessionPasskey();
+    const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const myId = this.nodes.get(myNum)?.id || numToNodeId(myNum);
+    const nextId = () => ((Math.random() * 0x7fffffff) | 0) + 1000;
+    const pause = () => new Promise<void>((r) => setTimeout(r, 40));
+
+    const sendAdmin = async (adminPayload: Uint8Array) => {
+      const tx = encodeAdminPacket(myNum, myNum, nextId(), adminPayload, true);
+      await this.sendRawToRadio(tx);
+      await pause();
+    };
+
+    const changedParts: string[] = [];
+    let beganEdit = false;
+    try {
+      await sendAdmin(encodeAdminBeginEdit(passkey));
+      beganEdit = true;
+
+      if (patch.user && typeof patch.user === "object") {
+        const curSnap = this.getConfigSnapshot();
+        const longName = patch.user.longName ?? curSnap.user.longName ?? this.activeName ?? myId;
+        const shortName = (patch.user.shortName ?? curSnap.user.shortName ?? myId.slice(-4)).slice(0, 4);
+        const isLicensed = patch.user.isLicensed ?? curSnap.user.isLicensed;
+        const isUnmessagable = patch.user.isUnmessagable ?? curSnap.user.isUnmessagable;
+        await sendAdmin(
+          encodeAdminSetOwner(
+            { id: myId, longName, shortName, isLicensed, isUnmessagable },
+            this.rawCfg.nodes.get(myNum),
+            passkey
+          )
+        );
+        const own = this.nodes.get(myNum);
+        if (own) {
+          own.name = longName;
+          own.shortName = shortName;
+        }
+        if (longName) this.activeName = longName;
+        changedParts.push("user");
+      }
+
+      const configSections: Array<[keyof RadioConfigSnapshot, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8]> = [
+        ["device", 1],
+        ["position", 2],
+        ["power", 3],
+        ["network", 4],
+        ["display", 5],
+        ["lora", 6],
+        ["bluetooth", 7],
+        ["security", 8],
+      ];
+      for (const [secKey, subTag] of configSections) {
+        const secPatch = patch[secKey];
+        if (!secPatch || typeof secPatch !== "object") continue;
+        const { adminBytes, fromRadioBytes } = encodeAdminSetConfigAndFromRadio(
+          subTag,
+          secPatch as Record<string, unknown>,
+          this.rawCfg.configs.get(subTag),
+          1,
+          passkey
+        );
+        await sendAdmin(adminBytes);
+        this.rawCfg.configs.set(subTag, fromRadioBytes);
+        if (secKey === "device" && (secPatch as RadioConfigSnapshot["device"]).role !== undefined) {
+          const own = this.nodes.get(myNum);
+          if (own) own.role = roleEnumToName((secPatch as RadioConfigSnapshot["device"]).role);
+        }
+        changedParts.push(secKey);
+      }
+
+      const moduleSections: Array<[keyof RadioConfigSnapshot, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13]> = [
+        ["mqtt", 1],
+        ["serial", 2],
+        ["externalNotification", 3],
+        ["storeForward", 4],
+        ["rangeTest", 5],
+        ["telemetry", 6],
+        ["cannedMessage", 7],
+        ["audio", 8],
+        ["remoteHardware", 9],
+        ["neighborInfo", 10],
+        ["ambientLighting", 11],
+        ["detectionSensor", 12],
+        ["paxcounter", 13],
+      ];
+      for (const [modKey, subTag] of moduleSections) {
+        const modPatch = patch[modKey];
+        if (!modPatch || typeof modPatch !== "object") continue;
+        const { adminBytes, fromRadioBytes } = encodeAdminSetModuleConfigAndFromRadio(
+          subTag,
+          modPatch as Record<string, unknown>,
+          this.rawCfg.modules.get(subTag),
+          1,
+          passkey
+        );
+        await sendAdmin(adminBytes);
+        this.rawCfg.modules.set(subTag, fromRadioBytes);
+        if (modKey === "cannedMessage" && typeof (modPatch as RadioConfigSnapshot["cannedMessage"]).messages === "string") {
+          const cmText = String((modPatch as RadioConfigSnapshot["cannedMessage"]).messages);
+          if (new TextEncoder().encode(cmText).byteLength <= 200) {
+            await sendAdmin(encodeAdminSetCannedMessages(cmText, passkey));
+            this.cannedMessagesText = cmText;
+          }
+        }
+        changedParts.push(modKey);
+      }
+    } finally {
+      if (beganEdit) {
+        try {
+          await sendAdmin(encodeAdminCommitEdit(passkey));
+        } catch (commitErr) {
+          const errMsg = commitErr instanceof Error ? commitErr.message : String(commitErr);
+          console.warn("[MeshMaps] Admin commitEdit failed:", errMsg);
+          this.appendLog("WARN", `Admin commitEdit failed: ${errMsg}`);
+        }
+      }
+    }
+
+    if (patch.rebootAfter) {
+      await sendAdmin(encodeAdminReboot(2, passkey));
+      this.sessionPasskey = null;
+      changedParts.push("reboot");
+    }
+
+    this.appendLog("ADMIN", `Saved radio config batch (${changedParts.join(", ") || "commit"})`);
+    this.scheduleBleDrainBurst();
+    this.schedulePersist();
+    this.emitChange();
+    return true;
+  }
+
+  public async runNodeAdmin(
+    action: string,
+    params: Record<string, unknown> = {}
+  ): Promise<{ ok: boolean; error?: string; action?: string; [key: string]: unknown }> {
+    const act = String(action || "").trim();
+    if (!act) {
+      return { ok: false, error: "Admin action is required" };
+    }
+    if (!this.connected || !this.activeAddr) {
+      return { ok: false, error: "Radio not connected" };
+    }
+    const myNum = (this.myNodeNum || this.deriveFallbackNodeNumFromAddr(this.activeAddr)) >>> 0;
+    const pktId = () => (((Math.random() * 0x7fffffff) | 0) + 1000) >>> 0;
+
+    if (act === "refreshConfig") {
+      const ok = await this.refreshConfigSnapshot();
+      return ok ? { ok: true, action: act } : { ok: false, error: "Failed to refresh config" };
+    }
+
+    const passkey = await this.ensureSessionPasskey();
+    const sendAdminCmd = async (adminPayload: Uint8Array) => {
+      const tx = encodeAdminPacket(myNum, myNum, pktId(), adminPayload, true);
+      await this.sendRawToRadio(tx);
+    };
+
+    const clampSecs = (v: unknown, def = 2) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(1, Math.min(60, Math.round(n))) : def;
+    };
+
+    if (act === "reboot") {
+      const secs = clampSecs(params.secs, 2);
+      await sendAdminCmd(encodeAdminReboot(secs, passkey));
+      this.sessionPasskey = null;
+      this.appendLog("ADMIN", `Node reboot (${secs}s)`);
+      this.scheduleBleDrainBurst();
+      return { ok: true, action: act, secs };
+    }
+    if (act === "shutdown") {
+      const secs = clampSecs(params.secs, 2);
+      await sendAdminCmd(encodeAdminShutdown(secs, passkey));
+      this.sessionPasskey = null;
+      this.appendLog("ADMIN", `Node shutdown (${secs}s)`);
+      this.scheduleBleDrainBurst();
+      return { ok: true, action: act, secs };
+    }
+    if (act === "rebootOta") {
+      const secs = clampSecs(params.secs, 2);
+      await sendAdminCmd(encodeAdminRebootOta(secs, passkey));
+      this.sessionPasskey = null;
+      this.appendLog("ADMIN", `Node OTA reboot (${secs}s)`);
+      this.scheduleBleDrainBurst();
+      return { ok: true, action: act, secs };
+    }
+    if (act === "enterDfu") {
+      await sendAdminCmd(encodeAdminEnterDfu(passkey));
+      this.sessionPasskey = null;
+      this.appendLog("ADMIN", "Entered DFU mode");
+      this.scheduleBleDrainBurst();
+      return { ok: true, action: act };
+    }
+    if (act === "factoryResetConfig") {
+      await sendAdminCmd(encodeAdminFactoryResetConfig(passkey));
+      this.sessionPasskey = null;
+      this.appendLog("ADMIN", "Factory reset config requested");
+      this.scheduleBleDrainBurst();
+      return { ok: true, action: act };
+    }
+    if (act === "factoryResetDevice") {
+      await sendAdminCmd(encodeAdminFactoryResetDevice(passkey));
+      this.sessionPasskey = null;
+      this.appendLog("ADMIN", "Factory reset device requested");
+      this.scheduleBleDrainBurst();
+      return { ok: true, action: act };
+    }
+    if (act === "nodedbReset") {
+      await sendAdminCmd(encodeAdminNodeDbReset(passkey));
+      const own = this.myNodeNum ? this.nodes.get(this.myNodeNum) : undefined;
+      this.nodes.clear();
+      this.rawCfg.nodes.clear();
+      if (own && this.myNodeNum) this.nodes.set(this.myNodeNum, own);
+      this.appendLog("ADMIN", "NodeDB reset requested");
+      this.scheduleBleDrainBurst();
+      this.schedulePersist();
+      this.emitChange();
+      return { ok: true, action: act };
+    }
+    if (act === "setFixedPosition") {
+      const lat = Number(params.lat);
+      const lon = Number(params.lon);
+      const alt = params.alt !== undefined ? Number(params.alt) : 0;
+      if (!validCoord(lat, lon) || !Number.isFinite(alt)) {
+        return { ok: false, error: "Invalid latitude/longitude for fixed position" };
+      }
+      await sendAdminCmd(encodeAdminSetFixedPosition(lat, lon, alt, passkey));
+      const own = this.myNodeNum ? this.nodes.get(this.myNodeNum) : undefined;
+      if (own) {
+        own.lat = lat;
+        own.lon = lon;
+        own.alt = alt;
+      }
+      this.appendLog("ADMIN", `Set fixed position (${lat.toFixed(5)}, ${lon.toFixed(5)}, alt=${Math.round(alt)})`);
+      this.scheduleBleDrainBurst();
+      this.schedulePersist();
+      this.emitChange();
+      return { ok: true, action: act, lat, lon, alt };
+    }
+    if (act === "removeFixedPosition") {
+      await sendAdminCmd(encodeAdminRemoveFixedPosition(passkey));
+      this.appendLog("ADMIN", "Removed fixed position");
+      this.scheduleBleDrainBurst();
+      return { ok: true, action: act };
+    }
+    if (act === "setTime") {
+      const rawEpoch = params.epochSec !== undefined ? Number(params.epochSec) : Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(rawEpoch) || rawEpoch <= 0) {
+        return { ok: false, error: "Invalid epochSec" };
+      }
+      const epochSec = Math.floor(rawEpoch);
+      await sendAdminCmd(encodeAdminSetTimeOnly(epochSec, passkey));
+      this.appendLog("ADMIN", `Synced node clock (${epochSec})`);
+      this.scheduleBleDrainBurst();
+      return { ok: true, action: act, epochSec };
+    }
+    if (
+      act === "favoriteNode" ||
+      act === "unfavoriteNode" ||
+      act === "ignoreNode" ||
+      act === "unignoreNode" ||
+      act === "removeNode"
+    ) {
+      const targetNum = nodeIdToNum((params.nodeNum as number | undefined) ?? (params.nodeId as string | undefined));
+      if (!targetNum || targetNum === 0xffffffff) {
+        return { ok: false, error: "Valid target nodeId or nodeNum required" };
+      }
+      if (act === "removeNode" && targetNum === myNum) {
+        return { ok: false, error: "Cannot remove local node" };
+      }
+      const targetId = numToNodeId(targetNum).toLowerCase();
+      if (act === "favoriteNode" || act === "unfavoriteNode") {
+        const fav = act === "favoriteNode";
+        await sendAdminCmd(encodeAdminFavoriteNode(targetNum, fav, passkey));
+        const nd = this.nodes.get(targetNum);
+        if (nd) nd.isFavorite = fav;
+        this.appendLog("ADMIN", `${fav ? "Favorited" : "Unfavorited"} ${targetId}`);
+      } else if (act === "ignoreNode" || act === "unignoreNode") {
+        const ign = act === "ignoreNode";
+        await sendAdminCmd(encodeAdminIgnoreNode(targetNum, ign, passkey));
+        const nd = this.nodes.get(targetNum);
+        if (nd) nd.isIgnored = ign;
+        this.appendLog("ADMIN", `${ign ? "Ignored" : "Unignored"} ${targetId}`);
+      } else {
+        await sendAdminCmd(encodeAdminRemoveNode(targetNum, passkey));
+        this.nodes.delete(targetNum);
+        this.rawCfg.nodes.delete(targetNum);
+        this.appendLog("ADMIN", `Removed node ${targetId} from NodeDB`);
+      }
+      this.scheduleBleDrainBurst();
+      this.schedulePersist();
+      this.emitChange();
+      return { ok: true, action: act, nodeId: targetId };
+    }
+    if (act === "setCannedMessages") {
+      if (typeof params.messages !== "string") {
+        return { ok: false, error: "messages string is required" };
+      }
+      const byteLen = new TextEncoder().encode(params.messages).byteLength;
+      if (byteLen > 200) {
+        return { ok: false, error: "Canned messages exceed 200 UTF-8 bytes" };
+      }
+      await sendAdminCmd(encodeAdminSetCannedMessages(params.messages, passkey));
+      this.cannedMessagesText = params.messages;
+      this.appendLog("ADMIN", `Updated canned messages (${byteLen} bytes)`);
+      this.scheduleBleDrainBurst();
+      this.emitChange();
+      return { ok: true, action: act };
+    }
+
+    return { ok: false, error: `Unknown admin action: ${act}` };
   }
 
   public getAutoTracePayload(): Record<string, unknown> {
@@ -2945,11 +4333,35 @@ export class StandaloneRadioManager {
     };
   }
 
+  private sanitizePowerSamples(arr: PowerSample[]): PowerSample[] {
+    const valid = arr
+      .filter((s) => s && typeof s.ts === "number" && Number.isFinite(s.ts) && s.ts > 1500000000)
+      .map((s) => ({ ...s, ts: Math.floor(s.ts > 1e11 ? s.ts / 1000 : s.ts) }))
+      .sort((a, b) => a.ts - b.ts);
+    const dedup: PowerSample[] = [];
+    for (const s of valid) {
+      const prev = dedup[dedup.length - 1];
+      if (prev && s.ts <= prev.ts) {
+        if (typeof s.pct === "number") prev.pct = s.pct;
+        if (typeof s.v === "number") prev.v = s.v;
+        if (s.chUtil != null) prev.chUtil = s.chUtil;
+        if (s.airUtilTx != null) prev.airUtilTx = s.airUtilTx;
+        if (s.txUtil != null) prev.txUtil = s.txUtil;
+        if (s.currentMa != null) prev.currentMa = s.currentMa;
+        if (s.solarV != null) prev.solarV = s.solarV;
+        if (s.extPower) prev.extPower = true;
+      } else {
+        dedup.push(s);
+      }
+    }
+    return dedup.slice(-72);
+  }
+
   private recordNodePowerSample(node: MeshNodeRecord, rawTs: number): void {
     const idLow = (node.id || numToNodeId(node.num)).toLowerCase();
     if (!idLow) return;
     const nowSec = Math.floor(Date.now() / 1000);
-    const ts = rawTs > 1700000000 && rawTs <= nowSec + 300 ? rawTs : nowSec;
+    let ts = rawTs > 1700000000 && rawTs <= nowSec + 300 ? Math.floor(rawTs) : nowSec;
 
     // 11-point 1S 3.7V Li-Ion / LiPo OCV table for auto-calculating missing Voltage or Battery %
     const ocvTable: Array<[number, number]> = [
@@ -3019,18 +4431,38 @@ export class StandaloneRadioManager {
 
     const prev = arr[arr.length - 1];
     if (prev) {
-      const dt = ts - prev.ts;
-      if (dt < 0) return;
+      let dt = ts - prev.ts;
       const dPct = Math.abs(pct - prev.pct);
       const dV = Math.abs(v - prev.v);
-      // Record immediately on meaningful change (>= 1% or >= 15mV or charging state flip), else every 5 min
-      if (dt < 300 && dPct < 1 && dV < 0.015 && Boolean(prev.extPower) === extPower) {
+      const meaningfulDelta = dPct >= 1 || dV >= 0.015 || Boolean(prev.extPower) !== extPower;
+      if (dt <= 0) {
+        if (meaningfulDelta && nowSec > prev.ts + 15) {
+          ts = nowSec;
+          dt = ts - prev.ts;
+        } else {
+          prev.pct = pct;
+          prev.v = Math.round(v * 1000) / 1000;
+          prev.extPower = extPower;
+          if (node.currentMa != null) prev.currentMa = node.currentMa;
+          if (node.solarV != null) prev.solarV = node.solarV;
+          if (node.chUtil != null) prev.chUtil = node.chUtil;
+          if (node.airUtilTx != null) {
+            prev.airUtilTx = node.airUtilTx;
+            prev.txUtil = node.airUtilTx;
+          }
+          return;
+        }
+      } else if (dt < 300 && !meaningfulDelta) {
         prev.pct = pct;
         prev.v = Math.round(v * 1000) / 1000;
         prev.extPower = extPower;
         if (node.currentMa != null) prev.currentMa = node.currentMa;
         if (node.solarV != null) prev.solarV = node.solarV;
-        if (node.airUtilTx != null) prev.txUtil = node.airUtilTx;
+        if (node.chUtil != null) prev.chUtil = node.chUtil;
+        if (node.airUtilTx != null) {
+          prev.airUtilTx = node.airUtilTx;
+          prev.txUtil = node.airUtilTx;
+        }
         return;
       }
     }
@@ -3039,6 +4471,8 @@ export class StandaloneRadioManager {
       ts,
       pct,
       v: Math.round(v * 1000) / 1000,
+      chUtil: node.chUtil ?? null,
+      airUtilTx: node.airUtilTx ?? null,
       currentMa: node.currentMa ?? null,
       solarV: node.solarV ?? null,
       txUtil: node.airUtilTx ?? null,
@@ -3080,6 +4514,17 @@ export class StandaloneRadioManager {
         lat: baseLat,
         lon: baseLon,
         alt: baseAlt,
+        channelUtilization: n.chUtil ?? null,
+        rssi: n.rssi ?? null,
+        precisionBits: n.precisionBits ?? null,
+        isFavorite: Boolean(n.isFavorite),
+        isIgnored: Boolean(n.isIgnored),
+        viaMqtt: Boolean(n.viaMqtt),
+        publicKey: n.publicKey || undefined,
+        isKeyManuallyVerified: n.isKeyManuallyVerified,
+        isLicensed: n.isLicensed,
+        isUnmessagable: n.isUnmessagable,
+        environmentMetrics: n.environmentMetrics ? { ...n.environmentMetrics } : null,
         powerHistory: pwHist ? pwHist.slice(-48) : undefined,
       };
     });
@@ -3354,6 +4799,7 @@ export class StandaloneRadioManager {
       shortName: localNode?.shortName || "GPS",
       lat,
       lon,
+      satsInView: localNode?.satsInView ?? null,
     };
   }
 
@@ -3386,6 +4832,30 @@ export class StandaloneRadioManager {
 
   public getStatusPayload(): Record<string, unknown> {
     const localNode = this.myNodeNum ? this.nodes.get(this.myNodeNum) : undefined;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const liveWin = Math.max(this.liveWindowSec || 7200, 7200);
+    let liveCount = 0;
+    for (const n of this.nodes.values()) {
+      const isLoc = Boolean(n.isLocalActive || (this.myNodeNum > 0 && n.num === this.myNodeNum));
+      if (isLoc || (n.lastHeard > 0 && nowSec - n.lastHeard <= liveWin)) {
+        liveCount += 1;
+      }
+    }
+    if (this.connected && liveCount === 0) liveCount = 1;
+
+    const localTelemetry = this.connected
+      ? {
+          satsInView: localNode?.satsInView ?? null,
+          battery: localNode?.battery ?? null,
+          voltage: localNode?.voltage ?? null,
+          extPower: Boolean(localNode?.extPower),
+          chUtil: localNode?.chUtil ?? null,
+          airUtilTx: localNode?.airUtilTx ?? null,
+          liveNodes: liveCount,
+          totalNodes: this.nodes.size,
+        }
+      : null;
+
     const activeEntry = this.activeAddr
       ? {
           address: this.activeAddr,
@@ -3395,6 +4865,12 @@ export class StandaloneRadioManager {
           num: this.myNodeNum || 0,
           type: this.activeType || "ble",
           packets: this.packetCount,
+          sats: localNode?.satsInView ?? null,
+          battery: localNode?.battery ?? null,
+          voltage: localNode?.voltage ?? null,
+          extPower: Boolean(localNode?.extPower),
+          chUtil: localNode?.chUtil ?? null,
+          airUtilTx: localNode?.airUtilTx ?? null,
         }
       : null;
 
@@ -3405,10 +4881,20 @@ export class StandaloneRadioManager {
       runtime: "android-standalone",
       connected: this.connected,
       connecting: this.connecting,
+      hydrated: this.hydrated,
       status: this.statusText,
+      active_addr: this.activeAddr || "",
+      active_name: this.activeName || "",
       switch_epoch: this.switchEpoch,
       sync: { ...this.syncState },
       node: this.connected ? activeEntry : null,
+      cached_node: !this.connected && activeEntry ? activeEntry : null,
+      stats: {
+        radioDb: this.nodes.size,
+        live2h: liveCount,
+        localSats: localNode?.satsInView ?? null,
+      },
+      localTelemetry,
       connected_radios: this.connected && activeEntry ? [activeEntry] : [],
       available_radios: this.getAvailableRadiosList(),
       saved_radios: Array.from(this.savedRadios.values()),

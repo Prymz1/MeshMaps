@@ -43,7 +43,8 @@ def get_current_version() -> str:
     ):
         if os.path.exists(cand):
             try:
-                raw = open(cand, "r", encoding="utf-8").read().strip()
+                with open(cand, "r", encoding="utf-8") as f:
+                    raw = f.read().strip()
                 if _parse_ver(raw):
                     return _fmt_tag(raw)
             except Exception:
@@ -269,7 +270,8 @@ def warm_startup_check_async():
 def get_update_progress() -> dict:
     if os.path.exists(_PROGRESS_PATH):
         try:
-            return json.load(open(_PROGRESS_PATH, "r", encoding="utf-8"))
+            with open(_PROGRESS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
         except Exception:
             pass
     return {"state": "idle", "step": 0, "totalSteps": 3, "message": ""}
@@ -318,17 +320,17 @@ def trigger_self_update(target_tag: str = "") -> dict:
                 cmd.extend(["-TargetTag", clean_tag])
             # Win32: NEVER combine DETACHED_PROCESS (0x8) with CREATE_NO_WINDOW (0x08000000);
             # use CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB Fallback
-            log_fh = open(upd_log_path, "w", encoding="utf-8", errors="replace")
-            subprocess.Popen(
-                cmd,
-                cwd=_REPO_ROOT,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                creationflags=0x00000200 | 0x08000000,
-                close_fds=False,
-            )
+            with open(upd_log_path, "w", encoding="utf-8", errors="replace") as log_fh:
+                subprocess.Popen(
+                    cmd,
+                    cwd=_REPO_ROOT,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    creationflags=0x00000200 | 0x08000000,
+                    close_fds=False,
+                )
         else:
             sh = os.path.join(_REPO_ROOT, "scripts", "self_update.sh")
             if not os.path.exists(sh):

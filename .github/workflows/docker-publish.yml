@@ -10,7 +10,8 @@ on:
       - "LICENSE.pdf"
       - ".gitattributes"
       - "docs/**"
-      - "mobile/**"
+      - "mobile/android/**"
+      - "tests/**"
       - ".github/workflows/android-release.yml"
     tags:
       - "v*"
@@ -41,9 +42,6 @@ jobs:
           - image: meshmaps-rf
             context: ./rf-engine
             dockerfile: rf-engine/Dockerfile
-          - image: meshmaps-meshtastic-web
-            context: ./meshtastic-web
-            dockerfile: meshtastic-web/Dockerfile
 
     steps:
       - name: Checkout repository

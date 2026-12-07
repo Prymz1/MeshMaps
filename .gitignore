@@ -38,7 +38,6 @@ mobile/android/.gradle/
 mobile/android/build/
 mobile/android/app/build/
 mobile/android/app/src/main/assets/public/
-mobile/android/app/src/main/assets/meshweb/
 mobile/android/capacitor-cordova-android-plugins/
 mobile/android/local.properties
 mobile/scripts/push-zfold.mjs

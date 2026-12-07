@@ -7,8 +7,8 @@ android {
         applicationId "com.prymz.meshmaps"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 30801
-        versionName "3.8.1"
+        versionCode 30900
+        versionName "3.9.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -64,13 +64,6 @@ dependencies {
 }
 
 apply from: 'capacitor.build.gradle'
-
-preBuild.doFirst {
-    def mwIdx = file("src/main/assets/meshweb/index.html")
-    if (!mwIdx.exists()) {
-        throw new GradleException("Missing src/main/assets/meshweb/index.html — run `npm run build:web` or `python scripts/stage-meshtastic-web.py` before building.")
-    }
-}
 
 try {
     def servicesJSON = file('google-services.json')

@@ -1,6 +1,6 @@
 import mesh_pathing
 mesh_pathing.install()
-import gzip, hashlib, io, json, math, os, struct, time, urllib.request, zlib
+import gzip, hashlib, io, json, math, os, struct, time, urllib.error, urllib.request, zlib
 from collections import OrderedDict
 import contourpy
 import numpy as np
@@ -36,6 +36,9 @@ VEC_BASES = [
 
 active_dem_base = None
 active_vec_base = None
+_PROBE_COOLDOWN_SEC = 15.0
+_dem_last_probe_fail = 0.0
+_vec_last_probe_fail = 0.0
 dem_cache = OrderedDict()
 bldg_cache = OrderedDict()
 
@@ -46,36 +49,39 @@ def deg2num(lat, lon, z):
     return x, y
 
 def find_dem_base():
-    global active_dem_base
+    global active_dem_base, _dem_last_probe_fail
     if active_dem_base:
         return active_dem_base
     tx, ty = deg2num(43.16, -77.61, DEM_Z)
     for base in DEM_BASES:
         try:
-            with urllib.request.urlopen(base.format(z=DEM_Z, x=tx, y=ty), timeout=3) as r:
+            with urllib.request.urlopen(base.format(z=DEM_Z, x=tx, y=ty), timeout=1.5) as r:
                 if r.status == 200 and len(r.read()) > 50:
                     active_dem_base = base
+                    _dem_last_probe_fail = 0.0
                     print(f"[RF] Connected to DEM Topo tiles: {base}", flush=True)
                     return active_dem_base
         except Exception:
             pass
+    _dem_last_probe_fail = time.monotonic()
     return None
 
 def find_vec_base():
-    global active_vec_base
-    if active_vec_base is not None:
-        return active_vec_base or None
+    global active_vec_base, _vec_last_probe_fail
+    if active_vec_base:
+        return active_vec_base
     tx, ty = deg2num(43.1566, -77.6088, BLDG_Z)  # Downtown Rochester check
     for base in VEC_BASES:
         try:
-            with urllib.request.urlopen(base.format(z=BLDG_Z, x=tx, y=ty), timeout=3) as r:
+            with urllib.request.urlopen(base.format(z=BLDG_Z, x=tx, y=ty), timeout=1.5) as r:
                 if r.status == 200 and len(r.read()) > 40:
                     active_vec_base = base
+                    _vec_last_probe_fail = 0.0
                     print(f"[RF] Connected to 3D Building Vector tiles: {base}", flush=True)
                     return active_vec_base
         except Exception:
             pass
-    active_vec_base = ""
+    _vec_last_probe_fail = time.monotonic()
     return None
 
 # --- Lightweight Pure-Python Mapbox Vector Tile (MVT) 3D Building Decoder ---
@@ -278,25 +284,38 @@ def fetch_dem_tile(z, x, y):
     if key in dem_cache:
         dem_cache.move_to_end(key)
         return dem_cache[key]
-    base = find_dem_base()
+    if active_dem_base or _dem_last_probe_fail == 0.0 or (time.monotonic() - _dem_last_probe_fail) >= _PROBE_COOLDOWN_SEC:
+        base = find_dem_base()
+    else:
+        base = None
     arr = np.zeros((256, 256), dtype=np.float32)
+    cache_ok = False
     if base:
         try:
             with urllib.request.urlopen(base.format(z=z, x=x, y=y), timeout=5) as r:
-                im_pil = Image.open(io.BytesIO(r.read())).convert("RGB")
-                if im_pil.size != (256, 256):
-                    im_pil = im_pil.resize((256, 256), Image.BILINEAR)
-                im = np.asarray(im_pil, dtype=np.float32)
-            if float(np.median(im[:, :, 0])) >= 90.0:
-                arr = (im[:, :, 0] * 256.0 + im[:, :, 1] + im[:, :, 2] / 256.0) - 32768.0
-            else:
-                arr = -10000.0 + (im[:, :, 0] * 65536.0 + im[:, :, 1] * 256.0 + im[:, :, 2]) * 0.1
-            arr = np.clip(arr, -100.0, 9000.0)
+                status_c = getattr(r, "status", 200)
+                if status_c == 200:
+                    im_pil = Image.open(io.BytesIO(r.read())).convert("RGB")
+                    if im_pil.size != (256, 256):
+                        im_pil = im_pil.resize((256, 256), Image.BILINEAR)
+                    im = np.asarray(im_pil, dtype=np.float32)
+                    if float(np.median(im[:, :, 0])) >= 90.0:
+                        arr = (im[:, :, 0] * 256.0 + im[:, :, 1] + im[:, :, 2] / 256.0) - 32768.0
+                    else:
+                        arr = -10000.0 + (im[:, :, 0] * 65536.0 + im[:, :, 1] * 256.0 + im[:, :, 2]) * 0.1
+                    arr = np.clip(arr, -100.0, 9000.0)
+                    cache_ok = True
+                elif 400 <= status_c < 500:
+                    cache_ok = True
+        except urllib.error.HTTPError as he:
+            if 400 <= getattr(he, "code", 500) < 500:
+                cache_ok = True
         except Exception:
             pass
-    dem_cache[key] = arr
-    if len(dem_cache) > 256:
-        dem_cache.popitem(last=False)
+    if cache_ok:
+        dem_cache[key] = arr
+        if len(dem_cache) > 256:
+            dem_cache.popitem(last=False)
     return arr
 
 def fetch_bldg_tile(z, x, y):
@@ -304,20 +323,32 @@ def fetch_bldg_tile(z, x, y):
     if key in bldg_cache:
         bldg_cache.move_to_end(key)
         return bldg_cache[key]
-    base = find_vec_base()
+    if active_vec_base or _vec_last_probe_fail == 0.0 or (time.monotonic() - _vec_last_probe_fail) >= _PROBE_COOLDOWN_SEC:
+        base = find_vec_base()
+    else:
+        base = None
     res = (np.zeros((256, 256), dtype=np.float32), np.zeros((256, 256), dtype=np.uint8), 0)
+    cache_ok = False
     if base:
         try:
             with urllib.request.urlopen(base.format(z=z, x=x, y=y), timeout=4) as r:
-                if r.status == 200:
+                status_c = getattr(r, "status", 200)
+                if status_c == 200:
                     raw = r.read()
                     if raw:
                         res = decode_mvt_tile_raster(raw, 256)
+                    cache_ok = True
+                elif 400 <= status_c < 500:
+                    cache_ok = True
+        except urllib.error.HTTPError as he:
+            if 400 <= getattr(he, "code", 500) < 500:
+                cache_ok = True
         except Exception:
             pass
-    bldg_cache[key] = res
-    if len(bldg_cache) > 600:
-        bldg_cache.popitem(last=False)
+    if cache_ok:
+        bldg_cache[key] = res
+        if len(bldg_cache) > 600:
+            bldg_cache.popitem(last=False)
     return res
 
 def sample_dem_bilinear(lats, lons):
@@ -632,7 +663,8 @@ def run_once(last_hash):
     if not os.path.exists(NODES_PATH):
         return last_hash
     try:
-        raw = json.load(open(NODES_PATH))
+        with open(NODES_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
     except Exception:
         return last_hash
     nodes = raw if isinstance(raw, list) else raw.get("nodes", [])

@@ -705,28 +705,45 @@ class _PlannerHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self):
+        if str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            self._send_json(403, {"ok": False, "error": "Cross-site request blocked"})
+            return
         parsed = urllib.parse.urlsplit(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
         try:
-            top_k = max(1, min(8, int((qs.get("top") or ["5"])[0])))
+            top_raw = (qs.get("top") or ["5"])[0]
+            top_val = int(top_raw)
+            top_k = max(1, min(8, top_val))
             force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
             clat = qs.get("lat", [None])[0]
             clon = qs.get("lon", [None])[0]
+            lat_f = None
+            lon_f = None
+            if clat is not None or clon is not None:
+                if clat is None or clon is None:
+                    raise ValueError("Both lat and lon are required")
+                lat_f = float(clat)
+                lon_f = float(clon)
+                if not (math.isfinite(lat_f) and math.isfinite(lon_f) and -90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+                    raise ValueError("lat/lon out of range")
+        except (ValueError, TypeError):
+            self._send_json(400, {"ok": False, "error": "Invalid query parameter"})
+            return
+        try:
             with _calc_lock:
-                if clat is not None and clon is not None:
-                    res = compute_optimal_relay_sites(top_k=top_k, custom_lat=float(clat), custom_lon=float(clon), force=True)
+                if lat_f is not None and lon_f is not None:
+                    res = compute_optimal_relay_sites(top_k=top_k, custom_lat=lat_f, custom_lon=lon_f, force=True)
                 else:
                     res = compute_optimal_relay_sites(top_k=top_k, force=force)
             self._send_json(200, res)

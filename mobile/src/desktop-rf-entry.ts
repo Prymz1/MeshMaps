@@ -1,9 +1,17 @@
 import { RfWorkerClient, type RfDisplayOptions, type SplatOverlayState } from "./rf-worker-client";
-import type { RfInputNode, RfTraceInput } from "./rf-solver-core";
+import { normalizeRfLiveWindowSec, type RfInputNode, type RfTraceInput } from "./rf-solver-core";
 
 export interface DesktopRfPublicAPI {
   getRfOptions: () => RfDisplayOptions;
   setRfOptions: (opts: Partial<RfDisplayOptions>) => Promise<void>;
+  getLiveWindowSec: () => number | null;
+  setLiveWindowSec: (winSec: number | string | null) => Promise<void>;
+  setViewMode: (mode: RfDisplayOptions["viewMode"]) => Promise<void>;
+  setRfViewMode: (mode: RfDisplayOptions["viewMode"]) => Promise<void>;
+  setTxScope: (scope: RfDisplayOptions["scopeMode"]) => Promise<void>;
+  setRfTxScope: (scope: RfDisplayOptions["scopeMode"]) => Promise<void>;
+  setContours: (on: boolean) => Promise<void>;
+  setRfContours: (on: boolean) => Promise<void>;
   getRasterOpacity: () => number;
   setRasterOpacity: (opacity: number) => void;
   getRfOpacity: () => number;
@@ -25,6 +33,7 @@ declare global {
       | {
           nodes?: unknown[];
           traces?: Record<string, unknown>;
+          liveWindowSec?: number | string | null;
         }
       | null
       | undefined;
@@ -44,6 +53,28 @@ declare global {
   let lastNodes: RfInputNode[] = [];
   let lastTraces: Record<string, RfTraceInput> = {};
   let syncInFlight = false;
+  let syncQueued = false;
+  let lastObservedDomWinVal: string | null = (() => {
+    try {
+      const sel = document.getElementById("selLiveWin") as HTMLSelectElement | null;
+      return sel ? sel.value : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const syncDomLiveWindowIfChanged = (): boolean => {
+    try {
+      const sel = document.getElementById("selLiveWin") as HTMLSelectElement | null;
+      if (sel && sel.value !== lastObservedDomWinVal) {
+        lastObservedDomWinVal = sel.value;
+        return rfClient.setLiveWindowSec(sel.value);
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
+  };
 
   const ensureMapRef = () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -77,6 +108,7 @@ declare global {
         alt: typeof n.alt === "number" ? n.alt : typeof n.altitude === "number" ? n.altitude : undefined,
         role: typeof n.role === "string" ? n.role : undefined,
         lastHeard: typeof n.lastHeard === "number" ? n.lastHeard : typeof n.last_heard === "number" ? n.last_heard : undefined,
+        ageSec: typeof n.ageSec === "number" ? n.ageSec : undefined,
         snr: typeof n.snr === "number" ? n.snr : null,
         hopsAway: typeof n.hopsAway === "number" ? n.hopsAway : typeof n.hops_away === "number" ? n.hops_away : null,
         isLocalActive: Boolean(n.isLocalActive ?? n.is_local ?? n.isLocal),
@@ -93,21 +125,32 @@ declare global {
     for (const [k, val] of Object.entries(rawTraces as Record<string, unknown>)) {
       if (!val || typeof val !== "object") continue;
       const t = val as Record<string, unknown>;
+      const snrArr = Array.isArray(t.snrs) ? t.snrs : Array.isArray(t.snrTowards) ? t.snrTowards : undefined;
       out[k] = {
-        destId: typeof t.destId === "string" ? t.destId : typeof t.dest === "string" ? t.dest : k,
-        status: typeof t.status === "string" ? t.status : undefined,
+        destId: typeof t.destId === "string" ? t.destId : typeof t.to === "string" ? t.to : typeof t.dest === "string" ? t.dest : k,
+        status:
+          typeof t.status === "string" && t.status
+            ? t.status
+            : Array.isArray(t.path) && t.path.length >= 2
+            ? "traced"
+            : undefined,
         path: Array.isArray(t.path) ? t.path.map(String) : undefined,
-        snrs: Array.isArray(t.snrs) ? t.snrs.map(Number) : undefined,
-        ts: typeof t.ts === "number" ? t.ts : undefined,
+        snrs: snrArr ? snrArr.map(Number) : undefined,
+        ts: typeof t.ts === "number" ? t.ts : typeof t.updated === "number" ? t.updated : undefined,
+        updated: typeof t.updated === "number" ? t.updated : undefined,
       };
     }
     return out;
   };
 
   const pullLiveState = async (): Promise<{ nodes: RfInputNode[]; traces: Record<string, RfTraceInput> }> => {
+    syncDomLiveWindowIfChanged();
     try {
       const direct = window.__mmGetRfInput?.();
       if (direct && Array.isArray(direct.nodes)) {
+        if ("liveWindowSec" in direct && direct.liveWindowSec !== undefined) {
+          rfClient.setLiveWindowSec(direct.liveWindowSec);
+        }
         const nodes = normalizeNodes(direct.nodes);
         const traces = normalizeTraces(direct.traces || {});
         if (nodes.length > 0) {
@@ -140,7 +183,10 @@ declare global {
   };
 
   const runCoverageSync = async (): Promise<void> => {
-    if (syncInFlight) return;
+    if (syncInFlight) {
+      syncQueued = true;
+      return;
+    }
     syncInFlight = true;
     try {
       ensureMapRef();
@@ -151,12 +197,26 @@ declare global {
       rfClient.applySplatToMapLibre();
     } finally {
       syncInFlight = false;
+      if (syncQueued) {
+        syncQueued = false;
+        void runCoverageSync();
+      }
     }
   };
 
   rfClient.onSplatUpdated((state) => {
     ensureMapRef();
-    window.dispatchEvent(new CustomEvent("mm-splat-updated", { detail: state }));
+    const detail = state ?? {
+      cleared: true,
+      calibration: {
+        emitterCount: 0,
+        viewMode: rfClient.viewMode,
+        scopeMode: rfClient.scopeMode,
+        contoursOn: rfClient.contoursOn,
+        liveWindowSec: rfClient.liveWindowSec,
+      },
+    };
+    window.dispatchEvent(new CustomEvent("mm-splat-updated", { detail }));
   });
 
   const api: DesktopRfPublicAPI = {
@@ -166,6 +226,48 @@ declare global {
       if (changed) {
         await runCoverageSync();
       }
+    },
+    getLiveWindowSec: () => rfClient.getLiveWindowSec(),
+    setLiveWindowSec: async (winSec: number | string | null) => {
+      const norm = normalizeRfLiveWindowSec(winSec);
+      const changed = rfClient.setLiveWindowSec(norm);
+      try {
+        const sel = document.getElementById("selLiveWin") as HTMLSelectElement | null;
+        if (sel) {
+          const targetVal = norm === null ? "all" : String(norm);
+          const hasOpt = Array.from(sel.options).some((o) => o.value === targetVal);
+          if (hasOpt && sel.value !== targetVal) {
+            sel.value = targetVal;
+          }
+          lastObservedDomWinVal = sel.value;
+        }
+      } catch {
+        /* ignore */
+      }
+      if (changed || !rfClient.getLatestSplatOverlay()) {
+        await runCoverageSync();
+      }
+    },
+    setViewMode: async (mode) => {
+      await api.setRfOptions({ viewMode: mode });
+    },
+    setRfViewMode: async (mode) => {
+      await api.setRfOptions({ viewMode: mode });
+    },
+    setTxScope: async (scope) => {
+      if (scope !== "my_radio" && rfClient.focusNodeId) {
+        rfClient.setFocusNode(null);
+      }
+      await api.setRfOptions({ scopeMode: scope });
+    },
+    setRfTxScope: async (scope) => {
+      await api.setTxScope(scope);
+    },
+    setContours: async (on) => {
+      await api.setRfOptions({ contoursOn: Boolean(on) });
+    },
+    setRfContours: async (on) => {
+      await api.setContours(on);
     },
     getRasterOpacity: () => rfClient.rasterOpacity,
     setRasterOpacity: (opacity: number) => {
@@ -183,7 +285,8 @@ declare global {
       if (!nodeId && rfClient.scopeMode === "my_radio") {
         rfClient.setRfOptions({ scopeMode: "reachable" });
         document.querySelectorAll("#mmRfScopeSeg .mm-rf-seg-btn").forEach((b) => {
-          b.classList.toggle("active", b.getAttribute("data-rf-sc") === "reachable");
+          const val = b.getAttribute("data-rf-scope") ?? b.getAttribute("data-rf-sc");
+          b.classList.toggle("active", val === "reachable");
         });
       }
       await runCoverageSync();
@@ -222,6 +325,11 @@ declare global {
   });
   window.addEventListener("mm-map-state-updated", () => {
     setTimeout(() => void runCoverageSync(), 180);
+  });
+  window.addEventListener("mm-live-window-changed", () => {
+    if (syncDomLiveWindowIfChanged() || !rfClient.getLatestSplatOverlay()) {
+      void runCoverageSync();
+    }
   });
 
   if (document.readyState === "loading") {

@@ -100,7 +100,8 @@ def _load_node_catalog():
     # 1. Read mesh-nodes.json
     if os.path.exists(_NODES_PATH):
         try:
-            raw = json.load(open(_NODES_PATH, "r", encoding="utf-8"))
+            with open(_NODES_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
             items = raw.get("nodes") if isinstance(raw, dict) else raw
             if isinstance(items, dict):
                 items = list(items.values())
@@ -115,7 +116,8 @@ def _load_node_catalog():
         try:
             import base64 as _b64
             from meshtastic.protobuf import mesh_pb2 as _mpb
-            rc_raw = json.load(open(rc_path, "r", encoding="utf-8"))
+            with open(rc_path, "r", encoding="utf-8") as f:
+                rc_raw = json.load(f)
             if isinstance(rc_raw, dict):
                 for r_entry in rc_raw.values():
                     if not isinstance(r_entry, dict):
@@ -147,13 +149,15 @@ def _load_node_catalog():
     cg_path = os.path.join(_DATA_DIR, "client-gps.json")
     if os.path.exists(lg_path):
         try:
-            lg = json.load(open(lg_path, "r", encoding="utf-8"))
+            with open(lg_path, "r", encoding="utf-8") as f:
+                lg = json.load(f)
             lnum = lg.get("nodeNum")
             if lnum:
                 lid = f"!{int(lnum) & 0xFFFFFFFF:08x}"
                 fb_lat, fb_lon = lg.get("lat"), lg.get("lon")
                 if (fb_lat is None or fb_lon is None) and os.path.exists(cg_path):
-                    cg = json.load(open(cg_path, "r", encoding="utf-8"))
+                    with open(cg_path, "r", encoding="utf-8") as cf:
+                        cg = json.load(cf)
                     fb_lat, fb_lon = cg.get("lat"), cg.get("lon")
                 _ingest_node({
                     "id": lid,
@@ -526,7 +530,8 @@ def _bootstrap_initial_history():
     loaded_existing = False
     if os.path.exists(_HIST_PATH):
         try:
-            d = json.load(open(_HIST_PATH, "r", encoding="utf-8"))
+            with open(_HIST_PATH, "r", encoding="utf-8") as f:
+                d = json.load(f)
             if isinstance(d, dict):
                 with _lock:
                     _history["traces"] = list(d.get("traces") or [])
@@ -657,13 +662,37 @@ def build_api_payload():
 
         traces_by_id = {t["id"]: t for t in traces_out if t.get("id")}
         sweeps_out = []
+        seen_sw_ids = set()
         for sw in reversed(_history["sweeps"]):
             sw_copy = dict(sw)
+            if sw_copy.get("id"):
+                seen_sw_ids.add(sw_copy["id"])
             conn = _compute_sweep_connectedness(sw_copy, traces_by_id, cat)
             sw_copy["connectedness"] = conn
             sw_copy["score"] = conn["score"]
             sw_copy["tier"] = conn["tier"]
             sweeps_out.append(sw_copy)
+        if _active_sweep is not None and _active_sweep.get("trace_ids") and _active_sweep.get("id") not in seen_sw_ids:
+            now_s = time.time()
+            live_sw = {
+                "id": _active_sweep["id"],
+                "started_at": _active_sweep["started_at"],
+                "ended_at": max(_active_sweep["started_at"], round(now_s, 3)),
+                "duration_sec": max(1, int(round(max(0.0, now_s - _active_sweep["started_at"])))),
+                "mode": _active_sweep.get("mode") or "untraced",
+                "cutoff": _active_sweep.get("cutoff") or "",
+                "radio": _active_sweep.get("radio") or _last_via_radio or "",
+                "probed_count": max(len(_active_sweep.get("probed_ids", ())), _active_sweep.get("probed_count", 0), len(_active_sweep["trace_ids"])),
+                "total_targets": _active_sweep.get("total_targets") or 0,
+                "success_count": len(_active_sweep["trace_ids"]),
+                "completion_state": "in_progress",
+                "trace_ids": list(_active_sweep["trace_ids"]),
+            }
+            live_conn = _compute_sweep_connectedness(live_sw, traces_by_id, cat)
+            live_sw["connectedness"] = live_conn
+            live_sw["score"] = live_conn["score"]
+            live_sw["tier"] = live_conn["tier"]
+            sweeps_out.insert(0, live_sw)
         unique_dests = len({t.get("dest") for t in traces_out if t.get("dest")})
         single_cnt = sum(1 for t in traces_out if t.get("kind") == "single")
         auto_cnt = sum(1 for t in traces_out if t.get("kind") == "auto")
@@ -705,7 +734,20 @@ def wrap_http_handler(cls):
     orig_get = getattr(cls, "do_GET", None)
     orig_post = getattr(cls, "do_POST", None)
 
+    _MAX_TH_BODY = 262144
+
+    def _th_send_err(h, code, msg_bytes):
+        h.close_connection = True
+        h.send_response(code)
+        h.send_header("Content-Type", "application/json; charset=utf-8")
+        h.send_header("Content-Length", str(len(msg_bytes)))
+        h.send_header("X-Content-Type-Options", "nosniff")
+        h.end_headers()
+        h.wfile.write(msg_bytes)
+
     def do_GET(self):
+        if str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            return _th_send_err(self, 403, b'{"ok":false,"error":"Cross-site request blocked"}')
         p = urllib.parse.urlsplit(self.path).path
         if p == "/api/trace-history":
             body = json.dumps(build_api_payload()).encode("utf-8")
@@ -713,13 +755,18 @@ def wrap_http_handler(cls):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
             return
         return orig_get(self) if orig_get else None
 
     def do_POST(self):
+        if str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            return _th_send_err(self, 403, b'{"ok":false,"error":"Cross-site request blocked"}')
+        ctype = str(self.headers.get("Content-Type") or "").strip().lower()
+        if bool(ctype) and ctype.startswith(("text/plain", "application/x-www-form-urlencoded", "multipart/form-data")):
+            return _th_send_err(self, 415, b'{"ok":false,"error":"JSON Content-Type required"}')
         p = urllib.parse.urlsplit(self.path).path
         if p == "/api/trace-history/clear":
             with _lock:
@@ -730,29 +777,42 @@ def wrap_http_handler(cls):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(out)
             return
 
         if p in ("/api/traceroute", "/api/autotrace"):
-            ln = int(self.headers.get("Content-Length") or 0)
+            raw_cl = self.headers.get("Content-Length")
+            try:
+                ln = int(raw_cl or 0)
+            except (ValueError, TypeError):
+                ln = -1
+            if ln < 0:
+                return _th_send_err(self, 400, b'{"ok":false,"error":"Invalid Content-Length"}')
+            if ln > _MAX_TH_BODY:
+                return _th_send_err(self, 413, b'{"ok":false,"error":"Payload too large"}')
             raw_body = self.rfile.read(ln) if ln > 0 else b""
+            orig_rfile = self.rfile
             self.rfile = io.BytesIO(raw_body)
             try:
-                req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-                if p == "/api/traceroute" and isinstance(req, dict):
-                    dest = str(req.get("dest") or req.get("id") or req.get("nodeId") or req.get("to") or "").strip().lower()
-                    if dest:
-                        with _lock:
-                            _single_requests[dest] = time.time()
-                elif p == "/api/autotrace" and isinstance(req, dict):
-                    act = str(req.get("action") or "").lower()
-                    if act == "stop" or req.get("stop") is True:
-                        with _lock:
-                            _finalize_active_sweep_unlocked(reason="stopped")
-            except Exception:
-                pass
+                try:
+                    req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    if p == "/api/traceroute" and isinstance(req, dict):
+                        dest = str(req.get("dest") or req.get("id") or req.get("nodeId") or req.get("to") or "").strip().lower()
+                        if dest:
+                            with _lock:
+                                _single_requests[dest] = time.time()
+                    elif p == "/api/autotrace" and isinstance(req, dict):
+                        act = str(req.get("action") or "").lower()
+                        if act == "stop" or req.get("stop") is True:
+                            with _lock:
+                                _finalize_active_sweep_unlocked(reason="stopped")
+                except Exception:
+                    pass
+                return orig_post(self) if orig_post else None
+            finally:
+                self.rfile = orig_rfile
         return orig_post(self) if orig_post else None
 
     cls.do_GET = do_GET
@@ -761,6 +821,13 @@ def wrap_http_handler(cls):
     return cls
 
 _installed = False
+_PRE_REPLACE_HOOKS = {}
+
+
+def register_pre_replace_hook(name, fn):
+    if name and callable(fn):
+        _PRE_REPLACE_HOOKS[str(name)] = fn
+
 
 def install():
     global _installed
@@ -770,13 +837,18 @@ def install():
     _bootstrap_initial_history()
 
     # 1. Non-blocking os.replace signal (never does disk I/O while mesh_talker lock is held)
-    orig_replace = os.replace
-    def _hooked_replace(src_p, dst_p):
-        res = orig_replace(src_p, dst_p)
-        if not getattr(_tls, "saving", False) and str(dst_p).endswith("mesh-traces.json"):
-            _dirty_event.set()
-        return res
-    os.replace = _hooked_replace
+    if not getattr(os.replace, "_mm_safe_replace", False):
+        orig_replace = os.replace
+        def _hooked_replace(src_p, dst_p):
+            for _hk_fn in list(_PRE_REPLACE_HOOKS.values()):
+                if _hk_fn(src_p, dst_p) is False:
+                    return None
+            res = orig_replace(src_p, dst_p)
+            if not getattr(_tls, "saving", False) and str(dst_p).endswith("mesh-traces.json"):
+                _dirty_event.set()
+            return res
+        _hooked_replace._mm_safe_replace = True
+        os.replace = _hooked_replace
 
     # 2. Exception-proof print tee
     orig_print = builtins.print

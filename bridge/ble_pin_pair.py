@@ -14,6 +14,7 @@ _RE_MAC = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 _state_lock = threading.RLock()
 _auth_failed_addrs = set()
 _recently_paired = {}
+_bluez_paired_cache = {}
 _active_session = None
 _live_deferral_sessions = {}
 _pairing_guard_until = 0.0
@@ -131,12 +132,14 @@ def mark_auth_failed(address: str):
         with _state_lock:
             _auth_failed_addrs.add(mac)
             _recently_paired.pop(mac, None)
+            _bluez_paired_cache.pop(mac, None)
 
 
 def clear_auth_failed(address: str):
     mac = _norm_mac(address)
     with _state_lock:
         _auth_failed_addrs.discard(mac)
+        _bluez_paired_cache.pop(mac, None)
 
 
 def is_pairing_active() -> bool:
@@ -211,18 +214,103 @@ async def _query_is_paired_async(mac: str) -> bool:
                 pass
 
 
+def _has_bluez_dbus() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    if not (os.path.exists("/var/run/dbus/system_bus_socket") or os.path.exists("/run/dbus/system_bus_socket")):
+        return False
+    try:
+        import dbus_fast  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _unwrap_dbus_props(props: dict) -> dict:
+    out = {}
+    for k, v in (props or {}).items():
+        out[k] = v.value if hasattr(v, "value") else v
+    return out
+
+
+def _find_bluez_device_in_managed(managed: dict, mac: str, preferred_adapter: str = ""):
+    mac_up = _norm_mac(mac)
+    pref_prefix = f"/org/bluez/{preferred_adapter}/" if preferred_adapter else ""
+    fallback = (None, None)
+    for path, ifaces in (managed or {}).items():
+        d_raw = ifaces.get("org.bluez.Device1") if isinstance(ifaces, dict) else None
+        if not d_raw:
+            continue
+        props = _unwrap_dbus_props(d_raw)
+        if str(props.get("Address") or "").strip().upper() == mac_up:
+            if pref_prefix and str(path).startswith(pref_prefix):
+                return path, props
+            if fallback[0] is None:
+                fallback = (path, props)
+    return fallback
+
+
+def _find_bluez_adapter_path(managed: dict, preferred_adapter: str = "") -> str:
+    target = f"/org/bluez/{preferred_adapter}" if preferred_adapter else ""
+    if target and isinstance((managed or {}).get(target), dict) and "org.bluez.Adapter1" in managed[target]:
+        return target
+    for path, ifaces in sorted((managed or {}).items()):
+        if isinstance(ifaces, dict) and "org.bluez.Adapter1" in ifaces:
+            return path
+    return ""
+
+
+async def _query_is_paired_bluez_async(mac: str) -> bool:
+    from dbus_fast import BusType
+    from dbus_fast.aio import MessageBus
+
+    bus = None
+    try:
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        intro = await bus.introspect("org.bluez", "/")
+        obj = bus.get_proxy_object("org.bluez", "/", intro)
+        om = obj.get_interface("org.freedesktop.DBus.ObjectManager")
+        managed = await om.call_get_managed_objects()
+        adapter_name = os.environ.get("MESHMAPS_BLE_ADAPTER", "").strip()
+        _, props = _find_bluez_device_in_managed(managed, mac, adapter_name)
+        return bool(props and props.get("Paired"))
+    except Exception:
+        return False
+    finally:
+        if bus is not None:
+            try:
+                bus.disconnect()
+            except Exception:
+                pass
+
+
 def is_device_paired_windows(address: str) -> bool:
     mac = _norm_mac(address)
     if not _is_mac(mac):
         return True
+    now_t = time.time()
     with _state_lock:
         if mac in _auth_failed_addrs:
             return False
-        if mac in _recently_paired and (time.time() - _recently_paired[mac]) < 300.0:
+        if mac in _recently_paired and (now_t - _recently_paired[mac]) < 300.0:
             return True
     _, wbt, _ = _load_winrt_ble()
     if wbt is None:
-        return True
+        if not _has_bluez_dbus():
+            return True
+        with _state_lock:
+            cached_bz = _bluez_paired_cache.get(mac)
+            if cached_bz is not None and (now_t - cached_bz[1]) < 2.5:
+                return bool(cached_bz[0])
+        lp = _ensure_pair_loop()
+        try:
+            fut = asyncio.run_coroutine_threadsafe(_query_is_paired_bluez_async(mac), lp)
+            res = bool(fut.result(timeout=4.0))
+            with _state_lock:
+                _bluez_paired_cache[mac] = (res, time.time())
+            return res
+        except Exception:
+            return False
     lp = _ensure_pair_loop()
     try:
         fut = asyncio.run_coroutine_threadsafe(_query_is_paired_async(mac), lp)
@@ -310,6 +398,16 @@ def _abort_session_internal(sess: dict, reason: str = "cancelled"):
             lp.call_soon_threadsafe(lambda d=def_obj: _safe_complete_deferral(d))
         else:
             _safe_complete_deferral(def_obj)
+    bz_fut = sess.pop("bluez_pin_future", None)
+    if bz_fut is not None:
+        lp = _pair_loop
+        def _cancel_bz(f=bz_fut):
+            if not f.done():
+                f.cancel()
+        if lp is not None and _pair_loop_ready.is_set():
+            lp.call_soon_threadsafe(_cancel_bz)
+        else:
+            _cancel_bz()
     ready_ev = sess.get("ready_event")
     if ready_ev:
         ready_ev.set()
@@ -339,13 +437,318 @@ async def _run_interactive_pair_ceremony(sess: dict, re_pair: bool):
         await _run_interactive_pair_ceremony_locked(sess, re_pair)
 
 
+async def _run_bluez_pair_ceremony_locked(sess: dict, re_pair: bool):
+    global _pairing_guard_until, _active_session
+    from dbus_fast import BusType, Variant
+    from dbus_fast.aio import MessageBus
+    from dbus_fast.service import ServiceInterface, method
+    try:
+        from dbus_fast import DBusError
+    except ImportError:
+        from dbus_fast.errors import DBusError
+
+    mac = sess["address"]
+    cur_loop = asyncio.get_running_loop()
+    main_mod = sys.modules.get("__main__")
+    open_win_fn = getattr(main_mod, "_open_ble_window", None) if main_mod else None
+    if callable(open_win_fn):
+        try:
+            open_win_fn(50.0)
+        except Exception:
+            pass
+
+    bus = None
+    agent = None
+    agent_path = None
+    am_iface = None
+    discovering_started = False
+    adapter_iface = None
+
+    def _watchdog_expire():
+        if sess.get("state") == "awaiting_pin":
+            print(f"[PAIR-V12] Auto-releasing expired 28s BlueZ PIN prompt on {mac}.", flush=True)
+            sess["error"] = "PIN window expired (28s BLE limit). Select PIN and click Pair & Connect to retry."
+            _abort_session_internal(sess, "timeout")
+
+    async def _wait_user_pin(kind: str, disp_pin: str = "") -> str:
+        global _pairing_guard_until, _active_session
+        if sess.get("cancelled"):
+            raise DBusError("org.bluez.Error.Canceled", "Pairing cancelled")
+        if disp_pin:
+            sess["display_pin"] = disp_pin
+        if sess.get("prefill_pin"):
+            pin_s = str(sess["prefill_pin"])
+            print(f"[PAIR-V12] Submitting prefilled PIN ({len(pin_s)} digits) via BlueZ Agent1 to {mac}...", flush=True)
+            sess["pin_shown_at"] = time.time()
+            sess["submitted_pin"] = True
+            sess["last_pin_tried"] = pin_s
+            sess["state"] = "submitting"
+            sess["ready_event"].set()
+            return pin_s
+
+        fut = cur_loop.create_future()
+        sess["bluez_pin_future"] = fut
+        sess["kind"] = kind
+        sess["state"] = "awaiting_pin"
+        sess["pin_shown_at"] = time.time()
+        sess["expires_at"] = time.time() + 28.0
+        sess["message"] = (
+            f"Confirm PIN {disp_pin} and click Pair & Connect."
+            if kind == "confirm_match" and disp_pin
+            else "Ready! Enter screen PIN or select fixed PIN (123456 / 1234 / 0000 for ThinkNode M6)."
+        )
+        sess["watchdog_handle"] = cur_loop.call_later(28.0, _watchdog_expire)
+        with _state_lock:
+            _pairing_guard_until = time.time() + 34.0
+            _live_deferral_sessions[mac] = sess
+            _active_session = sess
+        sess["ready_event"].set()
+        try:
+            pin_res = await fut
+        except asyncio.CancelledError:
+            raise DBusError("org.bluez.Error.Canceled", "Pairing cancelled or timed out")
+        finally:
+            sess.pop("bluez_pin_future", None)
+        return str(pin_res)
+
+    class _BlueZPairAgent(ServiceInterface):
+        def __init__(self):
+            super().__init__("org.bluez.Agent1")
+
+        @method(name="Release")
+        def release(self):
+            pass
+
+        @method(name="Cancel")
+        def cancel(self):
+            if sess.get("state") in ("starting", "awaiting_pin"):
+                _abort_session_internal(sess, "cancelled")
+
+        @method(name="RequestPinCode")
+        async def request_pin_code(self, device: "o") -> "s":
+            return await _wait_user_pin("provide_pin")
+
+        @method(name="DisplayPinCode")
+        def display_pin_code(self, device: "o", pincode: "s"):
+            sess["display_pin"] = str(pincode or "")
+
+        @method(name="RequestPasskey")
+        async def request_passkey(self, device: "o") -> "u":
+            p_str = await _wait_user_pin("provide_pin")
+            digits = re.sub(r"\D", "", str(p_str or "")) or "123456"
+            return int(digits)
+
+        @method(name="DisplayPasskey")
+        def display_passkey(self, device: "o", passkey: "u", entered: "q"):
+            sess["display_pin"] = f"{int(passkey):06d}"
+
+        @method(name="RequestConfirmation")
+        async def request_confirmation(self, device: "o", passkey: "u"):
+            await _wait_user_pin("confirm_match", f"{int(passkey):06d}")
+
+        @method(name="RequestAuthorization")
+        def request_authorization(self, device: "o"):
+            return
+
+        @method(name="AuthorizeService")
+        def authorize_service(self, device: "o", uuid: "s"):
+            return
+
+    try:
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        root_intro = await bus.introspect("org.bluez", "/")
+        om = bus.get_proxy_object("org.bluez", "/", root_intro).get_interface("org.freedesktop.DBus.ObjectManager")
+        managed = await om.call_get_managed_objects()
+        adapter_name = os.environ.get("MESHMAPS_BLE_ADAPTER", "").strip() or "hci0"
+        adapter_path = _find_bluez_adapter_path(managed, adapter_name)
+        if not adapter_path:
+            sess["state"] = "failed"
+            sess["error"] = "No BlueZ Bluetooth adapter found on /org/bluez."
+            sess["ready_event"].set()
+            return
+
+        adapter_intro = await bus.introspect("org.bluez", adapter_path)
+        adapter_iface = bus.get_proxy_object("org.bluez", adapter_path, adapter_intro).get_interface("org.bluez.Adapter1")
+
+        dev_path, dev_props = _find_bluez_device_in_managed(managed, mac, adapter_path.rsplit("/", 1)[-1])
+        with _state_lock:
+            force_unpair = bool(re_pair or (mac in _auth_failed_addrs))
+
+        if dev_path and dev_props and dev_props.get("Paired") and not force_unpair:
+            print(f"[PAIR-V12] {mac} is already paired in BlueZ.", flush=True)
+            try:
+                d_intro = await bus.introspect("org.bluez", dev_path)
+                d_props_iface = bus.get_proxy_object("org.bluez", dev_path, d_intro).get_interface("org.freedesktop.DBus.Properties")
+                await d_props_iface.call_set("org.bluez.Device1", "Trusted", Variant("b", True))
+            except Exception:
+                pass
+            with _state_lock:
+                _recently_paired[mac] = time.time()
+                _auth_failed_addrs.discard(mac)
+                _bluez_paired_cache[mac] = (True, time.time())
+            sess["state"] = "paired"
+            sess["error"] = ""
+            sess["message"] = "Already paired in BlueZ."
+            sess["ready_event"].set()
+            return
+
+        if dev_path and force_unpair:
+            print(f"[PAIR-V12] Removing stale BlueZ BLE bond on {mac} before fresh PIN pairing...", flush=True)
+            try:
+                await adapter_iface.call_remove_device(dev_path)
+            except Exception as ue:
+                print(f"[PAIR-V12] BlueZ remove_device note for {mac}: {ue}", flush=True)
+            dev_path = None
+            dev_props = None
+            with _state_lock:
+                _bluez_paired_cache[mac] = (False, time.time())
+            await asyncio.sleep(1.2)
+
+        if not dev_path:
+            print(f"[PAIR-V12] Scanning BlueZ on {adapter_path} for {mac} before pairing...", flush=True)
+            try:
+                await adapter_iface.call_set_discovery_filter({"Transport": Variant("s", "le")})
+            except Exception:
+                pass
+            try:
+                await adapter_iface.call_start_discovery()
+                discovering_started = True
+            except Exception:
+                pass
+            deadline = time.time() + 10.0
+            while time.time() < deadline and not sess.get("cancelled"):
+                await asyncio.sleep(0.35)
+                managed = await om.call_get_managed_objects()
+                dev_path, dev_props = _find_bluez_device_in_managed(managed, mac, adapter_path.rsplit("/", 1)[-1])
+                if dev_path:
+                    break
+            if discovering_started:
+                discovering_started = False
+                try:
+                    await adapter_iface.call_stop_discovery()
+                except Exception:
+                    pass
+                await asyncio.sleep(0.45)
+
+        if sess.get("cancelled"):
+            sess["state"] = "cancelled"
+            sess["ready_event"].set()
+            return
+
+        if not dev_path:
+            sess["state"] = "failed"
+            sess["error"] = f"Radio {mac} was not seen advertising over BLE. Ensure it is powered and not connected to another device."
+            sess["ready_event"].set()
+            return
+
+        d_intro = await bus.introspect("org.bluez", dev_path)
+        d_obj = bus.get_proxy_object("org.bluez", dev_path, d_intro)
+        dev_iface = d_obj.get_interface("org.bluez.Device1")
+        dev_props_iface = d_obj.get_interface("org.freedesktop.DBus.Properties")
+
+        if dev_props and dev_props.get("Connected"):
+            try:
+                await dev_iface.call_disconnect()
+                await asyncio.sleep(0.8)
+            except Exception:
+                pass
+
+        agent = _BlueZPairAgent()
+        agent_path = f"/com/meshmaps/agent_{int(time.time() * 1000)}"
+        bus.export(agent_path, agent)
+        bz_intro = await bus.introspect("org.bluez", "/org/bluez")
+        am_iface = bus.get_proxy_object("org.bluez", "/org/bluez", bz_intro).get_interface("org.bluez.AgentManager1")
+        await am_iface.call_register_agent(agent_path, "KeyboardDisplay")
+        try:
+            await am_iface.call_request_default_agent(agent_path)
+        except Exception:
+            pass
+
+        print(f"[PAIR-V12] Starting BlueZ Device1.Pair() ceremony on {mac} ({dev_path})...", flush=True)
+        try:
+            await asyncio.wait_for(dev_iface.call_pair(), timeout=35.0)
+        except DBusError as de:
+            if "AlreadyExists" not in str(getattr(de, "type", "")) and "AlreadyExists" not in str(de):
+                raise
+
+        try:
+            await dev_props_iface.call_set("org.bluez.Device1", "Trusted", Variant("b", True))
+        except Exception:
+            pass
+        try:
+            await dev_iface.call_disconnect()
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+
+        with _state_lock:
+            _recently_paired[mac] = time.time()
+            _auth_failed_addrs.discard(mac)
+            _bluez_paired_cache[mac] = (True, time.time())
+        sess["state"] = "paired"
+        sess["error"] = ""
+        sess["message"] = f"Successfully paired {mac}!"
+        print(f"[PAIR-V12] BlueZ pairing succeeded for {mac}!", flush=True)
+        sess["ready_event"].set()
+    except asyncio.TimeoutError:
+        sess["state"] = "failed"
+        sess["error"] = "BlueZ BLE pairing timed out waiting for radio."
+        sess["ready_event"].set()
+    except Exception as e:
+        err_s = str(e)
+        print(f"[PAIR-V12] BlueZ pairing failed for {mac}: {err_s}", flush=True)
+        if sess.get("state") in ("cancelled", "timeout"):
+            if not sess.get("error"):
+                sess["error"] = "Pairing cancelled or timed out."
+        else:
+            sess["state"] = "failed"
+            sess["error"] = f"BlueZ BLE pairing failed ({err_s}). For ThinkNode M6, try PIN 123456, 1234, or 0000."
+        sess["ready_event"].set()
+    finally:
+        tmr = sess.pop("watchdog_handle", None)
+        if tmr is not None:
+            try:
+                tmr.cancel()
+            except Exception:
+                pass
+        if discovering_started and adapter_iface is not None:
+            try:
+                await adapter_iface.call_stop_discovery()
+            except Exception:
+                pass
+        if am_iface is not None and agent_path is not None:
+            try:
+                await am_iface.call_unregister_agent(agent_path)
+            except Exception:
+                pass
+        if bus is not None and agent is not None and agent_path is not None:
+            try:
+                bus.unexport(agent_path, agent)
+            except Exception:
+                pass
+        if bus is not None:
+            try:
+                bus.disconnect()
+            except Exception:
+                pass
+        with _state_lock:
+            if _live_deferral_sessions.get(mac) is sess:
+                _live_deferral_sessions.pop(mac, None)
+        sess.pop("bluez_pin_future", None)
+        sess["done_event"].set()
+        with _state_lock:
+            _pairing_guard_until = min(_pairing_guard_until, time.time() + 2.5)
+
+
 async def _run_interactive_pair_ceremony_locked(sess: dict, re_pair: bool):
     global _pairing_guard_until, _active_session
     mac = sess["address"]
     wf, wbt, wde = _load_winrt_ble()
     if wbt is None or wde is None:
+        if _has_bluez_dbus():
+            return await _run_bluez_pair_ceremony_locked(sess, re_pair)
         sess["state"] = "failed"
-        sess["error"] = "WinRT BLE libraries unavailable in current Python environment."
+        sess["error"] = "Neither WinRT BLE nor Linux BlueZ D-Bus libraries are available."
         sess["ready_event"].set()
         sess["done_event"].set()
         return
@@ -757,6 +1160,27 @@ def _submit_pin_once(mac: str, clean_pin: str, re_pair: bool = False) -> dict:
 
     if sess.get("state") == "submitting":
         sess["done_event"].wait(timeout=16.0)
+        if sess.get("state") == "paired":
+            time.sleep(1.2)
+        return _serialize_session(sess)
+
+    bz_fut = sess.pop("bluez_pin_future", None)
+    if bz_fut is not None:
+        tmr = sess.pop("watchdog_handle", None)
+        if tmr is not None:
+            try:
+                tmr.cancel()
+            except Exception:
+                pass
+        sess["submitted_pin"] = True
+        sess["last_pin_tried"] = clean_pin
+        sess["state"] = "submitting"
+        lp = _ensure_pair_loop()
+        def _resolve_bz(f=bz_fut, p_val=clean_pin):
+            if not f.done():
+                f.set_result(p_val)
+        lp.call_soon_threadsafe(_resolve_bz)
+        sess["done_event"].wait(timeout=18.0)
         if sess.get("state") == "paired":
             time.sleep(1.2)
         return _serialize_session(sess)

@@ -2,7 +2,7 @@
 <network-security-config>
     <!-- Enforce HTTPS for all external internet traffic -->
     <base-config cleartextTrafficPermitted="false" />
-    <!-- Permit loopback HTTP strictly for the on-device 127.0.0.1:8450 Meshtastic Web bridge -->
+    <!-- Permit loopback traffic for local on-device relay/tile connections -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>

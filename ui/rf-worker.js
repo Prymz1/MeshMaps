@@ -14,7 +14,57 @@
   var TX_AGL_M = 5.5;
   var RX_AGL_M = 1.8;
   var MAST_HEIGHTS_M = [3, 6, 9, 12, 15, 18, 24, 30];
+  var DEFAULT_RF_LIVE_WINDOW_SEC = 7200;
   var FSPL_CONST = 32.45 + 20 * Math.log10(FREQ_MHZ);
+  function normalizeRfLiveWindowSec(raw) {
+    if (raw === void 0) return DEFAULT_RF_LIVE_WINDOW_SEC;
+    if (raw === null) return null;
+    if (typeof raw === "number") {
+      if (!Number.isFinite(raw)) return null;
+      if (raw <= 0 || raw > 604800 * 4) return null;
+      return Math.round(raw);
+    }
+    const s = String(raw).trim().toLowerCase();
+    if (!s) return DEFAULT_RF_LIVE_WINDOW_SEC;
+    if (s === "all" || s === "0" || s === "-1" || s === "none" || s === "off" || s === "infinity") {
+      return null;
+    }
+    const n = Number(s);
+    if (!Number.isFinite(n)) return DEFAULT_RF_LIVE_WINDOW_SEC;
+    if (n <= 0 || n > 604800 * 4) return null;
+    return Math.round(n);
+  }
+  function collectRecentTracedNodeIds(traces, liveWindowSec, nowSec) {
+    const tracedIds = /* @__PURE__ */ new Set();
+    for (const tr of Object.values(traces || {})) {
+      if (!tr || tr.status !== "traced" || !Array.isArray(tr.path) || tr.path.length < 2) continue;
+      const rawTs = typeof tr.ts === "number" ? tr.ts : typeof tr.updated === "number" ? tr.updated : 0;
+      const trSec = rawTs > 1e11 ? rawTs / 1e3 : rawTs;
+      if (liveWindowSec !== null && trSec > 0 && Math.max(0, nowSec - trSec) > liveWindowSec) {
+        continue;
+      }
+      for (const pid of tr.path) {
+        if (pid) tracedIds.add(String(pid).toLowerCase());
+      }
+    }
+    return tracedIds;
+  }
+  function isRfNodeLive(node, liveWindowSec, recentTracedIds, nowSec) {
+    if (!node) return false;
+    if (node.isLocalActive) return true;
+    if (liveWindowSec === null) return true;
+    if (node._rfProvenLive) return true;
+    if (recentTracedIds.has(node.id.toLowerCase())) return true;
+    const rawLh = typeof node.lastHeard === "number" ? node.lastHeard : 0;
+    if (Number.isFinite(rawLh) && rawLh > 0) {
+      const lhSec = rawLh > 1e11 ? rawLh / 1e3 : rawLh;
+      return Math.max(0, nowSec - lhSec) <= liveWindowSec;
+    }
+    if (typeof node.ageSec === "number" && Number.isFinite(node.ageSec)) {
+      return node.ageSec >= 0 && node.ageSec <= liveWindowSec;
+    }
+    return false;
+  }
   function haversineKm(lat1, lon1, lat2, lon2) {
     const toRad = Math.PI / 180;
     const p1 = lat1 * toRad;
@@ -487,11 +537,87 @@
       meanErpDeltaDb: calibratedNodes > 0 ? Math.round(sumErp / calibratedNodes * 10) / 10 : 0
     };
   }
+  function smoothContourChain(pts, isClosed) {
+    const dedup = (arr, closed) => {
+      const res = [];
+      for (const p of arr) {
+        const prev = res[res.length - 1];
+        if (!prev || Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 1e-7) {
+          res.push([p[0], p[1]]);
+        }
+      }
+      if (closed && res.length >= 2) {
+        const first = res[0];
+        const last = res[res.length - 1];
+        if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 1e-7) {
+          res.pop();
+        }
+      }
+      return res;
+    };
+    let cur = dedup(pts, isClosed);
+    if (isClosed ? cur.length < 4 : cur.length < 3) return [];
+    const laplacianPass = (src, factor) => {
+      const n = src.length;
+      const out = new Array(n);
+      for (let i = 0; i < n; i++) {
+        if (!isClosed && (i === 0 || i === n - 1)) {
+          out[i] = [src[i][0], src[i][1]];
+          continue;
+        }
+        const pPrev = src[(i - 1 + n) % n];
+        const pCur = src[i];
+        const pNext = src[(i + 1) % n];
+        const avgX = 0.5 * (pPrev[0] + pNext[0]);
+        const avgY = 0.5 * (pPrev[1] + pNext[1]);
+        out[i] = [pCur[0] + factor * (avgX - pCur[0]), pCur[1] + factor * (avgY - pCur[1])];
+      }
+      return out;
+    };
+    for (let pass = 0; pass < 2; pass++) {
+      cur = laplacianPass(cur, 0.45);
+      cur = laplacianPass(cur, -0.473);
+    }
+    for (let sub = 0; sub < 2; sub++) {
+      const n = cur.length;
+      if (n < 3) break;
+      const next = [];
+      if (isClosed) {
+        for (let i = 0; i < n; i++) {
+          const a = cur[i];
+          const b = cur[(i + 1) % n];
+          next.push([0.75 * a[0] + 0.25 * b[0], 0.75 * a[1] + 0.25 * b[1]]);
+          next.push([0.25 * a[0] + 0.75 * b[0], 0.25 * a[1] + 0.75 * b[1]]);
+        }
+      } else {
+        next.push([cur[0][0], cur[0][1]]);
+        for (let i = 0; i < n - 1; i++) {
+          const a = cur[i];
+          const b = cur[i + 1];
+          next.push([0.75 * a[0] + 0.25 * b[0], 0.75 * a[1] + 0.25 * b[1]]);
+          next.push([0.25 * a[0] + 0.75 * b[0], 0.25 * a[1] + 0.75 * b[1]]);
+        }
+        next.push([cur[n - 1][0], cur[n - 1][1]]);
+      }
+      cur = next;
+    }
+    const rounded = dedup(
+      cur.map(([x, y]) => [Math.round(x * 1e6) / 1e6, Math.round(y * 1e6) / 1e6]),
+      isClosed
+    );
+    if (isClosed) {
+      if (rounded.length < 4) return [];
+      rounded.push([rounded[0][0], rounded[0][1]]);
+      return rounded;
+    }
+    return rounded.length >= 2 ? rounded : [];
+  }
   function solveSplatHeatmapAndLinks(rawNodes, traces, dem, options = {}) {
-    const nowSec = Math.floor(Date.now() / 1e3);
+    const nowSec = typeof options.nowSec === "number" && Number.isFinite(options.nowSec) ? Math.floor(options.nowSec) : Math.floor(Date.now() / 1e3);
     const viewMode = options.viewMode || "dbm";
     const scopeMode = options.scopeMode || "reachable";
     const contoursOn = Boolean(options.contoursOn);
+    const effLiveWinSec = normalizeRfLiveWindowSec(options.liveWindowSec);
     const valid = rawNodes.filter(
       (n) => typeof n.lat === "number" && typeof n.lon === "number" && Number.isFinite(n.lat) && Number.isFinite(n.lon) && !(Math.abs(n.lat) < 1e-4 && Math.abs(n.lon) < 1e-4)
     );
@@ -552,33 +678,49 @@
         const myEm = basePool.find((em) => em.node.isLocalActive) || basePool[0];
         emitters = myEm ? [myEm] : [];
       } else {
-        const tracedNodeIds = /* @__PURE__ */ new Set();
-        for (const tr of Object.values(traces || {})) {
-          if (tr?.status === "traced" && Array.isArray(tr.path)) {
-            for (const pid of tr.path) tracedNodeIds.add(String(pid).toLowerCase());
-          }
-        }
+        const tracedNodeIds = collectRecentTracedNodeIds(traces, effLiveWinSec, nowSec);
         let pool = basePool;
         if (scopeMode === "reachable") {
-          const candidates = basePool.filter((em) => {
-            const n = em.node;
-            const idLow = n.id.toLowerCase();
-            if (n.isLocalActive || em.isHighSite || tracedNodeIds.has(idLow)) return true;
-            if (n.hopsAway !== null && n.hopsAway !== void 0 && n.hopsAway <= 2) return true;
-            if (n.lastHeard && nowSec - n.lastHeard <= 14400) return true;
-            return false;
-          });
-          if (candidates.length > 0) pool = candidates;
+          pool = basePool.filter(
+            (em) => isRfNodeLive(em.node, effLiveWinSec, tracedNodeIds, nowSec)
+          );
         }
         pool.sort((a, b) => {
           const score = (e) => (e.node.isLocalActive ? 1e3 : 0) + (e.isHighSite ? 500 : 0) + (tracedNodeIds.has(e.node.id.toLowerCase()) ? 200 : 0) + e.erpOffsetDb * 5;
           return score(b) - score(a);
         });
-        emitters = pool.slice(0, scopeMode === "all_nodes" ? 24 : 18);
+        emitters = pool.slice(0, scopeMode === "all_nodes" || effLiveWinSec === null ? 24 : 18);
       }
     }
     if (emitters.length === 0) {
-      emitters = [Array.from(cal.byId.values())[0]];
+      const emptyMeta = {
+        anchoredLinks: cal.anchoredLinks,
+        calibratedNodes: cal.calibratedNodes,
+        medianResidualDb: cal.medianResidualDb,
+        meanErpDeltaDb: cal.meanErpDeltaDb,
+        mode,
+        viewMode,
+        scopeMode,
+        contoursOn,
+        liveWindowSec: effLiveWinSec,
+        focusNodeId: mode === "viewshed" ? focusIdClean : void 0,
+        focusNodeName,
+        emitterCount: 0
+      };
+      return {
+        coverageGeoJson: {
+          type: "FeatureCollection",
+          generated: nowSec,
+          node_count: valid.length,
+          dem_connected: demConnected,
+          buildings_3d: false,
+          buildings_count: 0,
+          splat_active: false,
+          calibration: emptyMeta,
+          features: linkFeatures
+        },
+        splat: null
+      };
     }
     let minLat = 90;
     let maxLat = -90;
@@ -774,6 +916,7 @@
         rgba[o + 3] = a;
       }
     }
+    const contourField = smoothField5x5(smoothField5x5(smoothedAll, nx, ny), nx, ny);
     const contourLevels = [
       { dbm: -128, color: "#fb7185", label: "-128 dBm" },
       { dbm: -120, color: "#facc15", label: "-120 dBm" },
@@ -781,12 +924,17 @@
       { dbm: -100, color: "#67e8f9", label: "-100 dBm" }
     ];
     const contourFeatures = [];
-    const stride = 3;
+    const stride = 2;
     const gxMax = Math.floor((nx - 1) / stride);
     const gyMax = Math.floor((ny - 1) / stride);
+    const latticeW = gxMax + 1;
+    const horizOffset = (gyMax + 1) * latticeW;
+    const hKey = (gx, gy) => gy * latticeW + gx;
+    const vKey = (gx, gy) => horizOffset + gy * latticeW + gx;
+    const normScalar = (v) => v < -160 ? -138 : v;
     const interpFrac = (va, vb, lv) => {
-      const a = va < -160 ? -138 : va;
-      const b = vb < -160 ? -138 : vb;
+      const a = normScalar(va);
+      const b = normScalar(vb);
       return clamp((lv - a) / (Math.abs(b - a) < 1e-4 ? 1e-4 : b - a), 0, 1);
     };
     const gridToLonLat = (fx, fy) => {
@@ -795,16 +943,14 @@
       const r1 = Math.min(ny - 1, r0 + 1);
       const wy = clamp(fy - r0, 0, 1);
       const lat = rowLat[r0] * (1 - wy) + rowLat[r1] * wy;
-      return [Math.round(lon * 1e5) / 1e5, Math.round(lat * 1e5) / 1e5];
+      return [lon, lat];
     };
     for (const spec of contourLevels) {
       const lv = spec.dbm;
       const adj = /* @__PURE__ */ new Map();
       const ptByKey = /* @__PURE__ */ new Map();
       let edgeSeq = 0;
-      const addSeg = (pA, pB) => {
-        const kA = `${pA[0]},${pA[1]}`;
-        const kB = `${pB[0]},${pB[1]}`;
+      const addSeg = (kA, pA, kB, pB) => {
         if (kA === kB) return;
         const eid = edgeSeq++;
         ptByKey.set(kA, pA);
@@ -828,13 +974,17 @@
         for (let gx = 0; gx < gxMax; gx++) {
           const x0 = gx * stride;
           const x1 = x0 + stride;
-          const tl = smoothedAll[y0 * nx + x0];
-          const tr = smoothedAll[y0 * nx + x1];
-          const br = smoothedAll[y1 * nx + x1];
-          const bl = smoothedAll[y1 * nx + x0];
+          const tl = contourField[y0 * nx + x0];
+          const tr = contourField[y0 * nx + x1];
+          const br = contourField[y1 * nx + x1];
+          const bl = contourField[y1 * nx + x0];
           if (tl < -160 && tr < -160 && br < -160 && bl < -160) continue;
           const mask = (tl >= lv ? 8 : 0) | (tr >= lv ? 4 : 0) | (br >= lv ? 2 : 0) | (bl >= lv ? 1 : 0);
           if (mask === 0 || mask === 15) continue;
+          const kTop = hKey(gx, gy);
+          const kRight = vKey(gx + 1, gy);
+          const kBot = hKey(gx, gy + 1);
+          const kLeft = vKey(gx, gy);
           const pTop = () => gridToLonLat(x0 + interpFrac(tl, tr, lv) * stride, y0);
           const pRight = () => gridToLonLat(x1, y0 + interpFrac(tr, br, lv) * stride);
           const pBot = () => gridToLonLat(x0 + interpFrac(bl, br, lv) * stride, y1);
@@ -842,59 +992,88 @@
           switch (mask) {
             case 1:
             case 14:
-              addSeg(pLeft(), pBot());
+              addSeg(kLeft, pLeft(), kBot, pBot());
               break;
             case 2:
             case 13:
-              addSeg(pBot(), pRight());
+              addSeg(kBot, pBot(), kRight, pRight());
               break;
             case 3:
             case 12:
-              addSeg(pLeft(), pRight());
+              addSeg(kLeft, pLeft(), kRight, pRight());
               break;
             case 4:
             case 11:
-              addSeg(pTop(), pRight());
+              addSeg(kTop, pTop(), kRight, pRight());
               break;
-            case 5:
-              addSeg(pLeft(), pTop());
-              addSeg(pBot(), pRight());
+            case 5: {
+              const centerVal = 0.25 * (normScalar(tl) + normScalar(tr) + normScalar(br) + normScalar(bl));
+              if (centerVal >= lv) {
+                addSeg(kLeft, pLeft(), kTop, pTop());
+                addSeg(kBot, pBot(), kRight, pRight());
+              } else {
+                addSeg(kTop, pTop(), kRight, pRight());
+                addSeg(kLeft, pLeft(), kBot, pBot());
+              }
               break;
+            }
             case 6:
             case 9:
-              addSeg(pTop(), pBot());
+              addSeg(kTop, pTop(), kBot, pBot());
               break;
             case 7:
             case 8:
-              addSeg(pLeft(), pTop());
+              addSeg(kLeft, pLeft(), kTop, pTop());
               break;
-            case 10:
-              addSeg(pTop(), pRight());
-              addSeg(pLeft(), pBot());
+            case 10: {
+              const centerVal = 0.25 * (normScalar(tl) + normScalar(tr) + normScalar(br) + normScalar(bl));
+              if (centerVal >= lv) {
+                addSeg(kTop, pTop(), kRight, pRight());
+                addSeg(kLeft, pLeft(), kBot, pBot());
+              } else {
+                addSeg(kLeft, pLeft(), kTop, pTop());
+                addSeg(kBot, pBot(), kRight, pRight());
+              }
               break;
+            }
           }
         }
       }
       if (edgeSeq > 0) {
         const usedEdges = new Uint8Array(edgeSeq);
         const lines = [];
+        const traceFrom = (startKey, firstEdge) => {
+          usedEdges[firstEdge.edgeId] = 1;
+          const chain = [ptByKey.get(startKey), firstEdge.pt];
+          let curKey = firstEdge.key;
+          let guard = 0;
+          while (guard++ < 3e4) {
+            if (curKey === startKey) break;
+            const nextList = adj.get(curKey);
+            const nxt = nextList?.find((e) => !usedEdges[e.edgeId]);
+            if (!nxt) break;
+            usedEdges[nxt.edgeId] = 1;
+            chain.push(nxt.pt);
+            curKey = nxt.key;
+          }
+          const isClosed = curKey === startKey && chain.length >= 4;
+          if (isClosed) {
+            const smoothedRing = smoothContourChain(chain.slice(0, -1), true);
+            if (smoothedRing.length >= 5) lines.push(smoothedRing);
+          } else if (chain.length >= 4) {
+            const smoothedOpen = smoothContourChain(chain, false);
+            if (smoothedOpen.length >= 2) lines.push(smoothedOpen);
+          }
+        };
+        for (const [startKey, neighbors] of adj.entries()) {
+          if (neighbors.length !== 1) continue;
+          const firstEdge = neighbors[0];
+          if (!usedEdges[firstEdge.edgeId]) traceFrom(startKey, firstEdge);
+        }
         for (const [startKey, neighbors] of adj.entries()) {
           for (const firstEdge of neighbors) {
             if (usedEdges[firstEdge.edgeId]) continue;
-            usedEdges[firstEdge.edgeId] = 1;
-            const chain = [ptByKey.get(startKey), firstEdge.pt];
-            let curKey = firstEdge.key;
-            while (true) {
-              const nextList = adj.get(curKey);
-              const nxt = nextList?.find((e) => !usedEdges[e.edgeId]);
-              if (!nxt) break;
-              usedEdges[nxt.edgeId] = 1;
-              chain.push(nxt.pt);
-              curKey = nxt.key;
-            }
-            if (chain.length >= 4) {
-              lines.push(chain);
-            }
+            traceFrom(startKey, firstEdge);
           }
         }
         if (lines.length > 0) {
@@ -929,6 +1108,7 @@
       viewMode,
       scopeMode,
       contoursOn,
+      liveWindowSec: effLiveWinSec,
       focusNodeId: mode === "viewshed" ? focusIdClean : void 0,
       focusNodeName,
       emitterCount: emitters.length
@@ -1313,7 +1493,9 @@
   }
   function computeOptimalRelaySites(rawNodes, traces, sweepsCount, dem, options = {}) {
     const t0 = Date.now();
-    const nowSec = Math.floor(t0 / 1e3);
+    const nowSec = typeof options.nowSec === "number" && Number.isFinite(options.nowSec) ? Math.floor(options.nowSec) : Math.floor(t0 / 1e3);
+    const effLiveWinSec = normalizeRfLiveWindowSec(options.liveWindowSec);
+    const recentTracedIds = collectRecentTracedNodeIds(traces, effLiveWinSec, nowSec);
     const topK = clamp(options.topK ?? 5, 1, 8);
     const nodes = [];
     for (const n of rawNodes) {
@@ -1340,7 +1522,7 @@
         short: n.shortName || n.id.slice(-4),
         lat: n.lat,
         lon: n.lon,
-        isLive: Boolean(n.isLocalActive || n.lastHeard && nowSec - n.lastHeard <= 14400),
+        isLive: isRfNodeLive(n, effLiveWinSec, recentTracedIds, nowSec),
         isLocal: Boolean(n.isLocalActive),
         isKing: Boolean(n.isKing || role.includes("ROUTER") || role.includes("REPEATER")),
         statusTag,
@@ -1494,7 +1676,8 @@
           rasterSize: req.options?.rasterSize ?? 448,
           viewMode: req.options?.viewMode ?? "dbm",
           scopeMode: req.options?.scopeMode ?? "reachable",
-          contoursOn: Boolean(req.options?.contoursOn)
+          contoursOn: Boolean(req.options?.contoursOn),
+          liveWindowSec: req.options?.liveWindowSec
         });
         const connectedness = computeConnectednessScore(req.nodes, coverageGeoJson, req.traces || {});
         const transfer = [];

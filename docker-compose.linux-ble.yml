@@ -1,3 +1,5 @@
+# Linux / Raspberry Pi BlueZ D-Bus passthrough for BLE radio discovery & GATT
+# Usage: docker compose -f docker-compose.yml -f docker-compose.linux-ble.yml up -d
 services:
   meshmaps-bridge:
     volumes:

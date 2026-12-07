@@ -4,7 +4,57 @@
   var FREQ_MHZ = 906.875;
   var LAMBDA_M = 299.792458 / FREQ_MHZ;
   var REFF_M = 6371e3 * 4 / 3;
+  var DEFAULT_RF_LIVE_WINDOW_SEC = 7200;
   var FSPL_CONST = 32.45 + 20 * Math.log10(FREQ_MHZ);
+  function normalizeRfLiveWindowSec(raw) {
+    if (raw === void 0) return DEFAULT_RF_LIVE_WINDOW_SEC;
+    if (raw === null) return null;
+    if (typeof raw === "number") {
+      if (!Number.isFinite(raw)) return null;
+      if (raw <= 0 || raw > 604800 * 4) return null;
+      return Math.round(raw);
+    }
+    const s = String(raw).trim().toLowerCase();
+    if (!s) return DEFAULT_RF_LIVE_WINDOW_SEC;
+    if (s === "all" || s === "0" || s === "-1" || s === "none" || s === "off" || s === "infinity") {
+      return null;
+    }
+    const n = Number(s);
+    if (!Number.isFinite(n)) return DEFAULT_RF_LIVE_WINDOW_SEC;
+    if (n <= 0 || n > 604800 * 4) return null;
+    return Math.round(n);
+  }
+  function collectRecentTracedNodeIds(traces, liveWindowSec, nowSec) {
+    const tracedIds = /* @__PURE__ */ new Set();
+    for (const tr of Object.values(traces || {})) {
+      if (!tr || tr.status !== "traced" || !Array.isArray(tr.path) || tr.path.length < 2) continue;
+      const rawTs = typeof tr.ts === "number" ? tr.ts : typeof tr.updated === "number" ? tr.updated : 0;
+      const trSec = rawTs > 1e11 ? rawTs / 1e3 : rawTs;
+      if (liveWindowSec !== null && trSec > 0 && Math.max(0, nowSec - trSec) > liveWindowSec) {
+        continue;
+      }
+      for (const pid of tr.path) {
+        if (pid) tracedIds.add(String(pid).toLowerCase());
+      }
+    }
+    return tracedIds;
+  }
+  function isRfNodeLive(node, liveWindowSec, recentTracedIds, nowSec) {
+    if (!node) return false;
+    if (node.isLocalActive) return true;
+    if (liveWindowSec === null) return true;
+    if (node._rfProvenLive) return true;
+    if (recentTracedIds.has(node.id.toLowerCase())) return true;
+    const rawLh = typeof node.lastHeard === "number" ? node.lastHeard : 0;
+    if (Number.isFinite(rawLh) && rawLh > 0) {
+      const lhSec = rawLh > 1e11 ? rawLh / 1e3 : rawLh;
+      return Math.max(0, nowSec - lhSec) <= liveWindowSec;
+    }
+    if (typeof node.ageSec === "number" && Number.isFinite(node.ageSec)) {
+      return node.ageSec >= 0 && node.ageSec <= liveWindowSec;
+    }
+    return false;
+  }
   function haversineKm(lat1, lon1, lat2, lon2) {
     const toRad = Math.PI / 180;
     const p1 = lat1 * toRad;
@@ -73,6 +123,48 @@
 
   // src/rf-worker-client.ts
   var DEM_ZOOM = 11;
+  var WORKER_REQUEST_TIMEOUT_MS = 45e3;
+  function readDomLiveWindowSec() {
+    try {
+      const sel = typeof document !== "undefined" ? document.getElementById("selLiveWin") : null;
+      if (sel && sel.value !== "") {
+        return normalizeRfLiveWindowSec(sel.value);
+      }
+    } catch {
+    }
+    return DEFAULT_RF_LIVE_WINDOW_SEC;
+  }
+  function ensureDefaultPresetV382() {
+    try {
+      if (localStorage.getItem("mm_default_preset_v382") === "1") return;
+      localStorage.setItem("meshmaps_basemap", "ofm:dark");
+      localStorage.setItem("mm_rf_view_mode", "dbm");
+      localStorage.setItem("mm_rf_scope_mode", "reachable");
+      localStorage.setItem("mm_rf_contours_on", "0");
+      localStorage.setItem("mm_rf_trace_glow_v1", "1");
+      localStorage.setItem("mm_rf_splat_opacity", "0.5");
+      localStorage.setItem("mm_dist_unit", "mi");
+      localStorage.setItem("mm_subcard_rf-heatmap", "1");
+      localStorage.setItem("mm_subcard_layers", "1");
+      localStorage.setItem("mm_layers_collapsed_v1", '["rfLegend"]');
+      [
+        "chkRf",
+        "chkTraceRf",
+        "chkPaths",
+        "chkKings",
+        "chk3D",
+        "chkTerrain",
+        "chkTrails",
+        "chkBike",
+        "chkRail",
+        "chkSat",
+        "chkRoads"
+      ].forEach((id) => localStorage.removeItem("mm_layer_" + id));
+      localStorage.setItem("mm_default_preset_v382", "1");
+    } catch {
+    }
+  }
+  ensureDefaultPresetV382();
   function readStoredViewMode() {
     try {
       const v = localStorage.getItem("mm_rf_view_mode");
@@ -98,6 +190,7 @@
     focusNodeId = null;
     viewMode = readStoredViewMode();
     scopeMode = readStoredScopeMode();
+    liveWindowSec = readDomLiveWindowSec();
     contoursOn = (() => {
       try {
         return localStorage.getItem("mm_rf_contours_on") === "1";
@@ -105,7 +198,17 @@
         return false;
       }
     })();
-    rasterOpacity = Number(localStorage.getItem("mm_rf_splat_opacity") || "0.74") || 0.74;
+    rasterOpacity = (() => {
+      try {
+        const raw = localStorage.getItem("mm_rf_splat_opacity");
+        if (raw !== null) {
+          const n = Number(raw);
+          if (Number.isFinite(n) && n >= 0.15 && n <= 1) return n;
+        }
+      } catch {
+      }
+      return 0.5;
+    })();
     latestSplatOverlay = null;
     splatCanvas = null;
     quadCanvases = [];
@@ -145,15 +248,31 @@
       this.focusNodeId = norm;
       this.cachedSig = "";
     }
+    getLiveWindowSec() {
+      return this.liveWindowSec;
+    }
+    setLiveWindowSec(winSec) {
+      const next = normalizeRfLiveWindowSec(winSec);
+      if (next === this.liveWindowSec) return false;
+      this.liveWindowSec = next;
+      this.cachedSig = "";
+      return true;
+    }
     getRfOptions() {
       return {
         viewMode: this.viewMode,
         scopeMode: this.scopeMode,
-        contoursOn: this.contoursOn
+        contoursOn: this.contoursOn,
+        liveWindowSec: this.liveWindowSec
       };
     }
     setRfOptions(opts) {
       let needResolve = false;
+      if ("liveWindowSec" in opts && opts.liveWindowSec !== void 0) {
+        if (this.setLiveWindowSec(opts.liveWindowSec)) {
+          needResolve = true;
+        }
+      }
       if (opts.viewMode && opts.viewMode !== this.viewMode) {
         this.viewMode = opts.viewMode;
         needResolve = true;
@@ -178,6 +297,12 @@
         }
         if (this.latestSplatOverlay) {
           this.applySplatToMapLibre(this.latestSplatOverlay);
+          for (const cb of this.onSplatListeners) {
+            try {
+              cb(this.latestSplatOverlay);
+            } catch {
+            }
+          }
         } else {
           needResolve = true;
         }
@@ -209,6 +334,8 @@
       this.latestSplatOverlay = next;
       if (next) {
         this.applySplatToMapLibre(next);
+      } else {
+        this.hideSplatOnMapLibre();
       }
       for (const cb of this.onSplatListeners) {
         try {
@@ -216,6 +343,39 @@
         } catch {
         }
       }
+    }
+    hideSplatOnMapLibre() {
+      const m = window.__mmMap;
+      if (!m || typeof m.getSource !== "function") return;
+      try {
+        let changed = false;
+        for (let idx = 0; idx < Math.max(4, this.activeQuadCount); idx++) {
+          const lid = `mm-splat-layer-${idx}`;
+          if (m.getLayer(lid) && m.getLayoutProperty?.(lid, "visibility") !== "none") {
+            m.setLayoutProperty(lid, "visibility", "none");
+            changed = true;
+          }
+        }
+        const contSrc = m.getSource("mm-rf-contours-src");
+        if (contSrc) {
+          contSrc.setData({ type: "FeatureCollection", features: [] });
+          changed = true;
+        }
+        for (const lid of ["mm-rf-contours-casing", "mm-rf-contours-line", "mm-rf-contours-label"]) {
+          if (m.getLayer(lid) && m.getLayoutProperty?.(lid, "visibility") !== "none") {
+            m.setLayoutProperty(lid, "visibility", "none");
+            changed = true;
+          }
+        }
+        if (changed) {
+          this.invalidateTerrainRtt(m);
+          m.triggerRepaint?.();
+        }
+      } catch {
+      }
+    }
+    clearSplatOverlay() {
+      this.emitSplatState(null);
     }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     invalidateTerrainRtt(m) {
@@ -297,7 +457,10 @@
       return out;
     }
     applySplatToMapLibre(state = this.latestSplatOverlay) {
-      if (!state || !this.splatCanvas) return;
+      if (!state || !this.splatCanvas) {
+        if (!state) this.hideSplatOnMapLibre();
+        return;
+      }
       const m = window.__mmMap;
       if (!m || typeof m.getSource !== "function") return;
       const rfChecked = Boolean(document.getElementById("chkRf")?.checked ?? true);
@@ -326,9 +489,21 @@
         }
         this.activeQuadCount = quads.length;
         const layers = m.getStyle?.()?.layers || [];
+        let lastSurfaceIdx = -1;
+        for (let i = 0; i < layers.length; i++) {
+          const lid = layers[i].id || "";
+          if (lid.startsWith("rf-") || lid.startsWith("paths-") || lid.startsWith("los-") || lid.startsWith("mm-")) {
+            continue;
+          }
+          if (layers[i].type === "background" || layers[i].type !== "symbol" && /^(water|waterway|water_|ocean|lake|river|landcover|landuse|earth|park|wetland|glacier|sand|grass|forest|runway|aeroway|roads_runway|roads_taxiway)/i.test(lid)) {
+            lastSurfaceIdx = i;
+          }
+        }
         const beforeId = layers.find(
-          (l) => (l.type === "line" || l.type === "symbol") && !l.id.startsWith("rf-") && !l.id.startsWith("paths-") && !l.id.startsWith("los-") && !l.id.startsWith("mm-rf-") && !l.id.startsWith("mm-splat-")
-        )?.id || layers.find((l) => l.type === "line" || l.type === "symbol")?.id;
+          (l, idx) => idx > lastSurfaceIdx && (l.type === "line" || l.type === "symbol" || l.type === "fill-extrusion" || /building/i.test(l.id)) && !l.id.startsWith("rf-") && !l.id.startsWith("paths-") && !l.id.startsWith("los-") && !l.id.startsWith("mm-rf-") && !l.id.startsWith("mm-splat-")
+        )?.id || layers.find(
+          (l) => (l.type === "symbol" || l.type === "fill-extrusion") && !l.id.startsWith("mm-")
+        )?.id;
         for (let idx = 0; idx < quads.length; idx++) {
           const q = quads[idx];
           let qCanvas = this.quadCanvases[idx];
@@ -440,7 +615,7 @@
         const fc = state.contoursGeoJson || { type: "FeatureCollection", features: [] };
         const existingContSrc = m.getSource("mm-rf-contours-src");
         if (!existingContSrc) {
-          m.addSource("mm-rf-contours-src", { type: "geojson", data: fc });
+          m.addSource("mm-rf-contours-src", { type: "geojson", data: fc, tolerance: 0.08 });
           this.appliedContoursRev = this.splatRevision;
           const layersNow = m.getStyle?.()?.layers || [];
           const contBeforeId = layersNow.find((l) => l.id === "paths-casing" || l.id === "los-casing")?.id;
@@ -450,7 +625,12 @@
               type: "line",
               source: "mm-rf-contours-src",
               layout: { visibility: contoursVis, "line-cap": "round", "line-join": "round" },
-              paint: { "line-color": "#060b14", "line-width": 3.4, "line-opacity": 0.86 }
+              paint: {
+                "line-color": "#060b14",
+                "line-width": ["interpolate", ["linear"], ["zoom"], 9, 2.8, 13, 3.8],
+                "line-opacity": 0.78,
+                "line-blur": 0.55
+              }
             },
             contBeforeId
           );
@@ -462,9 +642,9 @@
               layout: { visibility: contoursVis, "line-cap": "round", "line-join": "round" },
               paint: {
                 "line-color": ["get", "color"],
-                "line-width": 1.8,
-                "line-dasharray": [2.2, 1.4],
-                "line-opacity": 0.96
+                "line-width": ["interpolate", ["linear"], ["zoom"], 9, 1.35, 13, 1.95],
+                "line-opacity": 0.94,
+                "line-blur": 0.2
               }
             },
             contBeforeId
@@ -477,7 +657,8 @@
           const labelLayout = {
             visibility: contoursVis,
             "symbol-placement": "line",
-            "symbol-spacing": 210,
+            "symbol-spacing": 240,
+            "text-max-angle": 30,
             "text-field": ["get", "label"],
             "text-size": 10.5
           };
@@ -527,11 +708,12 @@
     }
     ensureWorker() {
       if (!this.worker) {
-        const w = new Worker("./rf-worker.js");
+        const w = new Worker("./rf-worker.js?v=20261206_100500");
         w.onmessage = (ev) => {
           const msg = ev.data || {};
           const waiter = this.pending.get(msg.id);
           if (!waiter) return;
+          clearTimeout(waiter.timer);
           this.pending.delete(msg.id);
           if (msg.ok) waiter.resolve(msg);
           else waiter.reject(new Error(msg.error || "RF Worker error"));
@@ -540,9 +722,14 @@
           if (this.worker === w) {
             this.worker = null;
           }
+          try {
+            w.terminate();
+          } catch {
+          }
           const entries = Array.from(this.pending.values());
           this.pending.clear();
           for (const waiter of entries) {
+            clearTimeout(waiter.timer);
             waiter.reject(new Error(reason));
           }
         };
@@ -555,6 +742,38 @@
         this.worker = w;
       }
       return this.worker;
+    }
+    postWorkerRequest(payload, timeoutMs = WORKER_REQUEST_TIMEOUT_MS) {
+      const w = this.ensureWorker();
+      const id = this.seq++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const timedOut = this.pending.get(id);
+          if (!timedOut) return;
+          this.pending.delete(id);
+          if (this.worker === w) {
+            this.worker = null;
+          }
+          try {
+            w.terminate();
+          } catch {
+          }
+          for (const [otherId, otherWaiter] of Array.from(this.pending.entries())) {
+            clearTimeout(otherWaiter.timer);
+            this.pending.delete(otherId);
+            otherWaiter.reject(new Error(`RF Worker restarted after ${timeoutMs}ms timeout`));
+          }
+          timedOut.reject(new Error(`RF Worker request ${String(payload.cmd || "unknown")} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        this.pending.set(id, { resolve, reject, timer });
+        try {
+          w.postMessage({ id, ...payload });
+        } catch (err) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
     }
     async decodeDemTile(z, x, y) {
       const key = `${z}/${x}/${y}`;
@@ -618,11 +837,14 @@
       return { zoom: activeZ, tiles, fallbackElevM };
     }
     computeSignature(nodes, traces) {
+      const nowSec = Math.floor(Date.now() / 1e3);
+      const tracedIds = collectRecentTracedNodeIds(traces, this.liveWindowSec, nowSec);
       const valid = nodes.filter((n) => typeof n.lat === "number" && typeof n.lon === "number" && !(n.lat === 0 && n.lon === 0)).map(
-        (n) => `${n.id}:${n.lat.toFixed(4)}:${n.lon.toFixed(4)}:${n.isKing ? 1 : 0}:${typeof n.snr === "number" ? Math.round(n.snr) : "x"}:${n.hopsAway ?? "x"}`
+        (n) => `${n.id}:${n.lat.toFixed(4)}:${n.lon.toFixed(4)}:${n.isKing ? 1 : 0}:${typeof n.snr === "number" ? Math.round(n.snr) : "x"}:${n.hopsAway ?? "x"}:L${isRfNodeLive(n, this.liveWindowSec, tracedIds, nowSec) ? 1 : 0}`
       ).sort().join("|");
       const trKeys = Object.entries(traces || {}).filter(([, t]) => t?.status === "traced" || t?.status === "failed").map(([k, t]) => `${k}:${t.status}:${(t.path || []).join(">")}`).sort().join("|");
-      return `${valid}#${trKeys}#focus=${this.focusNodeId || "mesh"}#vm=${this.viewMode}#sc=${this.scopeMode}`;
+      const lwKey = this.liveWindowSec === null ? "all" : String(this.liveWindowSec);
+      return `${valid}#${trKeys}#focus=${this.focusNodeId || "mesh"}#vm=${this.viewMode}#sc=${this.scopeMode}#lw=${lwKey}`;
     }
     async ensureFreshCoverage(nodes, traces) {
       const valid = nodes.filter(
@@ -646,27 +868,23 @@
       const scopeModeSnap = this.scopeMode;
       const contoursSnap = this.contoursOn;
       const focusSnap = this.focusNodeId;
+      const liveWinSnap = this.liveWindowSec;
       this.solvingCoverage = (async () => {
         try {
           const dem = await this.buildDemMapForNodes(valid);
-          const w = this.ensureWorker();
-          const id = this.seq++;
-          const res = await new Promise((resolve, reject) => {
-            this.pending.set(id, { resolve, reject });
-            w.postMessage({
-              id,
-              cmd: "solveCoverage",
-              nodes: valid,
-              traces,
-              dem,
-              options: {
-                focusNodeId: focusSnap,
-                rasterSize: 448,
-                viewMode: viewModeSnap,
-                scopeMode: scopeModeSnap,
-                contoursOn: contoursSnap
-              }
-            });
+          const res = await this.postWorkerRequest({
+            cmd: "solveCoverage",
+            nodes: valid,
+            traces,
+            dem,
+            options: {
+              focusNodeId: focusSnap,
+              rasterSize: 448,
+              viewMode: viewModeSnap,
+              scopeMode: scopeModeSnap,
+              contoursOn: contoursSnap,
+              liveWindowSec: liveWinSnap
+            }
           });
           this.cachedSig = sig;
           this.cachedCoverage = res.coverage || this.cachedCoverage;
@@ -682,6 +900,8 @@
                 contoursGeoJson: splatRaw.contoursGeoJson
               });
             }
+          } else {
+            this.clearSplatOverlay();
           }
         } catch {
         } finally {
@@ -705,23 +925,18 @@
       }
       const demNodes = isAudit ? [...valid, { id: "_audit", lat: options.customLat, lon: options.customLon }] : valid;
       const dem = await this.buildDemMapForNodes(demNodes);
-      const w = this.ensureWorker();
-      const id = this.seq++;
-      const res = await new Promise((resolve, reject) => {
-        this.pending.set(id, { resolve, reject });
-        w.postMessage({
-          id,
-          cmd: "solvePlanner",
-          nodes: valid,
-          traces,
-          sweepsCount,
-          dem,
-          options: {
-            topK: options.topK ?? 5,
-            customLat: options.customLat,
-            customLon: options.customLon
-          }
-        });
+      const res = await this.postWorkerRequest({
+        cmd: "solvePlanner",
+        nodes: valid,
+        traces,
+        sweepsCount,
+        dem,
+        options: {
+          topK: options.topK ?? 5,
+          customLat: options.customLat,
+          customLon: options.customLon,
+          liveWindowSec: this.liveWindowSec
+        }
       });
       const plannerRes = res.result || { ok: false };
       if (!isAudit && plannerRes.ok) {
@@ -742,6 +957,26 @@
     let lastNodes = [];
     let lastTraces = {};
     let syncInFlight = false;
+    let syncQueued = false;
+    let lastObservedDomWinVal = (() => {
+      try {
+        const sel = document.getElementById("selLiveWin");
+        return sel ? sel.value : null;
+      } catch {
+        return null;
+      }
+    })();
+    const syncDomLiveWindowIfChanged = () => {
+      try {
+        const sel = document.getElementById("selLiveWin");
+        if (sel && sel.value !== lastObservedDomWinVal) {
+          lastObservedDomWinVal = sel.value;
+          return rfClient.setLiveWindowSec(sel.value);
+        }
+      } catch {
+      }
+      return false;
+    };
     const ensureMapRef = () => {
       const w = window;
       if (!w.__mmMap && w.map && typeof w.map.getSource === "function") {
@@ -772,6 +1007,7 @@
           alt: typeof n.alt === "number" ? n.alt : typeof n.altitude === "number" ? n.altitude : void 0,
           role: typeof n.role === "string" ? n.role : void 0,
           lastHeard: typeof n.lastHeard === "number" ? n.lastHeard : typeof n.last_heard === "number" ? n.last_heard : void 0,
+          ageSec: typeof n.ageSec === "number" ? n.ageSec : void 0,
           snr: typeof n.snr === "number" ? n.snr : null,
           hopsAway: typeof n.hopsAway === "number" ? n.hopsAway : typeof n.hops_away === "number" ? n.hops_away : null,
           isLocalActive: Boolean(n.isLocalActive ?? n.is_local ?? n.isLocal),
@@ -787,20 +1023,26 @@
       for (const [k, val] of Object.entries(rawTraces)) {
         if (!val || typeof val !== "object") continue;
         const t = val;
+        const snrArr = Array.isArray(t.snrs) ? t.snrs : Array.isArray(t.snrTowards) ? t.snrTowards : void 0;
         out[k] = {
-          destId: typeof t.destId === "string" ? t.destId : typeof t.dest === "string" ? t.dest : k,
-          status: typeof t.status === "string" ? t.status : void 0,
+          destId: typeof t.destId === "string" ? t.destId : typeof t.to === "string" ? t.to : typeof t.dest === "string" ? t.dest : k,
+          status: typeof t.status === "string" && t.status ? t.status : Array.isArray(t.path) && t.path.length >= 2 ? "traced" : void 0,
           path: Array.isArray(t.path) ? t.path.map(String) : void 0,
-          snrs: Array.isArray(t.snrs) ? t.snrs.map(Number) : void 0,
-          ts: typeof t.ts === "number" ? t.ts : void 0
+          snrs: snrArr ? snrArr.map(Number) : void 0,
+          ts: typeof t.ts === "number" ? t.ts : typeof t.updated === "number" ? t.updated : void 0,
+          updated: typeof t.updated === "number" ? t.updated : void 0
         };
       }
       return out;
     };
     const pullLiveState = async () => {
+      syncDomLiveWindowIfChanged();
       try {
         const direct = window.__mmGetRfInput?.();
         if (direct && Array.isArray(direct.nodes)) {
+          if ("liveWindowSec" in direct && direct.liveWindowSec !== void 0) {
+            rfClient.setLiveWindowSec(direct.liveWindowSec);
+          }
           const nodes = normalizeNodes(direct.nodes);
           const traces = normalizeTraces(direct.traces || {});
           if (nodes.length > 0) {
@@ -828,7 +1070,10 @@
       return { nodes: lastNodes, traces: lastTraces };
     };
     const runCoverageSync = async () => {
-      if (syncInFlight) return;
+      if (syncInFlight) {
+        syncQueued = true;
+        return;
+      }
       syncInFlight = true;
       try {
         ensureMapRef();
@@ -839,11 +1084,25 @@
         rfClient.applySplatToMapLibre();
       } finally {
         syncInFlight = false;
+        if (syncQueued) {
+          syncQueued = false;
+          void runCoverageSync();
+        }
       }
     };
     rfClient.onSplatUpdated((state) => {
       ensureMapRef();
-      window.dispatchEvent(new CustomEvent("mm-splat-updated", { detail: state }));
+      const detail = state ?? {
+        cleared: true,
+        calibration: {
+          emitterCount: 0,
+          viewMode: rfClient.viewMode,
+          scopeMode: rfClient.scopeMode,
+          contoursOn: rfClient.contoursOn,
+          liveWindowSec: rfClient.liveWindowSec
+        }
+      };
+      window.dispatchEvent(new CustomEvent("mm-splat-updated", { detail }));
     });
     const api = {
       getRfOptions: () => rfClient.getRfOptions(),
@@ -852,6 +1111,47 @@
         if (changed) {
           await runCoverageSync();
         }
+      },
+      getLiveWindowSec: () => rfClient.getLiveWindowSec(),
+      setLiveWindowSec: async (winSec) => {
+        const norm = normalizeRfLiveWindowSec(winSec);
+        const changed = rfClient.setLiveWindowSec(norm);
+        try {
+          const sel = document.getElementById("selLiveWin");
+          if (sel) {
+            const targetVal = norm === null ? "all" : String(norm);
+            const hasOpt = Array.from(sel.options).some((o) => o.value === targetVal);
+            if (hasOpt && sel.value !== targetVal) {
+              sel.value = targetVal;
+            }
+            lastObservedDomWinVal = sel.value;
+          }
+        } catch {
+        }
+        if (changed || !rfClient.getLatestSplatOverlay()) {
+          await runCoverageSync();
+        }
+      },
+      setViewMode: async (mode) => {
+        await api.setRfOptions({ viewMode: mode });
+      },
+      setRfViewMode: async (mode) => {
+        await api.setRfOptions({ viewMode: mode });
+      },
+      setTxScope: async (scope) => {
+        if (scope !== "my_radio" && rfClient.focusNodeId) {
+          rfClient.setFocusNode(null);
+        }
+        await api.setRfOptions({ scopeMode: scope });
+      },
+      setRfTxScope: async (scope) => {
+        await api.setTxScope(scope);
+      },
+      setContours: async (on) => {
+        await api.setRfOptions({ contoursOn: Boolean(on) });
+      },
+      setRfContours: async (on) => {
+        await api.setContours(on);
       },
       getRasterOpacity: () => rfClient.rasterOpacity,
       setRasterOpacity: (opacity) => {
@@ -869,7 +1169,8 @@
         if (!nodeId && rfClient.scopeMode === "my_radio") {
           rfClient.setRfOptions({ scopeMode: "reachable" });
           document.querySelectorAll("#mmRfScopeSeg .mm-rf-seg-btn").forEach((b) => {
-            b.classList.toggle("active", b.getAttribute("data-rf-sc") === "reachable");
+            const val = b.getAttribute("data-rf-scope") ?? b.getAttribute("data-rf-sc");
+            b.classList.toggle("active", val === "reachable");
           });
         }
         await runCoverageSync();
@@ -905,6 +1206,11 @@
     });
     window.addEventListener("mm-map-state-updated", () => {
       setTimeout(() => void runCoverageSync(), 180);
+    });
+    window.addEventListener("mm-live-window-changed", () => {
+      if (syncDomLiveWindowIfChanged() || !rfClient.getLatestSplatOverlay()) {
+        void runCoverageSync();
+      }
     });
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", scheduleInitialAndPeriodicSync);
