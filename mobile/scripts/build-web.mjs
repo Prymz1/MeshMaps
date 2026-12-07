@@ -33,6 +33,9 @@ function copyRecursive(src, dest) {
 // Step A: Compile shared SPLAT/Deygout RF Web Worker and Desktop/Pi RF entry into ../ui/ (UTF-8 without BOM, LF normalized)
 const workerEntry = path.join(mobileRoot, "src", "rf-worker.ts");
 const desktopRfEntry = path.join(mobileRoot, "src", "desktop-rf-entry.ts");
+const versionFile = path.join(repoRoot, "VERSION");
+const rawVersion = fs.existsSync(versionFile) ? fs.readFileSync(versionFile, "utf8").trim().replace(/^v/i, "") : "3.9.0";
+const appVersion = `v${rawVersion || "3.9.0"}`;
 if (!fs.existsSync(workerEntry)) {
   throw new Error(`[build:web] Missing required entry point: ${workerEntry}`);
 }
@@ -95,6 +98,9 @@ const nativeBuild = await esbuild.build({
   format: "iife",
   platform: "browser",
   target: ["es2022"],
+  define: {
+    __MESHMAPS_APP_VERSION__: JSON.stringify(appVersion),
+  },
   sourcemap: false,
   write: false,
 });

@@ -223,6 +223,23 @@ class R11SecurityHardeningTest(unittest.TestCase):
         self.assertIn("MIXED_CONTENT_NEVER_ALLOW", ma_txt)
         self.assertIn("setAcceptThirdPartyCookies(wv, false)", ma_txt)
 
+        # Release version consistency across VERSION, bridge/VERSION, mobile, ui/index.html, and native-entry.ts
+        with open(os.path.join(REPO_ROOT, "VERSION"), "r", encoding="utf-8") as f:
+            root_ver = f.read().strip().lstrip("v")
+        with open(os.path.join(REPO_ROOT, "bridge", "VERSION"), "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().strip().lstrip("v"), root_ver, "bridge/VERSION must match VERSION")
+        with open(os.path.join(REPO_ROOT, "mobile", "package.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f).get("version"), root_ver, "mobile/package.json version must match VERSION")
+        with open(os.path.join(REPO_ROOT, "mobile", "android", "app", "build.gradle"), "r", encoding="utf-8") as f:
+            self.assertIn(f'versionName "{root_ver}"', f.read(), "build.gradle versionName must match VERSION")
+        with open(os.path.join(REPO_ROOT, "ui", "index.html"), "r", encoding="utf-8") as f:
+            self.assertIn(f'id="mmVersionBadge"', f.read())
+        with open(os.path.join(REPO_ROOT, "ui", "index.html"), "r", encoding="utf-8") as f:
+            ui_html = f.read()
+            self.assertIn(f'>v{root_ver}</span>', ui_html, "ui/index.html mmVersionBadge must match VERSION")
+        with open(os.path.join(REPO_ROOT, "mobile", "src", "native-entry.ts"), "r", encoding="utf-8") as f:
+            self.assertIn(f'"v{root_ver}"', f.read(), "native-entry.ts APP_VERSION fallback must match VERSION")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

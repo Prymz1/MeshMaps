@@ -86,7 +86,9 @@ declare global {
   }
 }
 
-const APP_VERSION = "v3.8.1";
+declare const __MESHMAPS_APP_VERSION__: string | undefined;
+
+const APP_VERSION = typeof __MESHMAPS_APP_VERSION__ !== "undefined" ? __MESHMAPS_APP_VERSION__ : "v3.9.0";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {

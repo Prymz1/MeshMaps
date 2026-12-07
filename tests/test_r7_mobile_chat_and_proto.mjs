@@ -521,11 +521,19 @@ test("R7b: ble-radio-manager R3 standby hydration, corrupt mm_nodes isolation, m
   globalThis.window = fakeWin;
 
   const trackedIntervals = [];
+  const trackedTimeouts = [];
   const origSetInterval = globalThis.setInterval;
+  const origSetTimeout = globalThis.setTimeout;
   globalThis.setInterval = (fn, ms, ...args) => {
     const t = origSetInterval(fn, ms, ...args);
     t.unref?.();
     trackedIntervals.push(t);
+    return t;
+  };
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const t = origSetTimeout(fn, ms, ...args);
+    t.unref?.();
+    trackedTimeouts.push(t);
     return t;
   };
 
@@ -882,7 +890,9 @@ test("R7b: ble-radio-manager R3 standby hydration, corrupt mm_nodes isolation, m
     );
   } finally {
     globalThis.setInterval = origSetInterval;
+    globalThis.setTimeout = origSetTimeout;
     for (const t of trackedIntervals) clearInterval(t);
+    for (const t of trackedTimeouts) clearTimeout(t);
     hooks.setAutoSessionKeyResponder(null);
   }
 });
