@@ -11,7 +11,23 @@ import urllib.request
 _LOCK = threading.Lock()
 _DONE_EVENT = threading.Event()
 _CACHE = None
+_CACHE_TS = 0.0
 _CHECKING = False
+
+
+def _env_float(name: str, default: float, min_val: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val >= min_val else min_val
+    except Exception:
+        return default
+
+
+_CACHE_TTL_SEC = _env_float("MESHMAPS_UPDATE_CHECK_TTL_SEC", 21600.0, 60.0)
+_OFFLINE_RETRY_TTL_SEC = min(_CACHE_TTL_SEC, _env_float("MESHMAPS_UPDATE_OFFLINE_TTL_SEC", 300.0, 30.0))
 
 _BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.abspath(os.path.join(_BRIDGE_DIR, ".."))
@@ -186,7 +202,7 @@ def _fetch_latest_via_github_api():
 
 
 def check_startup_update(force: bool = False) -> dict:
-    global _CACHE
+    global _CACHE, _CACHE_TS
     cur_tag = get_current_version()
     cur_sv = _parse_ver(cur_tag) or (0, 0, 0)
     auto_ok = can_host_auto_update()
@@ -198,14 +214,17 @@ def check_startup_update(force: bool = False) -> dict:
         if in_flight:
             _DONE_EVENT.wait(timeout=4.0)
 
+    now_mono = time.monotonic()
     with _LOCK:
         if _CACHE is not None and not force:
-            snap = dict(_CACHE)
-            snap["currentVersion"] = cur_tag
-            snap["canAutoUpdate"] = auto_ok
-            lat_sv = _parse_ver(snap.get("latestVersion") or cur_tag) or cur_sv
-            snap["updateAvailable"] = bool(lat_sv > cur_sv)
-            return snap
+            ttl = _OFFLINE_RETRY_TTL_SEC if _CACHE.get("offline") else _CACHE_TTL_SEC
+            if (now_mono - _CACHE_TS) < ttl:
+                snap = dict(_CACHE)
+                snap["currentVersion"] = cur_tag
+                snap["canAutoUpdate"] = auto_ok
+                lat_sv = _parse_ver(snap.get("latestVersion") or cur_tag) or cur_sv
+                snap["updateAvailable"] = bool(lat_sv > cur_sv)
+                return snap
 
     remote = _fetch_latest_via_git() or _fetch_latest_via_github_api()
     if remote is None:
@@ -233,12 +252,13 @@ def check_startup_update(force: bool = False) -> dict:
             "canAutoUpdate": auto_ok,
             "releaseNotes": notes,
             "publishedAt": remote.get("publishedAt") or "",
-            "manualCommand": "git pull --rebase --autostash origin main && docker compose up -d --build",
+            "manualCommand": "git pull --rebase --autostash origin main && docker compose up -d --build --remove-orphans",
             "checkedAt": int(time.time()),
         }
 
     with _LOCK:
         _CACHE = dict(res)
+        _CACHE_TS = time.monotonic()
     _DONE_EVENT.set()
     return res
 
@@ -281,7 +301,7 @@ def trigger_self_update(target_tag: str = "") -> dict:
     if not can_host_auto_update():
         return {
             "ok": False,
-            "error": "Host auto-updater requires host git checkout. Run: git pull && docker compose up -d --build",
+            "error": "Host auto-updater requires host git checkout. Run: git pull && docker compose up -d --build --remove-orphans",
         }
 
     clean_tag = _fmt_tag(target_tag) if (target_tag and _parse_ver(target_tag)) else ""

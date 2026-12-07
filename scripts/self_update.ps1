@@ -77,7 +77,7 @@ try {
     $NewVer = if (Test-Path "VERSION") { "v" + (((Get-Content "VERSION" -Raw) -join "").Trim().TrimStart("v")) } else { $TargetTag }
     Write-UpdateProgress "running" 2 "Rebuilding Docker containers for $NewVer (30-60s)..."
 
-    Invoke-NativeChecked "docker" @("compose", "up", "-d", "--build", "--force-recreate", "--remove-orphans", "meshmaps-ui", "meshmaps-bridge", "meshmaps-rf") "docker compose up failed"
+    Invoke-NativeChecked "docker" @("compose", "up", "-d", "--build", "--force-recreate", "--remove-orphans") "docker compose up failed"
 
     $prevEap2 = $ErrorActionPreference
     $ErrorActionPreference = "Continue"

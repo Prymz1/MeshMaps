@@ -251,5 +251,88 @@ class R11SecurityHardeningTest(unittest.TestCase):
             self.assertIn(f'"v{root_ver}"', f.read(), "native-entry.ts APP_VERSION fallback must match VERSION")
 
 
+class TestUpdaterHardening(unittest.TestCase):
+    def test_self_update_scripts_omit_hardcoded_service_names(self):
+        ps1_path = os.path.join(REPO_ROOT, "scripts", "self_update.ps1")
+        sh_path = os.path.join(REPO_ROOT, "scripts", "self_update.sh")
+        with open(ps1_path, "r", encoding="utf-8") as f:
+            ps1_lines = [ln for ln in f.read().splitlines() if "compose" in ln and '"up"' in ln]
+        with open(sh_path, "r", encoding="utf-8") as f:
+            sh_lines = [ln for ln in f.read().splitlines() if "docker compose" in ln and " up " in ln]
+
+        self.assertEqual(len(ps1_lines), 1, "Expected one docker compose up invocation in self_update.ps1")
+        self.assertEqual(len(sh_lines), 1, "Expected one docker compose up invocation in self_update.sh")
+        for line in ps1_lines + sh_lines:
+            self.assertIn("--remove-orphans", line)
+            self.assertIn("--force-recreate", line)
+            self.assertIn("--build", line)
+            for svc in ("meshmaps-ui", "meshmaps-bridge", "meshmaps-rf", "meshmaps-meshtastic-web"):
+                self.assertNotIn(svc, line, f"self-update script must not hardcode service name {svc}: {line}")
+
+    def test_updater_cache_ttl_online_and_offline_expiration(self):
+        upd_path = os.path.join(REPO_ROOT, "bridge", "updater.py")
+        spec = importlib.util.spec_from_file_location("mm_updater_ttl_test", upd_path)
+        upd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(upd)
+
+        now_box = [1000.0]
+        responses = [
+            {"tag": "v3.9.0", "tuple": (3, 9, 0), "sha": "aaa1111", "notes": "n1", "publishedAt": "2026-12-06"},
+            {"tag": "v3.9.1", "tuple": (3, 9, 1), "sha": "bbb2222", "notes": "n2", "publishedAt": "2026-12-07"},
+            {"tag": "v3.9.2", "tuple": (3, 9, 2), "sha": "ccc3333", "notes": "n3", "publishedAt": "2026-12-08"},
+            None,
+            {"tag": "v3.9.3", "tuple": (3, 9, 3), "sha": "ddd4444", "notes": "n4", "publishedAt": "2026-12-09"},
+        ]
+        fetch_count = [0]
+
+        def fake_fetch():
+            idx = fetch_count[0]
+            fetch_count[0] += 1
+            return responses[idx]
+
+        with (
+            patch.object(upd.time, "monotonic", side_effect=lambda: now_box[0]),
+            patch.object(upd, "get_current_version", return_value="v3.9.0"),
+            patch.object(upd, "_fetch_latest_via_git", side_effect=fake_fetch),
+            patch.object(upd, "_fetch_latest_via_github_api", return_value=None),
+        ):
+            r1 = upd.check_startup_update()
+            self.assertFalse(r1["offline"])
+            self.assertEqual(r1["latestVersion"], "v3.9.0")
+            self.assertIn("--remove-orphans", r1["manualCommand"])
+            self.assertEqual(fetch_count[0], 1)
+
+            now_box[0] += 3600.0
+            r2 = upd.check_startup_update()
+            self.assertEqual(r2["latestVersion"], "v3.9.0")
+            self.assertEqual(fetch_count[0], 1)
+
+            now_box[0] += upd._CACHE_TTL_SEC
+            r3 = upd.check_startup_update()
+            self.assertEqual(r3["latestVersion"], "v3.9.1")
+            self.assertTrue(r3["updateAvailable"])
+            self.assertEqual(fetch_count[0], 2)
+
+            r4 = upd.check_startup_update(force=True)
+            self.assertEqual(r4["latestVersion"], "v3.9.2")
+            self.assertEqual(fetch_count[0], 3)
+
+            now_box[0] += upd._CACHE_TTL_SEC + 1.0
+            r5 = upd.check_startup_update()
+            self.assertTrue(r5["offline"])
+            self.assertEqual(fetch_count[0], 4)
+
+            now_box[0] += 60.0
+            r6 = upd.check_startup_update()
+            self.assertTrue(r6["offline"])
+            self.assertEqual(fetch_count[0], 4)
+
+            now_box[0] += upd._OFFLINE_RETRY_TTL_SEC
+            r7 = upd.check_startup_update()
+            self.assertFalse(r7["offline"])
+            self.assertEqual(r7["latestVersion"], "v3.9.3")
+            self.assertEqual(fetch_count[0], 5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
