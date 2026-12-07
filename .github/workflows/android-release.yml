@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Resolve version tag
         id: ver
@@ -114,6 +116,127 @@ jobs:
           cp "${SRC_APK}" "dist-apk/MeshMaps-Android-${VER}.apk"
           (cd dist-apk && sha256sum MeshMaps-Android.apk "MeshMaps-Android-${VER}.apk" > SHA256SUMS.txt)
 
+      - name: Generate Release Title & Notes
+        id: notes
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          ver = os.environ["VER"].strip()
+          repo = os.environ.get("REPO", "Prymz1/MeshMaps").strip()
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+          tags = [t.strip() for t in git("tag", "--sort=-version:refname").splitlines() if t.strip() and t.strip() != ver]
+          prev_tag = next((t for t in tags if t.startswith("v")), "")
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD~10..HEAD"
+
+          try:
+              log_raw = git("log", rev_range, "--no-merges", "--pretty=format:%H\t%h\t%s")
+          except subprocess.CalledProcessError:
+              log_raw = git("log", "-n", "15", "--no-merges", "--pretty=format:%H\t%h\t%s")
+
+          commits = []
+          for line in log_raw.splitlines():
+              parts = line.split("\t", 2)
+              if len(parts) == 3:
+                  commits.append(tuple(parts))
+
+          subtitle = ""
+          ver_num = re.escape(ver.lstrip("v"))
+          rel_pat = re.compile(rf"^Release\s+v?{ver_num}\s*:\s*(.+)$", re.IGNORECASE)
+          for _full, _short, subj in commits:
+              if "polish:" in subj.lower():
+                  continue
+              m = rel_pat.match(subj.strip())
+              if m:
+                  subtitle = m.group(1).strip()
+                  break
+
+          if not subtitle:
+              try:
+                  tag_subj = git("tag", "-l", "--format=%(contents:subject)", ver)
+              except subprocess.CalledProcessError:
+                  tag_subj = ""
+              if tag_subj and any(sep in tag_subj for sep in ("—", " - ", ":")):
+                  for sep in ("—", " - ", ":"):
+                      if sep in tag_subj:
+                          cand = tag_subj.split(sep, 1)[1].strip()
+                          if cand:
+                              subtitle = cand
+                              break
+
+          title = f"MeshMaps {ver} — {subtitle}" if subtitle else f"MeshMaps {ver}"
+          if len(title) > 200:
+              title = title[:199].rstrip() + "…"
+
+          out_path = os.environ.get("GITHUB_OUTPUT")
+          if out_path:
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"title={title}\n")
+
+          highlights_block = ""
+          readme_path = Path("README.md")
+          if readme_path.is_file():
+              lines = readme_path.read_text(encoding="utf-8").splitlines()
+              heading_pat = re.compile(rf"^##\s+Highlights\s*\(`?v?{ver_num}`?\)\s*$", re.IGNORECASE)
+              start_idx = None
+              for i, ln in enumerate(lines):
+                  if heading_pat.match(ln.strip()):
+                      start_idx = i
+                      break
+              if start_idx is not None:
+                  collected = [lines[start_idx]]
+                  for ln in lines[start_idx + 1 :]:
+                      s = ln.strip()
+                      if s == "---" or s.startswith("## "):
+                          break
+                      collected.append(ln)
+                  highlights_block = "\n".join(collected).strip()
+
+          if not highlights_block:
+              try:
+                  tag_body = git("tag", "-l", "--format=%(contents)", ver)
+              except subprocess.CalledProcessError:
+                  tag_body = ""
+              body_lines = [ln for ln in tag_body.splitlines() if ln.strip() and ln.strip() != f"MeshMaps {ver}"]
+              has_bullets = any(ln.lstrip().startswith(("- ", "* ")) for ln in body_lines)
+              if has_bullets or len(body_lines) > 1:
+                  highlights_block = f"## Highlights ({ver})\n\n" + "\n".join(body_lines).strip()
+
+          sections = []
+          if highlights_block:
+              sections.append(highlights_block)
+
+          downloads = "\n".join([
+              "### 📦 Downloads & Quick Install",
+              f"- **📱 Android Standalone APK:** [`MeshMaps-Android-{ver}.apk`](https://github.com/{repo}/releases/download/{ver}/MeshMaps-Android-{ver}.apk) ([`SHA256SUMS.txt`](https://github.com/{repo}/releases/download/{ver}/SHA256SUMS.txt))",
+              f"- **🍓 Raspberry Pi / Docker (`linux/arm64` & `linux/amd64`):** `ghcr.io/prymz1/meshmaps-ui:{ver}`, `ghcr.io/prymz1/meshmaps-bridge:{ver}`, `ghcr.io/prymz1/meshmaps-rf:{ver}` (`docker compose pull && docker compose up -d`)",
+              "- **🖥️ Desktop (Windows / Linux / macOS):** `git pull` and run `Start-MeshMaps.bat` / `./start-meshmaps.sh`",
+          ])
+          sections.append(downloads)
+
+          if commits:
+              commit_lines = [f"### 🔨 Commits Since {prev_tag}" if prev_tag else "### 🔨 Recent Commits"]
+              for full_sha, short_sha, subj in commits:
+                  commit_lines.append(f"* [`{short_sha}`](https://github.com/{repo}/commit/{full_sha}) {subj}")
+              sections.append("\n".join(commit_lines))
+
+          if prev_tag:
+              sections.append(f"**Full Changelog:** https://github.com/{repo}/compare/{prev_tag}...{ver}")
+
+          Path("dist-apk").mkdir(parents=True, exist_ok=True)
+          Path("dist-apk/RELEASE_NOTES.md").write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+          PY
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v7
         with:
@@ -124,7 +247,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') && env.HAS_PROD_KEYSTORE == 'true'
         uses: softprops/action-gh-release@v3
         with:
-          generate_release_notes: true
+          name: ${{ steps.notes.outputs.title }}
+          body_path: dist-apk/RELEASE_NOTES.md
+          generate_release_notes: false
           files: |
             dist-apk/MeshMaps-Android.apk
             dist-apk/MeshMaps-Android-${{ steps.ver.outputs.version }}.apk
