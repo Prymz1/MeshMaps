@@ -1,4 +1,4 @@
-# 📡 MeshMaps Wiki (`v3.9.2`)
+# 📡 MeshMaps Wiki (`v3.9.3`)
 
 Welcome to the official **MeshMaps** documentation! MeshMaps is an offline-capable Meshtastic LoRa topology mapper, live traceroute & spiderweb analyzer, **906.875 MHz 3D Terrain RF engine**, **Optimal KING Relay Site Planner**, and native **Tactical Client & Chat** available across **Android (Standalone `.apk`)**, **Raspberry Pi (`arm64`)**, and **Windows / Linux / macOS Desktop**.
 
@@ -34,9 +34,14 @@ Welcome to the official **MeshMaps** documentation! MeshMaps is an offline-capab
 ---
 
 <!-- AUTO-RELEASE-HIGHLIGHTS:START -->
-## ✨ Release Highlights (`v3.9.2` & Recent)
+## ✨ Release Highlights (`v3.9.3` & Recent)
 
-### Highlights (`v3.9.2`)
+### Highlights (`v3.9.3`)
+* **Broadcast vs. Direct Message ACK States & Failed Message Retry:** Distinguishes channel broadcast `✓ Acknowledged` from Direct Message `✓ Acked by mesh · not recipient` (`mesh_ack` relay acknowledgment) vs. `✓✓ Acked` (direct recipient acknowledgment) and `✕ Failed` (`nak`), with inline `↻ Retry` replacing failed outgoing bubbles in-place across Web/Bridge and Standalone Android.
+* **Unicast-Only Store & Forward (`CLIENT_HISTORY`) Hardening:** Disables unsolicited post-connect `STORE_FORWARD_APP` RF transmissions and restricts `Sync History` RF requests strictly to discovered unicast S&F router nodes—eliminating public Channel `0` (`^all`) history-request broadcasts while still merging local multi-radio chat caches offline.
+* **Out-of-the-Box Raspberry Pi & Linux BlueZ BLE:** Enables `/var/run/dbus` and `NET_ADMIN`/`NET_RAW` by default in `docker-compose.ghcr.yml`, surfaces explicit missing-D-Bus diagnostics, extends Linux BlueZ GATT connect timeout to `18s`, and falls back to paired/bonded `org.bluez.Device1` entries when an advertisement window is missed.
+
+### Previous Highlights (`v3.9.2`)
 * **Multi-Host BLE Discovery, Weak Roof Link & Radio Switcher Hardening:** Added Linux `SIGTERM` clean shutdown + BlueZ D-Bus orphan detection/release, `pywinrt` cached GATT UUID enrichment for weak roof advertisements, Random Static MAC address-type hints & Meshtastic-only GATT discovery, fast off-air fail-out (eliminating 122s hardware-lock scan stalls), Nginx non-idempotent POST replay removal, and Android `SCAN_MODE_LOW_LATENCY` scanning with 15s scan-assisted retry, `<1s` connect cancellation, and `OFFLINE` / `NEARBY` / `OS LINK` badges.
 * **Smart Multi-Radio Chat Combining & Store-and-Forward Sync History:** Combines broadcast chat logs automatically across connected and cached radios sharing compatible channel & LoRa configs (while keeping incompatible channels and foreign DMs isolated with per-radio provenance badges), upgrades `Sync History` to send valid non-zero packet IDs, preserve active BLE drain windows during background NodeDB refreshes, capture initial USB/TCP queues, decode/report `StoreAndForward` router status, and retain unified history across Android radio switches.
 * **Cross-Platform Solar → Battery Chart Colors & `extPower` Unlatching:** Toggling **Solar → Battery** now updates power graph colors to blue (`#38bdf8`) immediately across Map Node cards, `#mmPowerModal`, and Tactical Client Node Details even on actively charging/external-power nodes, while unlatching sticky `extPower` / `solarV` flags when battery-only telemetry arrives.

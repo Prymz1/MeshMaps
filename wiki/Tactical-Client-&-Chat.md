@@ -1,6 +1,6 @@
-# 💬 Tactical Client & Chat (`v3.9.2`)
+# 💬 Tactical Client & Chat (`v3.9.3`)
 
-MeshMaps ships its own 100% offline **Native Tactical Client & Chat** (`mobile-chat.html`, introduced in `v3.9.0` and enhanced in `v3.9.1` & `v3.9.2`), completely replacing the legacy `@meshtastic/web` container/server (`:8450`) across Desktop, Raspberry Pi, and Standalone Android.
+MeshMaps ships its own 100% offline **Native Tactical Client & Chat** (`mobile-chat.html`, introduced in `v3.9.0` and enhanced in `v3.9.1`–`v3.9.3`), completely replacing the legacy `@meshtastic/web` container/server (`:8450`) across Desktop, Raspberry Pi, and Standalone Android.
 
 Open it anytime from **`☰` → Tactical Client & Chat** without dropping your active BLE, USB, or Wi-Fi/TCP radio link.
 
@@ -9,10 +9,11 @@ Open it anytime from **`☰` → Tactical Client & Chat** without dropping your 
 ## 💬 Channels, DMs & Quote-Jump Replies
 
 * **Unified Broadcast & Direct Messages:** Switch seamlessly between configured LoRa channels and per-node Direct Message (`DM`) threads with unread badges and strict per-radio DM isolation.
+* **Broadcast vs. DM ACK States & Inline Retry (`v3.9.3`):** Channel broadcasts transition from `✓ Sent` → **`✓ Acknowledged`** (`ack`) or **`✕ Failed`** (`nak`), while Direct Messages distinguish intermediate relay acknowledgments (**`✓ Acked by mesh · not recipient`**, `mesh_ack`) from recipient acknowledgments (**`✓✓ Acked`**) and failures (**`✕ Failed`**). Failed outgoing messages include an inline **`↻ Retry`** button (`replaceId`) that replaces the failed bubble in-place.
 * **Smart Multi-Radio Chat Combining (`v3.9.2`):** Automatically merges broadcast channel chat logs across connected and cached radios that share compatible channel names/PSKs and LoRa modem settings—preserving per-radio `outgoing`/`from_web` ownership and displaying `via <radio>` provenance badges while isolating mismatched channels and foreign DMs. On Android, `mm_combined_chats_v1` retains unified broadcast logs cleanly across radio switches.
 * **Meshtastic Web-Style Replies (`reply_id`):** Reply directly to any incoming or peer message—rendering a reply banner above the composer and clickable quote blocks inside bubbles that jump and highlight the referenced message.
 * **Self-Reply Protection:** Attempting to send a `reply_id` referencing your own local node's message is blocked consistently across the UI, Android BLE/TCP manager, and Python bridge.
-* **Store-and-Forward `Sync History` (`POST /api/history/sync`, `v3.9.2`):** Clicking **Sync History** merges compatible local radio caches, sends valid non-zero packet IDs for `STORE_AND_FORWARD_APP` (`CLIENT_HISTORY`) replay requests, extends active BLE fast-drain windows so background NodeDB refreshes do not drop incoming bursts, captures initial USB/TCP serial queues on connect, and surfaces `StoreAndForward` router heartbeat status or warnings if no S&F router is active on the mesh.
+* **Unicast Store-and-Forward `Sync History` (`POST /api/history/sync`, `v3.9.2`–`v3.9.3`):** Clicking **Sync History** merges compatible local radio caches cleanly offline and restricts `STORE_FORWARD_APP` (`CLIENT_HISTORY`) replay requests strictly to discovered unicast S&F router nodes (never `0xFFFFFFFF` / `^all`, with zero unsolicited post-connect S&F broadcasts). When an S&F router is present, requests use valid non-zero packet IDs and extend active BLE fast-drain windows so background NodeDB refreshes do not drop incoming bursts.
 * **Reliable Mobile Past-Chat Loading:** On Android reconnects, multi-wave Store & Forward (`S&F`) history drains, `clampMeshTs` timestamp normalization, and `hydrationPromise` sequencing preserve past chats reliably across radio switches and app restarts.
 
 ---

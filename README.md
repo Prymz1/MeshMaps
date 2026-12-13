@@ -2,7 +2,7 @@
 
 MeshMaps is an offline-capable all-in-one topology mapper, **906.875 MHz 3D Terrain RF & Fresnel coverage engine**, **multi-radio switcher** (Bluetooth LE, USB Serial, and Wi-Fi/TCP), **Optimal KING Relay Site Planner**, and native **Tactical Client & Chat** for **Meshtastic** networks.
 
-📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.2`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
+📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.3`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
 
 [![License: UFL-3.8 Noncommercial](https://img.shields.io/badge/license-UFL--3.8%20Noncommercial-blue)](LICENSE) [![Scope: UFL-N-1a](https://img.shields.io/badge/scope-UFL--N--1a-informational)](LICENSE) [![SPDX: LicenseRef-UFL-3.8-N](https://img.shields.io/badge/SPDX-LicenseRef--UFL--3.8--N-lightgrey)](LICENSE)
 
@@ -20,7 +20,13 @@ Each platform is packaged independently so you never have to download binaries o
 
 ---
 
-## Highlights (`v3.9.2`)
+## Highlights (`v3.9.3`)
+
+* **Broadcast vs. Direct Message ACK States & Failed Message Retry:** Distinguishes channel broadcast `✓ Acknowledged` from Direct Message `✓ Acked by mesh · not recipient` (`mesh_ack` relay acknowledgment) vs. `✓✓ Acked` (direct recipient acknowledgment) and `✕ Failed` (`nak`), with inline `↻ Retry` replacing failed outgoing bubbles in-place across Web/Bridge and Standalone Android.
+* **Unicast-Only Store & Forward (`CLIENT_HISTORY`) Hardening:** Disables unsolicited post-connect `STORE_FORWARD_APP` RF transmissions and restricts `Sync History` RF requests strictly to discovered unicast S&F router nodes—eliminating public Channel `0` (`^all`) history-request broadcasts while still merging local multi-radio chat caches offline.
+* **Out-of-the-Box Raspberry Pi & Linux BlueZ BLE:** Enables `/var/run/dbus` and `NET_ADMIN`/`NET_RAW` by default in `docker-compose.ghcr.yml`, surfaces explicit missing-D-Bus diagnostics, extends Linux BlueZ GATT connect timeout to `18s`, and falls back to paired/bonded `org.bluez.Device1` entries when an advertisement window is missed.
+
+## Previous Highlights (`v3.9.2`)
 
 * **Multi-Host BLE Discovery, Weak Roof Link & Radio Switcher Hardening:** Added Linux `SIGTERM` clean shutdown + BlueZ D-Bus orphan detection/release, `pywinrt` cached GATT UUID enrichment for weak roof advertisements, Random Static MAC address-type hints & Meshtastic-only GATT discovery, fast off-air fail-out (eliminating 122s hardware-lock scan stalls), Nginx non-idempotent POST replay removal, and Android `SCAN_MODE_LOW_LATENCY` scanning with 15s scan-assisted retry, `<1s` connect cancellation, and `OFFLINE` / `NEARBY` / `OS LINK` badges.
 * **Smart Multi-Radio Chat Combining & Store-and-Forward Sync History:** Combines broadcast chat logs automatically across connected and cached radios sharing compatible channel & LoRa configs (while keeping incompatible channels and foreign DMs isolated with per-radio provenance badges), upgrades `Sync History` to send valid non-zero packet IDs, preserve active BLE drain windows during background NodeDB refreshes, capture initial USB/TCP queues, decode/report `StoreAndForward` router status, and retain unified history across Android radio switches.
