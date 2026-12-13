@@ -554,10 +554,10 @@ class TestR8TacChatParityAndAudit(unittest.TestCase):
 
             iface_u, info_u = self.mt.connect_candidate({"type": "usb", "address": "COM99", "name": "USBTest"})
             self.assertEqual(info_u["type"], "usb")
-            self.assertGreaterEqual(
+            self.assertEqual(
                 len(timers_started),
-                1,
-                "USB connect_candidate must schedule shared post-connect S&F history sync just like BLE",
+                0,
+                "USB connect_candidate must NOT schedule unsolicited post-connect S&F RF sync",
             )
         finally:
             self.mt.threading.Timer = orig_timer

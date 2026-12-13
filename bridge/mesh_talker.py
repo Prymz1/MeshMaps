@@ -169,7 +169,7 @@ try:
                 continue
         return None
 
-    async def _bluez_fallback_find_device(addr: str, require_connected: bool = True):
+    async def _bluez_fallback_find_device(addr: str, require_connected: bool = True, allow_bonded: bool = False):
         if not _is_linux_ble_platform() or not _DBUS_SOCKET_EXISTS:
             return None
         s = str(addr or "").strip().upper()
@@ -193,7 +193,9 @@ try:
                         match_path, match_props = path, unwrapped
             if not match_path:
                 return None
-            if require_connected and not bool((match_props or {}).get("Connected")):
+            is_conn = bool((match_props or {}).get("Connected"))
+            is_bonded = bool((match_props or {}).get("Paired")) or bool((match_props or {}).get("Bonded"))
+            if require_connected and not is_conn and not (allow_bonded and is_bonded):
                 return None
             nm = str((match_props or {}).get("Name") or (match_props or {}).get("Alias") or s)
             rssi_v = (match_props or {}).get("RSSI", -60)
@@ -271,9 +273,9 @@ try:
             if found is not None:
                 _cache_live_ble_device(s, found)
                 return found
-            # 4. Re-check OS-connected ONLY; never fabricate a fake off-air BLEDevice
+            # 4. Re-check OS-connected or paired/bonded BlueZ Device1 (Pi BT 4.0 fallback); never fabricate off-air unbonded BLEDevice
             if _is_linux_ble_platform():
-                return await _bluez_fallback_find_device(s, require_connected=True)
+                return await _bluez_fallback_find_device(s, require_connected=True, allow_bonded=True)
             return await _winrt_fallback_find_device(s, require_connected=True)
     _mm_bleak.BleakScanner = _WifiSafeBleScanner
 
@@ -1359,6 +1361,31 @@ class RadioCacheStore:
         self._dirty = True
         return True
 
+    def remove_message(self, addr, pkt_id):
+        """Remove a replaced/retried outgoing message ID from cached protobuf messages and sent_ids."""
+        pid = int(pkt_id or 0) & 0xFFFFFFFF
+        if not pid:
+            return False
+        ad = norm_addr(addr)
+        removed = False
+        with self._lock:
+            e = self.data.get(ad)
+            if isinstance(e, dict):
+                msgs = e.get("messages") or []
+                kept = [m for m in msgs if (int(m.get("id") or 0) & 0xFFFFFFFF) != pid]
+                if len(kept) != len(msgs):
+                    e["messages"] = kept
+                    removed = True
+                sids = e.get("sent_ids") or []
+                kept_s = [s for s in sids if (int(s or 0) & 0xFFFFFFFF) != pid]
+                if len(kept_s) != len(sids):
+                    e["sent_ids"] = kept_s
+                    removed = True
+                if removed:
+                    e["updated"] = int(time.time())
+                    self._dirty = True
+        return removed
+
     def record_outgoing_toradio(self, addr, to_radio, my_num=None):
         """Persist outgoing text messages so refresh doesn't wipe your own sent messages."""
         if not to_radio or not to_radio.HasField("packet"):
@@ -1587,7 +1614,11 @@ class RadioCacheStore:
                 try:
                     _rt = mesh_pb2.Routing()
                     _rt.ParseFromString(mp.decoded.payload)
-                    is_routing_err = bool(getattr(_rt, "error_reason", 0))
+                    err_r = int(getattr(_rt, "error_reason", 0) or 0)
+                    req_id_r = int(getattr(mp.decoded, "request_id", 0) or 0)
+                    is_routing_err = bool(err_r)
+                    if req_id_r and "meshweb_hub" in globals() and hasattr(meshweb_hub, "update_chat_delivery_v6"):
+                        meshweb_hub.update_chat_delivery_v6(ad, req_id_r, sender_num, err_r)
                 except Exception:
                     pass
             if sender_num and not is_routing_err:
@@ -3839,6 +3870,8 @@ class CleanBLE(mb.BLEInterface):
                 raise TimeoutError(_format_ble_error(te, self._label, self._addr)) from te
 
     def connect(self, address=None):
+        if _is_linux_ble_platform() and not _HAS_BLE_ADAPTER:
+            raise RuntimeError(_BLE_REASON or "Linux BlueZ D-Bus socket (/var/run/dbus/system_bus_socket) is not mounted in container")
         addr = norm_addr(address or self._addr, "ble")
         last_err = None
         for attempt in (1, 2):
@@ -3854,9 +3887,10 @@ class CleanBLE(mb.BLEInterface):
                 cached_dev = None
             used_cached_dev = cached_dev is not None
             ble_target = cached_dev if used_cached_dev else addr
+            connect_timeout = max(float(self._CONNECT_TIMEOUT_SEC), 18.0) if _is_linux_ble_platform() else float(self._CONNECT_TIMEOUT_SEC)
             client_kw = {
                 "disconnected_callback": self._on_ble_disconnect,
-                "timeout": float(self._CONNECT_TIMEOUT_SEC),
+                "timeout": connect_timeout,
                 "services": [mb.SERVICE_UUID],
             }
             if not _is_linux_ble_platform():
@@ -4324,7 +4358,7 @@ class AutoTraceRunner:
 AUTO_TRACER = AutoTraceRunner()
 
 def _request_radio_history_detailed(iface, label="radio", window_min=1440, max_msgs=100, channel=0, addr=""):
-    """Requests offline chat history via sendData (non-zero packet ID) from broadcast and discovered S&F servers."""
+    """Requests offline chat history via sendData (non-zero packet ID) from discovered unicast S&F servers only (never broadcast ^all)."""
     out = {"ok": False, "packetIds": [], "targets": [], "sfServers": []}
     try:
         my_num = (iface.getMyNodeInfo() or {}).get("num") if hasattr(iface, "getMyNodeInfo") else None
@@ -4336,6 +4370,22 @@ def _request_radio_history_detailed(iface, label="radio", window_min=1440, max_m
         win_v = max(1, min(10080, int(window_min or 1440)))
         max_v = max(1, min(500, int(max_msgs or 100)))
         ch_idx = max(0, min(7, int(channel or 0)))
+
+        targets = []
+        sf_stat = meshweb_hub.get_sf_status_v6(addr) if ("meshweb_hub" in globals() and hasattr(meshweb_hub, "get_sf_status_v6")) else {}
+        for srv in (sf_stat.get("servers") or []):
+            s_num = srv.get("nodeNum")
+            if s_num:
+                s_u32 = int(s_num) & 0xFFFFFFFF
+                if s_u32 not in (0, my_num_i, 0xFFFFFFFF) and s_u32 not in targets:
+                    targets.append(s_u32)
+                    out["sfServers"].append(f"!{s_u32:08x}")
+            if len(targets) >= 3:
+                break
+
+        if not targets:
+            out["localOnly"] = True
+            return out
 
         sf = storeforward_pb2.StoreAndForward()
         sf.rr = storeforward_pb2.StoreAndForward.RequestResponse.CLIENT_HISTORY
@@ -4358,18 +4408,11 @@ def _request_radio_history_detailed(iface, label="radio", window_min=1440, max_m
         if hasattr(iface, "_wake_rx"):
             iface._wake_rx.set()
 
-        targets = [0xFFFFFFFF]
-        sf_stat = meshweb_hub.get_sf_status_v6(addr) if ("meshweb_hub" in globals() and hasattr(meshweb_hub, "get_sf_status_v6")) else {}
-        for srv in (sf_stat.get("servers") or []):
-            s_num = srv.get("nodeNum")
-            if s_num and int(s_num) not in (my_num_i, 0xFFFFFFFF) and int(s_num) not in targets:
-                targets.append(int(s_num))
-                out["sfServers"].append(f"!{int(s_num):08x}")
-            if len(targets) >= 4:
-                break
-
         for dest_n in targets:
-            dest_arg = "^all" if dest_n == 0xFFFFFFFF else int(dest_n)
+            dest_u32 = int(dest_n) & 0xFFFFFFFF
+            if dest_u32 in (0, 0xFFFFFFFF):
+                continue
+            dest_arg = int(dest_u32)
             pkt_id = 0
             try:
                 if hasattr(iface, "sendData"):
@@ -4402,7 +4445,7 @@ def _request_radio_history_detailed(iface, label="radio", window_min=1440, max_m
                     pkt_id = (int(time.time() * 1000) & 0x7FFFFFFF) or 1
                     mp.id = pkt_id
                     setattr(mp, "from", my_num_i)
-                    mp.to = int(dest_n)
+                    mp.to = int(dest_u32)
                     mp.channel = ch_idx
                     mp.hop_limit = 3
                     mp.decoded.portnum = portnums_pb2.PortNum.STORE_FORWARD_APP
@@ -4414,7 +4457,7 @@ def _request_radio_history_detailed(iface, label="radio", window_min=1440, max_m
                 else:
                     continue
                 out["packetIds"].append(pkt_id)
-                out["targets"].append("^all" if dest_n == 0xFFFFFFFF else f"!{int(dest_n):08x}")
+                out["targets"].append(f"!{int(dest_u32):08x}")
             except Exception as tgt_err:
                 out.setdefault("warnings", []).append(str(tgt_err))
 
@@ -4606,14 +4649,8 @@ def _schedule_ble_rx_waves(iface, delays=(1.2, 3.2)):
 
 
 def _should_sync_history_on_connect(iface, addr, min_age_sec=900.0):
-    ad_norm = norm_addr(addr)
-    lc = getattr(iface, "localNode", None)
-    mc = getattr(lc, "moduleConfig", None) if lc else None
-    sf_local = bool(mc and getattr(getattr(mc, "store_forward", None), "enabled", False))
-    msg_cnt = CACHE.summary(ad_norm).get("messages", 0)
-    last_sync = float(_LAST_HISTORY_SYNC.get(ad_norm, 0.0) or 0.0)
-    age_exceeded = (time.time() - last_sync) > float(min_age_sec)
-    return bool(sf_local or msg_cnt == 0 or age_exceeded)
+    # Never transmit unsolicited STORE_FORWARD_APP over RF on connect/reconnect; S&F RF requests are strictly user-initiated.
+    return False
 
 
 def _schedule_post_connect_history_sync(iface, addr, label="radio", delay_sec=5.5, min_age_sec=900.0):
@@ -6883,6 +6920,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(b'{"ok":false,"error":"Invalid replyId"}', "application/json", code=400)
                 if reply_id < 0 or reply_id > 0xFFFFFFFF:
                     return self._send(b'{"ok":false,"error":"Invalid replyId"}', "application/json", code=400)
+            raw_replace = req.get("replaceId") if req.get("replaceId") is not None else req.get("replace_id")
+            replace_id = 0
+            if raw_replace is not None and raw_replace != "":
+                if isinstance(raw_replace, bool):
+                    return self._send(b'{"ok":false,"error":"Invalid replaceId"}', "application/json", code=400)
+                try:
+                    if isinstance(raw_replace, float) and not raw_replace.is_integer():
+                        raise ValueError("non-integer")
+                    replace_id = int(raw_replace)
+                except Exception:
+                    return self._send(b'{"ok":false,"error":"Invalid replaceId"}', "application/json", code=400)
+                if replace_id < 0 or replace_id > 0xFFFFFFFF:
+                    return self._send(b'{"ok":false,"error":"Invalid replaceId"}', "application/json", code=400)
             ad, sess = self._active_sess()
             if not sess:
                 return self._send(b'{"ok":false,"error":"Radio not connected"}', "application/json", code=503)
@@ -6910,11 +6960,11 @@ class Handler(BaseHTTPRequestHandler):
                     iface._wake_rx.set()
                 if reply_id > 0:
                     try:
-                        pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=(not is_bcast), channelIndex=ch_idx, replyId=reply_id)
+                        pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=True, channelIndex=ch_idx, replyId=reply_id)
                     except TypeError:
-                        pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=(not is_bcast), channelIndex=ch_idx)
+                        pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=True, channelIndex=ch_idx)
                 else:
-                    pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=(not is_bcast), channelIndex=ch_idx)
+                    pkt = iface.sendText(txt, destinationId=dest_arg, wantAck=True, channelIndex=ch_idx)
                 pkt_id = int(getattr(pkt, "id", 0) or 0) or (int(time.time() * 1000) & 0x7FFFFFFF)
                 my_num = (iface.getMyNodeInfo() or {}).get("num") if hasattr(iface, "getMyNodeInfo") else None
                 tr = mesh_pb2.ToRadio()
@@ -6932,11 +6982,14 @@ class Handler(BaseHTTPRequestHandler):
                             tr.packet.decoded.reply_id = reply_id
                     except Exception:
                         pass
+                if replace_id > 0:
+                    CACHE.remove_message(ad, replace_id)
                 CACHE.record_outgoing_toradio(ad, tr, my_num=my_num)
                 CACHE.flush_disk()
                 msg_obj = meshweb_hub.record_api_sent_chat(
                     ad, my_num or 0, txt, ch_idx=ch_idx, dest_num=dest_num, pkt_id=pkt_id,
                     sender_name=sess["info"].get("name") or "", reply_id=reply_id,
+                    replace_id=replace_id, delivery="sent",
                 )
                 return self._send(json.dumps({"ok": True, "msg": msg_obj}).encode("utf-8"), "application/json")
             except Exception as e:
@@ -7777,7 +7830,7 @@ class Handler(BaseHTTPRequestHandler):
             elif sf_busy:
                 warning_txt = f"Store & Forward router is busy; combined {combined_cnt} local/cross-radio chat(s)."
             elif not sf_available:
-                warning_txt = f"No Store & Forward router detected yet on mesh — sent S&F request and combined {combined_cnt} cached chat(s) across radios."
+                warning_txt = f"No Store & Forward router detected yet on mesh — combined {combined_cnt} cached chat(s) across radios (0 RF packets sent)."
 
             if sf_available:
                 msg_txt = f"Synced {len(synced_radios)} radio(s); S&F history requested ({combined_cnt} combined chat(s))."

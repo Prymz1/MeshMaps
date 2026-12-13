@@ -1064,9 +1064,14 @@ export function encodeStoreForwardHistoryRequest(
   windowMin = 1440,
   maxMessages = 100,
   channel = 0,
-  destNum = 0xffffffff,
+  destNum: number,
   lastRequest = 0
 ): Uint8Array {
+  const targetDest = destNum >>> 0;
+  if (targetDest === 0 || targetDest === 0xffffffff) {
+    throw new Error("Store & Forward CLIENT_HISTORY must target a unicast S&F server node (never broadcast ^all)");
+  }
+
   // StoreAndForward.History { history_messages: 1, window: 2, last_request: 3 }
   const histW = new ProtoWriter();
   histW.writeVarintField(1, Math.max(0, Math.round(maxMessages)) >>> 0);
@@ -1087,7 +1092,7 @@ export function encodeStoreForwardHistoryRequest(
 
   const pktW = new ProtoWriter();
   if (fromNum > 0) pktW.writeFixed32Field(1, fromNum >>> 0);
-  pktW.writeFixed32Field(2, (destNum >>> 0) || 0xffffffff);
+  pktW.writeFixed32Field(2, targetDest);
   if (channel > 0) pktW.writeVarintField(3, channel >>> 0);
   pktW.writeBytesField(4, dataW.finish());
   pktW.writeFixed32Field(6, packetId >>> 0);

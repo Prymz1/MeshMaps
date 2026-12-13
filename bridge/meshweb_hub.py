@@ -2737,6 +2737,9 @@ def _collect_chats_for_radio(st: dict):
                 if not _channels_compatible_v6(ch, src_ad_eff, r_id_num_c, addr, my_num, ch_maps, lora_maps):
                     continue
 
+        def _deliv_rank(d):
+            return {"ack": 4, "mesh_ack": 3, "nak": 2, "sent": 1, "sending": 0}.get(str(d or ""), -1)
+
         def _merge_dup_into(prev_f: dict):
             prev_r_ad = _norm_str(prev_f.get("radioAddr"))
             prev_r_id = _node_id_to_num(prev_f.get("radioId"))
@@ -2750,8 +2753,12 @@ def _collect_chats_for_radio(st: dict):
                     prev_f["from_web"] = True
                 if c.get("outgoing"):
                     prev_f["outgoing"] = True
-                if c.get("delivery") and not prev_f.get("delivery"):
+                if _deliv_rank(c.get("delivery")) > _deliv_rank(prev_f.get("delivery")):
                     prev_f["delivery"] = c["delivery"]
+                elif c.get("delivery") and not prev_f.get("delivery"):
+                    prev_f["delivery"] = c["delivery"]
+                if c.get("ackErr") and not prev_f.get("ackErr") and prev_f.get("delivery") == "nak":
+                    prev_f["ackErr"] = c["ackErr"]
                 if not prev_is_act:
                     if r_addr_c:
                         prev_f["radioAddr"] = r_addr_c
@@ -2871,6 +2878,11 @@ def _enrich_chat_entry_v6(m: dict, my_num: int, node_meta: dict, active_addr: st
         "rssi": rssi_v,
         "hopsAway": hops_v,
     })
+    if out.get("ackErr"):
+        try:
+            out["ackErr"] = int(out["ackErr"])
+        except Exception:
+            out.pop("ackErr", None)
     if rid_v > 0:
         out["reply_id"] = rid_v
         out["replyId"] = rid_v
@@ -2886,10 +2898,97 @@ def _build_normalized_chats_v6(st: dict) -> list:
     act_ad = _norm_str((st or {}).get("addr"))
     return [_enrich_chat_entry_v6(m, my_num or 0, node_meta, active_addr=act_ad) for m in raw_chats]
 
-def record_api_sent_chat(addr: str, my_num: int, text: str, ch_idx: int = 0, dest_num: int = 0xFFFFFFFF, pkt_id: int = 0, sender_name: str = "", reply_id: int = 0) -> dict:
+def remove_chat_entry_v6(addr: str, pkt_id: int) -> bool:
+    """Remove a prior failed/replaced outgoing message ID from _chat_store before re-sending."""
+    global _mm_chat_gen_v6
+    target_id = int(pkt_id or 0) & 0xFFFFFFFF
+    if not target_id:
+        return False
+    ad_norm = _norm_str(addr)
+    removed = False
+    with _lock:
+        for sk, arr in list(_chat_store.items()):
+            if ad_norm and ad_norm not in ("GLOBAL", "ALL", "SIM"):
+                sk_u = _norm_str(sk)
+                if sk_u not in (ad_norm, "GLOBAL", "ALL") and not any(_norm_str(m.get("radioAddr")) == ad_norm for m in arr):
+                    pass
+            kept = [m for m in arr if (int(m.get("id") or 0) & 0xFFFFFFFF) != target_id]
+            if len(kept) != len(arr):
+                _chat_store[sk] = kept
+                removed = True
+        if removed:
+            _mm_chat_gen_v6 += 1
+    if removed:
+        _save_hub_chat_store()
+    return removed
+
+def update_chat_delivery_v6(addr: str, request_id: int, sender_num: int, err_code: int, my_num: int = 0) -> bool:
+    """Update broadcast ('ack'/'nak') vs DM ('ack'/'mesh_ack'/'nak') status on ROUTING_APP."""
+    global _mm_chat_gen_v6
+    req_i = int(request_id or 0) & 0xFFFFFFFF
+    if not req_i:
+        return False
+    src_i = int(sender_num or 0) & 0xFFFFFFFF
+    err_i = int(err_code or 0)
+    ad_norm = _norm_str(addr)
+    changed = False
+    with _lock:
+        for sk, arr in _chat_store.items():
+            for entry in arr:
+                if (int(entry.get("id") or 0) & 0xFFFFFFFF) != req_i:
+                    continue
+                if not (entry.get("outgoing") or entry.get("from_web")):
+                    continue
+                e_ra = _norm_str(entry.get("radioAddr") or entry.get("scope") or sk)
+                if ad_norm and ad_norm not in ("GLOBAL", "ALL", "SIM") and not ad_norm.startswith("!"):
+                    if e_ra and e_ra not in ("GLOBAL", "ALL", "SIM") and not e_ra.startswith("!") and e_ra != ad_norm:
+                        continue
+                t_num = int(entry.get("to_num") or 0xFFFFFFFF) & 0xFFFFFFFF
+                cur = str(entry.get("delivery") or "sent")
+                new_deliv = cur
+                if t_num == 0xFFFFFFFF:
+                    if err_i == 0:
+                        new_deliv = "ack"
+                    elif cur != "ack":
+                        new_deliv = "nak"
+                else:
+                    if err_i == 0:
+                        if src_i == t_num:
+                            new_deliv = "ack"
+                        elif cur != "ack":
+                            new_deliv = "mesh_ack"
+                    elif cur not in ("ack", "mesh_ack"):
+                        new_deliv = "nak"
+                if new_deliv != cur or (new_deliv == "nak" and err_i and entry.get("ackErr") != err_i):
+                    entry["delivery"] = new_deliv
+                    if new_deliv == "nak" and err_i:
+                        entry["ackErr"] = err_i
+                    elif new_deliv == "ack":
+                        entry.pop("ackErr", None)
+                    changed = True
+        if changed:
+            _mm_chat_gen_v6 += 1
+    if changed:
+        _save_hub_chat_store()
+    return changed
+
+def record_api_sent_chat(
+    addr: str,
+    my_num: int,
+    text: str,
+    ch_idx: int = 0,
+    dest_num: int = 0xFFFFFFFF,
+    pkt_id: int = 0,
+    sender_name: str = "",
+    reply_id: int = 0,
+    replace_id: int = 0,
+    delivery: str = "sent",
+) -> dict:
     """Persist outgoing Tactical Client HTTP chat to _chat_store and mesh-chat-log.json."""
     now_i = int(time.time())
     ad_norm = _norm_str(addr)
+    if replace_id and int(replace_id) > 0:
+        remove_chat_entry_v6(ad_norm, int(replace_id))
     my_n = (int(my_num) & 0xFFFFFFFF) if my_num else None
     if not my_n:
         with _lock:
@@ -2906,6 +3005,7 @@ def record_api_sent_chat(addr: str, my_num: int, text: str, ch_idx: int = 0, des
         pid = _pkt_hash_id(my_n or 0, d_n, ch, now_i, text)
     scope_k = ad_norm or (f"!{my_n:08X}" if my_n else "GLOBAL")
     from_hex = f"!{my_n:08x}" if my_n else None
+    deliv_init = str(delivery or "sent")
     entry_in = {
         "id": pid,
         "from": from_hex,
@@ -2921,7 +3021,7 @@ def record_api_sent_chat(addr: str, my_num: int, text: str, ch_idx: int = 0, des
         "sender_name": sender_name,
         "from_web": True,
         "outgoing": True,
-        "delivery": "ack",
+        "delivery": deliv_init,
     }
     if rid > 0:
         entry_in["reply_id"] = rid
@@ -2930,7 +3030,7 @@ def record_api_sent_chat(addr: str, my_num: int, text: str, ch_idx: int = 0, des
     fallback_entry = {
         "id": pid, "from": from_hex, "from_num": my_n, "to_num": d_n, "ch": ch, "text": text, "ts": now_i,
         "radioAddr": ad_norm, "radioId": from_hex,
-        "sender_name": sender_name, "from_web": True, "outgoing": True, "delivery": "ack",
+        "sender_name": sender_name, "from_web": True, "outgoing": True, "delivery": deliv_init,
     }
     if rid > 0:
         fallback_entry["reply_id"] = rid
@@ -2971,7 +3071,15 @@ def _on_iface_fromradio(iface, raw_bytes: bytes):
         fr_sf = mesh_pb2.FromRadio()
         fr_sf.ParseFromString(raw_bytes)
         if fr_sf.WhichOneof("payload_variant") == "packet" and fr_sf.packet.HasField("decoded"):
-            if fr_sf.packet.decoded.portnum == portnums_pb2.PortNum.STORE_FORWARD_APP:
+            pnum_sf = fr_sf.packet.decoded.portnum
+            if pnum_sf == portnums_pb2.PortNum.ROUTING_APP and getattr(fr_sf.packet.decoded, "request_id", 0):
+                rt_obj = mesh_pb2.Routing()
+                rt_obj.ParseFromString(fr_sf.packet.decoded.payload)
+                err_r = int(getattr(rt_obj, "error_reason", 0) or 0)
+                req_id_r = int(getattr(fr_sf.packet.decoded, "request_id", 0) or 0)
+                src_r = int(getattr(fr_sf.packet, "from", 0) or 0)
+                update_chat_delivery_v6(ad or _iface_scope_key(iface), req_id_r, src_r, err_r)
+            elif pnum_sf == portnums_pb2.PortNum.STORE_FORWARD_APP:
                 sf_obj = storeforward_pb2.StoreAndForward()
                 sf_obj.ParseFromString(fr_sf.packet.decoded.payload)
                 _note_sf_packet_v6(ad or _iface_scope_key(iface), fr_sf.packet, sf_obj)

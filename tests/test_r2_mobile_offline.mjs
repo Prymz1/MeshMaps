@@ -608,8 +608,7 @@ test("R2b: ble-radio-manager immediate chat persist, :4403 TCP relay tee, auto h
   assert.equal(lastSample.chUtil, 18.5, "powerHistory sample must persist chUtil");
   assert.equal(lastSample.airUtilTx, 3.4, "powerHistory sample must persist airUtilTx");
 
-  // 4. scheduleAutoHistorySync guard: runs with chatMessages.length > 0 & local S&F module disabled, and respects 60s cooldown
-  // Verify via method invocation with accelerated timers
+  // 4. scheduleAutoHistorySync safety guard: merges local saved caches ONLY and NEVER transmits unsolicited S&F broadcasts over RF
   bleWrites.length = 0;
   mgr.rawCfg.modules.clear(); // local S&F disabled/absent!
   assert.ok(mgr.chatMessages.length > 0, "chatMessages is non-empty");
@@ -625,13 +624,14 @@ test("R2b: ble-radio-manager immediate chat persist, :4403 TCP relay tee, auto h
     mgr.connGen = 7;
     mgr.scheduleAutoHistorySync(7);
     const histTimer = scheduledCallbacks.find((t) => t.delay >= 1000 && t.delay <= 10000);
-    assert.ok(histTimer, "scheduleAutoHistorySync must schedule history sync timer");
+    assert.ok(histTimer, "scheduleAutoHistorySync must schedule local history merge timer");
     await histTimer.fn();
     await new Promise((r) => origSetTimeout(r, 10));
-    assert.ok(bleWrites.length >= 1, "Auto history sync must request S&F history even when chatMessages.length > 0 and local S&F module is disabled");
+    assert.equal(bleWrites.length, 0, "scheduleAutoHistorySync must NEVER transmit unsolicited STORE_FORWARD_APP packets over RF");
+    const firstMergeTs = mgr.lastAutoHistoryAtByAddr.get(mgr.activeAddr);
+    assert.ok(firstMergeTs > 0, "scheduleAutoHistorySync must record per-radio merge timestamp");
 
-    // Repeat immediately with new connGen -> 60s cooldown must block duplicate request
-    const writesAfterFirst = bleWrites.length;
+    // Repeat immediately with new connGen -> 60s cooldown must skip duplicate auto-merge
     mgr.connGen = 8;
     scheduledCallbacks.length = 0;
     mgr.scheduleAutoHistorySync(8);
@@ -639,7 +639,8 @@ test("R2b: ble-radio-manager immediate chat persist, :4403 TCP relay tee, auto h
       await t.fn();
     }
     await new Promise((r) => origSetTimeout(r, 10));
-    assert.equal(bleWrites.length, writesAfterFirst, "Auto history sync must respect 60s per-radio cooldown");
+    assert.equal(bleWrites.length, 0, "Repeated connect must transmit 0 unsolicited S&F packets");
+    assert.equal(mgr.lastAutoHistoryAtByAddr.get(mgr.activeAddr), firstMergeTs, "Auto history merge must respect 60s per-radio cooldown");
   } finally {
     globalThis.setTimeout = origSetTimeout;
   }

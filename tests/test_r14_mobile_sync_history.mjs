@@ -267,6 +267,16 @@ test("R14a: meshtastic-proto decodes StoreAndForward stats/history/heartbeat and
   assert.equal(decReq.packet?.storeForward?.history?.window, 360);
   assert.equal(decReq.packet?.storeForward?.history?.historyMessages, 40);
   assert.equal(decReq.packet?.storeForward?.history?.lastRequest, 1760000050);
+
+  // 5. Reject broadcast 0xffffffff or invalid 0 S&F CLIENT_HISTORY targets so private stats can never leak on ^all
+  assert.throws(
+    () => proto.encodeStoreForwardHistoryRequest(0, 777124, 1440, 100, 0, 0xffffffff),
+    /unicast/i
+  );
+  assert.throws(
+    () => proto.encodeStoreForwardHistoryRequest(0, 777125, 1440, 100, 0, 0),
+    /unicast/i
+  );
 });
 
 test("R14b: Multi-radio chat combining across switches, DM isolation, reply rules, clearRadioCache, and 500 cap", async () => {
@@ -471,10 +481,10 @@ test("R14c: syncHistoryDetailed offline merge, connected fromNum=0, channel+S&F 
     assert.equal(liveRes.mode, "live-sf");
     assert.equal(liveRes.sfAvailable, true);
     assert.equal(liveRes.sfServerCount, 1);
-    assert.equal(liveRes.requestsSent, 4, "Should request ch=2 & ch=0 against broadcast & discovered S&F server");
+    assert.equal(liveRes.requestsSent, 2, "Should request ch=2 & ch=0 against discovered unicast S&F server ONLY (never broadcast ^all)");
     assert.ok(state.bleReadCalls >= 1, "syncHistoryDetailed must trigger immediate BLE drainFromRadio()");
 
-    // Verify all outgoing ToRadio requests use from=0 (never MAC fallback)
+    // Verify all outgoing ToRadio requests use from=0 and unicast S&F server dest=0x55555555 (never 0xffffffff)
     for (const w of state.bleWrites) {
       let i = 1, l = 0, s = 0;
       while (i < w.length) {
@@ -485,6 +495,7 @@ test("R14c: syncHistoryDetailed offline merge, connected fromNum=0, channel+S&F 
       }
       const fr = proto.decodeFromRadio(Uint8Array.from([...encVarField(1, 1), ...encBytes(2, Array.from(w.slice(i, i + l)))]));
       assert.equal(fr.packet?.from, 0, "Outgoing S&F request must use from=0 when myNodeNum=0");
+      assert.equal(fr.packet?.to, 0x55555555, "Outgoing S&F request must NEVER target 0xffffffff ^all");
       assert.equal(fr.packet?.storeForward?.rr, 65);
     }
 

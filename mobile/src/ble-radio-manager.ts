@@ -262,7 +262,8 @@ export interface ChatMessage {
   ts: number;
   replyId?: number;
   outgoing?: boolean;
-  delivery?: "sending" | "sent" | "ack" | "nak";
+  delivery?: "sending" | "sent" | "mesh_ack" | "ack" | "nak";
+  ackErr?: number;
   viaAddr?: string;
   viaRadioId?: string;
   viaRadioName?: string;
@@ -279,7 +280,7 @@ export interface HistorySyncResult {
   ok: boolean;
   connected: boolean;
   address: string;
-  mode: "offline-cache" | "live-sf";
+  mode: "offline-cache" | "local-merge" | "live-sf";
   syncedRadios: string[];
   sfAvailable: boolean;
   sfServerCount: number;
@@ -1479,11 +1480,13 @@ export class StandaloneRadioManager {
     const id = Number.isFinite(idRaw) && idRaw > 0 ? (idRaw >>> 0) : (((Math.random() * 0x7fffffff) | 0) + 1000);
     const deliv = r.delivery;
     const delivery: ChatMessage["delivery"] =
-      deliv === "sending" || deliv === "sent" || deliv === "ack" || deliv === "nak"
+      deliv === "sending" || deliv === "sent" || deliv === "mesh_ack" || deliv === "ack" || deliv === "nak"
         ? deliv
         : outgoing
         ? "ack"
         : undefined;
+    const ackErrRaw = Number(r.ackErr);
+    const ackErr = Number.isFinite(ackErrRaw) && ackErrRaw > 0 ? Math.trunc(ackErrRaw) : undefined;
 
     return {
       id,
@@ -1501,6 +1504,7 @@ export class StandaloneRadioManager {
       ...(viaRadioName ? { viaRadioName } : {}),
       ...(outgoing ? { outgoing: true } : { outgoing: false }),
       ...(delivery ? { delivery } : {}),
+      ...(ackErr !== undefined ? { ackErr } : {}),
     };
   }
 
@@ -1547,10 +1551,15 @@ export class StandaloneRadioManager {
           viaAddr: base.viaAddr || secondary.viaAddr,
           viaRadioId: base.viaRadioId || secondary.viaRadioId,
           viaRadioName: base.viaRadioName || secondary.viaRadioName,
-          delivery:
-            prev.delivery === "ack" || m.delivery === "ack"
-              ? "ack"
-              : base.delivery || secondary.delivery,
+          delivery: (() => {
+            const rank = (d?: ChatMessage["delivery"]): number =>
+              d === "ack" ? 4 : d === "mesh_ack" ? 3 : d === "nak" ? 2 : d === "sent" ? 1 : 0;
+            const rp = rank(prev.delivery);
+            const rm = rank(m.delivery);
+            if (rm > rp) return m.delivery;
+            if (rp > rm) return prev.delivery;
+            return base.delivery || secondary.delivery;
+          })(),
         };
       } else {
         out.push(m);
@@ -3652,7 +3661,31 @@ export class StandaloneRadioManager {
     if (pkt.portnum === PORTNUM.ROUTING_APP && pkt.requestId) {
       const matched = this.chatMessages.find((m) => m.outgoing && m.id === pkt.requestId);
       if (matched) {
-        matched.delivery = (pkt.routingError ?? 0) === 0 ? "ack" : "nak";
+        const err = pkt.routingError ?? 0;
+        const isBcast = !matched.to || matched.to === "^all";
+        const targetNum = isBcast ? 0xffffffff : (nodeIdToNum(matched.to) ?? 0);
+        if (isBcast) {
+          if (err === 0) {
+            matched.delivery = "ack";
+            delete matched.ackErr;
+          } else if (matched.delivery !== "ack") {
+            matched.delivery = "nak";
+            matched.ackErr = err;
+          }
+        } else {
+          const senderNum = pkt.from >>> 0;
+          if (err === 0) {
+            if (targetNum > 0 && senderNum === (targetNum >>> 0)) {
+              matched.delivery = "ack";
+              delete matched.ackErr;
+            } else if (matched.delivery !== "ack") {
+              matched.delivery = "mesh_ack";
+            }
+          } else if (matched.delivery !== "ack" && matched.delivery !== "mesh_ack") {
+            matched.delivery = "nak";
+            matched.ackErr = err;
+          }
+        }
         this.chatRevision += 1;
         chatMutated = true;
       }
@@ -4460,7 +4493,13 @@ export class StandaloneRadioManager {
     }
   }
 
-  public async sendChatMessage(text: string, channel = 0, destId = "^all", replyId?: number): Promise<boolean> {
+  public async sendChatMessage(
+    text: string,
+    channel = 0,
+    destId = "^all",
+    replyId?: number,
+    replaceId?: number
+  ): Promise<boolean> {
     if (!this.connected || !text.trim()) return false;
     const trimmed = text.trim();
     const normDest = destId.trim().toLowerCase();
@@ -4507,6 +4546,34 @@ export class StandaloneRadioManager {
     const bytes = encodeTextMessagePacket(0, destNum, chIdx, trimmed, pktId, 7, normReplyId);
     await this.sendRawToRadio(bytes);
     this.recordSentPacketId(pktId);
+    const replaceNorm =
+      replaceId && Number.isFinite(replaceId) && replaceId > 0 ? (replaceId >>> 0) : 0;
+    if (replaceNorm > 0) {
+      const beforeLen = this.chatMessages.length;
+      this.chatMessages = this.chatMessages.filter((m) => !(m.outgoing && (m.id >>> 0) === replaceNorm));
+      if (this.chatMessages.length !== beforeLen) {
+        this.chatRevision += 1;
+      }
+      if (this.activeAddr) {
+        const sk = this.scopeKey(this.activeAddr);
+        try {
+          const cRaw = await Preferences.get({ key: `mm_chats_${sk}` });
+          if (cRaw.value) {
+            const parsed = JSON.parse(cRaw.value);
+            if (Array.isArray(parsed)) {
+              const filtered = parsed.filter(
+                (item) => !item || typeof item !== "object" || ((Number((item as Record<string, unknown>).id || 0) >>> 0) !== replaceNorm)
+              );
+              if (filtered.length !== parsed.length) {
+                await this.setPrefIfChanged(`mm_chats_${sk}`, JSON.stringify(filtered.slice(-300)));
+              }
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
     // Drain radio shortly after write to catch immediate firmware ROUTING_APP ACK/status
     const sendGenSnap = this.connGen;
     const sendAddrSnap = this.activeAddr;
@@ -4621,7 +4688,7 @@ export class StandaloneRadioManager {
     const runAttempt = (isRetry: boolean) => {
       if (this.connGen !== connGenSnap || !this.connected || !this.activeAddr) return;
       if (this.myNodeNum <= 0 && !isRetry) {
-        // Wait for myNodeNum / configCompleteId to settle before triggering S&F sync
+        // Wait for myNodeNum / configCompleteId to settle before merging local cached history
         this.autoHistoryTimer = this.scheduleManagedTimeout(() => {
           this.autoHistoryTimer = null;
           runAttempt(true);
@@ -4638,7 +4705,13 @@ export class StandaloneRadioManager {
       }
       this.autoHistoryGen = connGenSnap;
       this.lastAutoHistoryAtByAddr.set(targetAddr, nowMs);
-      void this.requestRadioHistory(1440, 100);
+      // Merge local saved-radio caches only — NEVER transmit unsolicited STORE_FORWARD_APP over RF on connect/reconnect
+      void this.mergeSavedRadioChats().then((merged) => {
+        if (merged > 0) {
+          void this.persistChatsOnlyImmediate();
+          this.emitChange();
+        }
+      });
     };
     this.autoHistoryTimer = this.scheduleManagedTimeout(() => {
       this.autoHistoryTimer = null;
@@ -4729,7 +4802,39 @@ export class StandaloneRadioManager {
       .filter((s) => nowSec - s.lastSeen <= 21600 && s.num !== this.myNodeNum)
       .sort((a, b) => b.lastSeen - a.lastSeen)
       .slice(0, 3);
-    const destNums = Array.from(new Set<number>([0xffffffff, ...activeServers.map((s) => s.num >>> 0)]));
+    // Unicast S&F requests ONLY to discovered Store & Forward server nodes (never broadcast ^all / 0xffffffff)
+    const destNums = Array.from(new Set<number>(activeServers.map((s) => s.num >>> 0))).filter(
+      (n) => n > 0 && n !== 0xffffffff && n !== (this.myNodeNum >>> 0)
+    );
+
+    const localSfEnabled = isStoreForwardEnabledFromRadio(this.rawCfg.modules.get(4));
+    if (destNums.length === 0) {
+      const noServerWarn =
+        "No Store & Forward router heartbeat detected on mesh — combined local caches (0 RF packets sent)";
+      this.appendLog(
+        "HISTORY",
+        `Store & Forward local-only merge (${this.chatMessages.length} combined chats, merged=${mergedCount}, no S&F server on mesh — 0 RF packets sent)`
+      );
+      const localRes: HistorySyncResult = {
+        ok: true,
+        connected: true,
+        address: this.activeAddr,
+        mode: "local-merge",
+        syncedRadios,
+        sfAvailable: localSfEnabled,
+        sfServerCount: 0,
+        sfServers: [],
+        combinedChats: this.chatMessages.length,
+        mergedCount,
+        requestsSent: 0,
+        message: `Combined ${this.chatMessages.length} cached chats across ${Math.max(1, syncedRadios.length)} radio(s) (no Store & Forward server detected on mesh)`,
+        warning: noServerWarn,
+      };
+      this.lastHistorySyncResult = localRes;
+      await this.persistChatsOnlyImmediate();
+      this.emitChange();
+      return localRes;
+    }
 
     let requestsSent = 0;
     let writeErr = "";
@@ -4754,7 +4859,6 @@ export class StandaloneRadioManager {
       this.scheduleHistoryDrainWaves();
     }
 
-    const localSfEnabled = isStoreForwardEnabledFromRadio(this.rawCfg.modules.get(4));
     const sfAvailable = localSfEnabled || activeServers.length > 0 || Boolean(this.lastSfReplyInfo);
     const serverNames = activeServers.map((s) => s.name || s.id);
     const nowAfterSec = Math.floor(Date.now() / 1000);
@@ -4770,7 +4874,7 @@ export class StandaloneRadioManager {
     ) {
       warning = recentSfReply.message;
     } else if (!sfAvailable) {
-      warning = `S&F request sent; no Store & Forward router heartbeat seen yet (${this.chatMessages.length} combined chats)`;
+      warning = `No Store & Forward router heartbeat seen yet (${this.chatMessages.length} combined chats)`;
     } else if (writeErr) {
       warning = `Partial S&F write error: ${writeErr}`;
     }

@@ -257,10 +257,25 @@
       color: var(--mm-text-dim);
       flex-wrap: wrap;
     }
-    .mc-msg-ack { font-size: 10px; margin-top: 5px; color: var(--mm-text-muted); font-weight: 700; font-family: var(--mm-font-mono); text-align: right; }
+    .mc-msg-ack { font-size: 10px; margin-top: 5px; color: var(--mm-text-muted); font-weight: 700; font-family: var(--mm-font-mono); text-align: right; display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
     .mc-msg-ack.ack { color: var(--mm-emerald-hi); }
+    .mc-msg-ack.mesh-ack { color: var(--mm-sky); }
     .mc-msg-ack.nak { color: #fda4af; }
     .mc-msg-ack.pend { color: var(--mm-amber); }
+    .mc-retry-btn {
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(251, 113, 133, 0.55);
+      background: rgba(244, 63, 94, 0.16);
+      color: #ffe4e6;
+      font-family: var(--mm-font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      cursor: pointer;
+      line-height: 1.3;
+    }
+    .mc-retry-btn:hover { background: rgba(244, 63, 94, 0.30); border-color: #fda4af; }
+    .mc-retry-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .mc-composer {
       display: flex;
       align-items: center;
@@ -1241,6 +1256,35 @@
       } catch (_) {}
     }
 
+    function pickStrongerDelivery(prevDeliv, nextDeliv) {
+      const rank = { ack: 4, mesh_ack: 3, nak: 2, sent: 1, sending: 0 };
+      const rp = rank[prevDeliv] ?? -1;
+      const rn = rank[nextDeliv] ?? -1;
+      if (rn > rp) return nextDeliv;
+      if (rp > rn) return prevDeliv;
+      return nextDeliv || prevDeliv;
+    }
+
+    function pruneHttpCachedMessageId(msgId) {
+      const targetId = Number(msgId || 0) >>> 0;
+      if (!targetId) return;
+      if (Array.isArray(httpState.chats) && httpState.chats.length > 0) {
+        httpState.chats = httpState.chats.filter((m) => !m || (Number(m.id || 0) >>> 0) !== targetId);
+      }
+      const store = loadHttpCacheStore();
+      let changed = false;
+      for (const entry of Object.values(store.scopes || {})) {
+        if (entry && Array.isArray(entry.chats)) {
+          const next = entry.chats.filter((m) => !m || (Number(m.id || 0) >>> 0) !== targetId);
+          if (next.length !== entry.chats.length) {
+            entry.chats = next;
+            changed = true;
+          }
+        }
+      }
+      if (changed) saveHttpCacheStore(store);
+    }
+
     function mergeHttpChatLists(lists) {
       const out = [];
       for (const arr of lists || []) {
@@ -1266,7 +1310,7 @@
               viaAddr: item.viaAddr || item.radioAddr || prev.viaAddr || prev.radioAddr,
               viaRadioId: item.viaRadioId || item.radioId || prev.viaRadioId || prev.radioId,
               viaRadioName: item.viaRadioName || item.radioName || prev.viaRadioName || prev.radioName,
-              delivery: prev.delivery === "ack" || item.delivery === "ack" ? "ack" : (item.delivery || prev.delivery),
+              delivery: pickStrongerDelivery(prev.delivery, item.delivery),
             };
           } else {
             out.push({ ...item });
@@ -1615,13 +1659,17 @@
       getChannels: () => httpState.channels,
       getChannelDetails: () => httpState.channelDetails,
       getConfigSnapshot: () => httpState.configSnapshot,
-      sendChat: async (text, channel, destId, replyId) => {
+      sendChat: async (text, channel, destId, replyId, replaceId) => {
         const body = { text, channel, destId };
         if (Number(replyId) > 0) body.replyId = Number(replyId) >>> 0;
+        if (Number(replaceId) > 0) body.replaceId = Number(replaceId) >>> 0;
         const res = await httpPostJson("./api/chat/send", body);
         if (!res.ok) {
           if (res.data && res.data.error) throw new Error(res.data.error);
           return false;
+        }
+        if (Number(replaceId) > 0) {
+          pruneHttpCachedMessageId(Number(replaceId) >>> 0);
         }
         await refreshHttpState({ force: true, forceRender: true });
         return true;
@@ -5964,11 +6012,28 @@
               ? `<button type="button" class="mc-reply-btn" data-reply-id="${esc(m.id)}" title="Reply to message" aria-label="Reply">↩ Reply</button>`
               : "";
             if (m.outgoing) {
-              let ackLbl = "✓ Sent to radio";
+              const isDm = Boolean(m.to && m.to !== "^all");
+              let ackLbl = "✓ Sent";
               let ackCls = "mc-msg-ack";
-              if (m.delivery === "ack") { ackLbl = "ACKed"; ackCls += " ack"; }
-              else if (m.delivery === "sending") { ackLbl = "Pending"; ackCls += " pend"; }
-              else if (m.delivery === "nak") { ackLbl = "Max Retries"; ackCls += " nak"; }
+              let retryHtml = "";
+              if (!isDm) {
+                if (m.delivery === "ack") { ackLbl = "✓ Acknowledged"; ackCls += " ack"; }
+                else if (m.delivery === "sending") { ackLbl = "Sending…"; ackCls += " pend"; }
+                else if (m.delivery === "nak") {
+                  ackLbl = "✕ Failed";
+                  ackCls += " nak";
+                  retryHtml = `<button type="button" class="mc-retry-btn" data-retry-id="${esc(m.id)}" title="Retry failed message" aria-label="Retry">↻ Retry</button>`;
+                }
+              } else {
+                if (m.delivery === "ack") { ackLbl = "✓✓ Acked"; ackCls += " ack"; }
+                else if (m.delivery === "mesh_ack") { ackLbl = "✓ Acked by mesh · not recipient"; ackCls += " mesh-ack"; }
+                else if (m.delivery === "sending") { ackLbl = "Sending…"; ackCls += " pend"; }
+                else if (m.delivery === "nak") {
+                  ackLbl = "✕ Failed";
+                  ackCls += " nak";
+                  retryHtml = `<button type="button" class="mc-retry-btn" data-retry-id="${esc(m.id)}" title="Retry failed message" aria-label="Retry">↻ Retry</button>`;
+                }
+              }
               d.innerHTML = `
                 <div class="mc-msg-hdr" style="justify-content:flex-end">
                   ${replyBtnHtml}
@@ -5977,7 +6042,7 @@
                 </div>
                 ${quoteHtml}
                 <div class="mc-msg-txt"></div>
-                <div class="${ackCls}">${viaBadgeHtml ? `${viaBadgeHtml} · ` : ""}${ackLbl}</div>`;
+                <div class="${ackCls}">${viaBadgeHtml ? `${viaBadgeHtml} · ` : ""}<span>${ackLbl}</span>${retryHtml}</div>`;
             } else {
               const snrVal = m.snr != null ? m.snr : (senderNd && senderNd.snr != null ? senderNd.snr : null);
               const rssiVal = m.rssi != null ? m.rssi : (snrVal != null ? Math.round(-108 + snrVal * 2.5) : null);
@@ -6009,6 +6074,8 @@
             d.querySelector(".mc-msg-txt").textContent = m.text;
             const rBtn = d.querySelector("[data-reply-id]");
             if (rBtn) rBtn.onclick = () => setReplyingTo(m);
+            const retryBtn = d.querySelector("[data-retry-id]");
+            if (retryBtn) retryBtn.onclick = () => retryFailedMessage(m, retryBtn);
             const qBtn = d.querySelector("[data-jump-msg]");
             if (qBtn) qBtn.onclick = () => jumpToQuotedMessage(qBtn.getAttribute("data-jump-msg"));
             pane.appendChild(d);
@@ -6125,6 +6192,40 @@
           };
           listEl.appendChild(d);
         });
+      }
+    }
+
+    async function retryFailedMessage(m, btnEl) {
+      const nat = api();
+      if (!m || !m.text || !nat) return;
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = "Retrying…";
+      }
+      try {
+        const ch = Number(m.channel || 0) || 0;
+        const dest = m.to || "^all";
+        const replyId = m.replyId && Number(m.replyId) > 0 ? (Number(m.replyId) >>> 0) : undefined;
+        const replaceId = Number(m.id) > 0 ? (Number(m.id) >>> 0) : undefined;
+        const ok = await nat.sendChat(String(m.text), ch, dest, replyId, replaceId);
+        if (ok) {
+          forceScrollToBottom = true;
+          showToast(dest === "^all" ? `Resent on Ch ${ch}` : `Resent DM to ${dest}`, false);
+          render(true);
+        } else {
+          showToast("Radio not connected — open Radio Switcher first.", true);
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = "↻ Retry";
+          }
+        }
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        showToast("Retry failed: " + msg, true);
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = "↻ Retry";
+        }
       }
     }
 

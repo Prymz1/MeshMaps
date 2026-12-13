@@ -6,8 +6,9 @@
 #      (http://<HOST_IP>:8513) and enter <RADIO_IP>:4403.
 #   2. Linux USB Serial (/dev/ttyACM0 or /dev/ttyUSB0): Uncomment `devices:` under
 #      `meshmaps-bridge` below to pass your USB Meshtastic node into the container.
-#   3. Linux Bluetooth LE (BlueZ / D-Bus, e.g. Raspberry Pi): Uncomment the `/var/run/dbus`
-#      volume and `cap_add` under `meshmaps-bridge` below so Bleak can talk to the host BlueZ daemon.
+#   3. Linux Bluetooth LE (BlueZ / D-Bus, e.g. Raspberry Pi): Mounted below via
+#      `/var/run/dbus` and `cap_add` under `meshmaps-bridge` so Bleak can talk to the host BlueZ daemon.
+#      (If deploying on a host without BlueZ D-Bus, remove those lines if Docker rejects the bind.)
 #   4. Windows Bluetooth LE: Docker Desktop (WSL2) cannot pass through Windows BLE adapters
 #      directly. Clone the repo and run `Start-MeshMaps.bat` for native Windows BLE + PIN
 #      pairing (or set MESHMAPS_BRIDGE_MODE=host if running the Windows host daemon on :8651).
@@ -50,13 +51,13 @@ services:
       icon: https://raw.githubusercontent.com/Prymz1/MeshMaps/main/ui/assets/meshmaps-icon.png
     volumes:
       - meshmaps_data:/data/ui
-      # Optional Linux BLE (BlueZ D-Bus socket — also uncomment cap_add below):
-      # - /var/run/dbus:/var/run/dbus
-    # environment:
-    #   - MESHMAPS_BLE_ADAPTER=hci0
-    # cap_add:
-    #   - NET_ADMIN
-    #   - NET_RAW
+      # Linux BLE (BlueZ D-Bus socket + HCI caps for Raspberry Pi / Linux hosts):
+      - /var/run/dbus:/var/run/dbus
+    environment:
+      - MESHMAPS_BLE_ADAPTER=${MESHMAPS_BLE_ADAPTER:-hci0}
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
     # Optional Linux USB Serial passthrough (adjust port to match your radio):
     # devices:
     #   - /dev/ttyACM0:/dev/ttyACM0

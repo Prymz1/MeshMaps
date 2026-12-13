@@ -39,7 +39,7 @@ export interface NativePublicAPI {
   connectTcp: (hostPort: string, name?: string) => Promise<void>;
   disconnect: () => Promise<void>;
   clearRadioCache: (addr: string) => Promise<void>;
-  sendChat: (text: string, channel?: number, destId?: string, replyId?: number) => Promise<boolean>;
+  sendChat: (text: string, channel?: number, destId?: string, replyId?: number, replaceId?: number) => Promise<boolean>;
   getTileCacheStats: () => Promise<{ demTiles: number; basemapAssets: number; pmtilesArchives: string[] }>;
   precacheCurrentDem: () => Promise<{ fetched: number; total: number }>;
   importPmtiles: (file: File) => Promise<{ name: string; sizeMb: number }>;
@@ -422,7 +422,7 @@ function installNativeStandaloneTransport(): void {
     getConfigSnapshot: () => radio.getConfigSnapshot(),
     refreshConfigSnapshot: () => radio.refreshConfigSnapshot(),
     saveRadioConfigBatch: (patch) => radio.saveRadioConfigBatch(patch),
-    sendChat: (txt, ch, dst, replyId) => radio.sendChatMessage(txt, ch, dst, replyId),
+    sendChat: (txt, ch, dst, replyId, replaceId) => radio.sendChatMessage(txt, ch, dst, replyId, replaceId),
     getTileCacheStats: () => tiles.getCacheStats(),
     precacheCurrentDem: () => {
       const c = window.__mmMap?.getCenter?.();
@@ -695,6 +695,15 @@ function installNativeStandaloneTransport(): void {
         }
         if (rNum > 0) replyId = rNum >>> 0;
       }
+      const rawReplace = body.replaceId !== undefined ? body.replaceId : body.replace_id;
+      let replaceId: number | undefined;
+      if (rawReplace !== undefined && rawReplace !== null && rawReplace !== "") {
+        const repNum = typeof rawReplace === "number" ? rawReplace : Number(String(rawReplace).trim());
+        if (!Number.isFinite(repNum) || repNum < 0 || !Number.isInteger(repNum)) {
+          return jsonResponse({ ok: false, error: "Invalid replaceId" }, 400);
+        }
+        if (repNum > 0) replaceId = repNum >>> 0;
+      }
       if (!radio.connected) {
         return jsonResponse({ ok: false, error: "Radio not connected" }, 503);
       }
@@ -702,7 +711,7 @@ function installNativeStandaloneTransport(): void {
         return jsonResponse({ ok: false, error: "Empty message" }, 400);
       }
       try {
-        const ok = await radio.sendChatMessage(text, ch, destId, replyId);
+        const ok = await radio.sendChatMessage(text, ch, destId, replyId, replaceId);
         return jsonResponse({ ok });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

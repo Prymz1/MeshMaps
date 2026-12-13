@@ -368,7 +368,21 @@ class TestR14SyncHistoryAndPowerExt(unittest.TestCase):
         self.assertNotIn("Custom SF7 Isolated", [c.get("text") for c in (body4.get("chats") or [])])
 
     def test_request_radio_history_send_data_nonzero_id_and_sf_targets(self):
-        # Register a discovered S&F router node in hub S&F state
+        # Without any discovered S&F router, must send 0 RF packets (never broadcast ^all!)
+        iface_empty = _FakeRadioIface(my_num=0x15BD0C0B)
+        res_empty = self.mt._request_radio_history_detailed(
+            iface_empty,
+            label="NoSF",
+            window_min=720,
+            max_msgs=42,
+            channel=1,
+            addr="AA:BB:CC:DD:EE:01",
+        )
+        self.assertFalse(res_empty["ok"])
+        self.assertTrue(res_empty.get("localOnly"))
+        self.assertEqual(iface_empty.sent_data, [], "Must NEVER transmit STORE_FORWARD_APP to ^all when no S&F server is discovered")
+
+        # Register discovered S&F router nodes in hub S&F state
         sf_pkt = mesh_pb2.MeshPacket()
         setattr(sf_pkt, "from", 0xCAFEBABE)
         sf_obj = storeforward_pb2.StoreAndForward()
@@ -385,13 +399,14 @@ class TestR14SyncHistoryAndPowerExt(unittest.TestCase):
             addr="AA:BB:CC:DD:EE:01",
         )
         self.assertTrue(res["ok"])
-        self.assertIn("^all", res["targets"])
-        self.assertIn("!cafebabe", res["targets"])
-        self.assertEqual(len(iface.sent_data), 2)
+        self.assertNotIn("^all", res["targets"])
+        self.assertEqual(res["targets"], ["!cafebabe"])
+        self.assertEqual(len(iface.sent_data), 1)
         self.assertTrue(all(pid > 0 for pid in res["packetIds"]))
         for sd in iface.sent_data:
             self.assertEqual(sd["portNum"], portnums_pb2.PortNum.STORE_FORWARD_APP)
             self.assertEqual(sd["channelIndex"], 1)
+            self.assertEqual(sd["destinationId"], 0xCAFEBABE)
             decoded_sf = storeforward_pb2.StoreAndForward()
             decoded_sf.ParseFromString(sd["payload"])
             self.assertEqual(decoded_sf.rr, storeforward_pb2.StoreAndForward.RequestResponse.CLIENT_HISTORY)
@@ -403,7 +418,7 @@ class TestR14SyncHistoryAndPowerExt(unittest.TestCase):
         self.assertTrue(iface.should_read)
         self.assertTrue(iface._wake_rx.is_set())
 
-        # _sendToRadio fallback without sendData must still produce non-zero packet.id
+        # _sendToRadio fallback without sendData must still produce non-zero packet.id (unicast target)
         sent_to_radio = []
         class _SendToRadioOnly:
             def getMyNodeInfo(self):
@@ -411,22 +426,27 @@ class TestR14SyncHistoryAndPowerExt(unittest.TestCase):
             def _sendToRadio(self, tr):
                 sent_to_radio.append(tr)
 
-        ok_fb = self.mt.request_radio_history(_SendToRadioOnly(), label="Fallback", window_min=60, max_msgs=10)
+        ok_fb = self.mt.request_radio_history(_SendToRadioOnly(), label="Fallback", window_min=60, max_msgs=10, addr="AA:BB:CC:DD:EE:01")
         self.assertTrue(ok_fb)
         self.assertGreaterEqual(len(sent_to_radio), 1)
         self.assertGreater(sent_to_radio[0].packet.id, 0)
+        self.assertEqual(sent_to_radio[0].packet.to, 0xCAFEBABE)
 
-        # Secondary S&F target failure must not negate successful ^all request
+        # Register second S&F server; partial target failure must not negate successful unicast S&F request
+        sf_pkt2 = mesh_pb2.MeshPacket()
+        setattr(sf_pkt2, "from", 0xBEEFCAFE)
+        self.hub._note_sf_packet_v6("AA:BB:CC:DD:EE:01", sf_pkt2, sf_obj)
+
         class _FailSecondSendIface(_FakeRadioIface):
             def sendData(self, payload, destinationId="^all", **kw):
-                if destinationId != "^all":
+                if destinationId != 0xCAFEBABE:
                     raise RuntimeError("Target node unreachable")
                 return super().sendData(payload, destinationId=destinationId, **kw)
 
         iface_p = _FailSecondSendIface(my_num=0x15BD0C0B)
         res_p = self.mt._request_radio_history_detailed(iface_p, label="Partial", addr="AA:BB:CC:DD:EE:01")
         self.assertTrue(res_p["ok"])
-        self.assertEqual(res_p["targets"], ["^all"])
+        self.assertEqual(res_p["targets"], ["!cafebabe"])
         self.assertTrue(res_p.get("warnings"))
 
     def test_post_api_history_sync_multi_radio_sf_status_and_404(self):
@@ -457,7 +477,7 @@ class TestR14SyncHistoryAndPowerExt(unittest.TestCase):
         waves_seen = []
         self.mt._schedule_ble_rx_waves = lambda ifc, delays=(1.2, 3.2): waves_seen.append((ifc, delays))
         try:
-            # First sync with no S&F server detected -> structured warning explaining no router seen yet
+            # First sync with no S&F server detected -> structured warning explaining 0 RF packets sent
             code_ok, body_ok = self._request("POST", "/api/history/sync", {"windowMin": 360, "maxMessages": 50, "channel": 0})
             self.assertEqual(code_ok, 200)
             self.assertTrue(body_ok["ok"])
@@ -465,9 +485,10 @@ class TestR14SyncHistoryAndPowerExt(unittest.TestCase):
             self.assertFalse(body_ok["sfAvailable"])
             self.assertGreaterEqual(body_ok["combinedChats"], 2)
             self.assertIn("No Store & Forward router", body_ok["warning"])
+            self.assertIn("0 RF packets", body_ok["warning"])
             self.assertEqual(len(waves_seen), 2)
-            self.assertEqual(len(iface_ble.sent_data), 1)
-            self.assertEqual(len(iface_usb.sent_data), 1)
+            self.assertEqual(len(iface_ble.sent_data), 0, "Must never transmit ^all S&F packet when no S&F router exists")
+            self.assertEqual(len(iface_usb.sent_data), 0, "Must never transmit ^all S&F packet when no S&F router exists")
 
             # Inject S&F ROUTER_BUSY + ROUTER_TEXT_BROADCAST through CACHE.ingest and _on_iface_fromradio
             sf_fr_text = mesh_pb2.FromRadio()
