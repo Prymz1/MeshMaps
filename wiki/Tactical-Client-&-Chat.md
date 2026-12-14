@@ -1,4 +1,4 @@
-# 💬 Tactical Client & Chat (`v3.9.4`)
+# 💬 Tactical Client & Chat (`v3.9.5`)
 
 MeshMaps ships its own 100% offline **Native Tactical Client & Chat** (`mobile-chat.html`, introduced in `v3.9.0` and enhanced in `v3.9.1`–`v3.9.3`), completely replacing the legacy `@meshtastic/web` container/server (`:8450`) across Desktop, Raspberry Pi, and Standalone Android.
 

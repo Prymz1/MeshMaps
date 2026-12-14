@@ -532,7 +532,7 @@ test("R7b: ble-radio-manager R3 standby hydration, corrupt mm_nodes isolation, m
   };
   globalThis.setTimeout = (fn, ms, ...args) => {
     const t = origSetTimeout(fn, ms, ...args);
-    t.unref?.();
+    if ((Number(ms) || 0) >= 250) t.unref?.();
     trackedTimeouts.push(t);
     return t;
   };
@@ -980,7 +980,7 @@ test("R7c: native-entry.ts exposes hydrated, runNodeAdmin, sendChat(replyId), if
   };
   globalThis.setTimeout = (fn, ms, ...args) => {
     const t = origSetTimeout(fn, ms, ...args);
-    t.unref?.();
+    if ((Number(ms) || 0) >= 250) t.unref?.();
     trackedTimeouts.push(t);
     return t;
   };
@@ -1250,13 +1250,12 @@ test("R7d: mobile-chat.html buildDirtyCfgPatch key dirty flags, execNodeAdmin er
     console,
     requestAnimationFrame: (cb) => {
       const t = setTimeout(cb, 0);
-      t.unref?.();
       trackedTimeouts.push(t);
       return t;
     },
     setTimeout: (cb, ms, ...args) => {
       const t = setTimeout(cb, ms, ...args);
-      t.unref?.();
+      if ((Number(ms) || 0) >= 250) t.unref?.();
       trackedTimeouts.push(t);
       return t;
     },

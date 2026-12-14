@@ -1,4 +1,4 @@
-# 📱 Android Standalone App (`v3.9.4`)
+# 📱 Android Standalone App (`v3.9.5`)
 
 The **MeshMaps Standalone Android App** (`com.prymz.meshmaps`) packages the entire MeshMaps ecosystem into a single **offline-capable `.apk`**—requiring zero external servers, Docker containers, or internet connectivity in the field.
 

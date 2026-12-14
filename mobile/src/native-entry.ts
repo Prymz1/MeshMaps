@@ -38,6 +38,7 @@ export interface NativePublicAPI {
   connectBle: (addr: string, name?: string) => Promise<void>;
   connectTcp: (hostPort: string, name?: string) => Promise<void>;
   disconnect: () => Promise<void>;
+  openBluetoothSettings?: () => Promise<void>;
   clearRadioCache: (addr: string) => Promise<void>;
   sendChat: (text: string, channel?: number, destId?: string, replyId?: number, replaceId?: number) => Promise<boolean>;
   getTileCacheStats: () => Promise<{ demTiles: number; basemapAssets: number; pmtilesArchives: string[] }>;
@@ -99,7 +100,7 @@ declare global {
 
 declare const __MESHMAPS_APP_VERSION__: string | undefined;
 
-const APP_VERSION = typeof __MESHMAPS_APP_VERSION__ !== "undefined" ? __MESHMAPS_APP_VERSION__ : "v3.9.4";
+const APP_VERSION = typeof __MESHMAPS_APP_VERSION__ !== "undefined" ? __MESHMAPS_APP_VERSION__ : "v3.9.5";
 
 function hasNativeAppUpdater(): boolean {
   const sw = MeshMapsSweep as unknown as {
@@ -432,6 +433,7 @@ function installNativeStandaloneTransport(): void {
     connectBle: (addr, name) => radio.connectBle(addr, name),
     connectTcp: (hp, name) => radio.connectTcp(hp, name),
     disconnect: () => radio.disconnectCurrent(),
+    openBluetoothSettings: () => radio.openBluetoothSettings(),
     clearRadioCache: (addr) => radio.clearRadioCache(addr),
     syncHistory: (opts?: HistorySyncOptions) =>
       radio.requestRadioHistory(opts?.windowMin ?? 1440, opts?.maxMessages ?? 100, opts),

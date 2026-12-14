@@ -587,7 +587,7 @@ function loadMobileChatVm(opts = {}) {
     console,
     setTimeout: (cb, ms, ...args) => {
       const t = setTimeout(cb, ms, ...args);
-      t.unref?.();
+      if ((Number(ms) || 0) >= 250) t.unref?.();
       trackedTimeouts.push(t);
       return t;
     },
@@ -812,7 +812,7 @@ test("R8b: Self-reply blocking in mobile-chat.html, ble-radio-manager.ts (incl. 
   };
   globalThis.setTimeout = (fn, ms, ...args) => {
     const t = origSetTimeout(fn, ms, ...args);
-    t.unref?.();
+    if ((Number(ms) || 0) >= 250) t.unref?.();
     trackedTimeouts.push(t);
     return t;
   };
@@ -951,7 +951,7 @@ test("R8b: Self-reply blocking in mobile-chat.html, ble-radio-manager.ts (incl. 
   };
   globalThis.setTimeout = (fn, ms, ...args) => {
     const t = origST(fn, ms, ...args);
-    t.unref?.();
+    if ((Number(ms) || 0) >= 250) t.unref?.();
     nativeTrackedTimeouts.push(t);
     return t;
   };
@@ -1154,7 +1154,7 @@ test("R8c: Config parity fields in meshtastic-proto.ts + mobile-chat.html & save
   };
   globalThis.setTimeout = (fn, ms, ...args) => {
     const t = origSetTimeout(fn, ms, ...args);
-    t.unref?.();
+    if ((Number(ms) || 0) >= 250) t.unref?.();
     trackedTimeouts.push(t);
     return t;
   };
@@ -1233,7 +1233,7 @@ test("R8d: Past-chat loading (drain >260, connectTcp, clampMeshTs TEXT+S&F, hydr
   };
   globalThis.setTimeout = (fn, ms, ...args) => {
     const t = origSetTimeout(fn, ms, ...args);
-    t.unref?.();
+    if ((Number(ms) || 0) >= 250) t.unref?.();
     trackedTimeouts.push(t);
     return t;
   };
@@ -1386,7 +1386,7 @@ test("R8d: Past-chat loading (drain >260, connectTcp, clampMeshTs TEXT+S&F, hydr
   };
   globalThis.setTimeout = (fn, ms, ...args) => {
     const t = origST(fn, ms, ...args);
-    t.unref?.();
+    if ((Number(ms) || 0) >= 250) t.unref?.();
     hTimeouts.push(t);
     return t;
   };

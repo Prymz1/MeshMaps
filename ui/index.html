@@ -771,7 +771,7 @@
     </button>
     <div id="mmNavDropdown">
       <div class="mm-dd-hdr">
-        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.9.4</span></span>
+        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.9.5</span></span>
         <span id="mmMenuRadioLbl" class="mm-dd-sub">Standby</span>
       </div>
       <button type="button" class="mm-nav-item active" data-mm-view="map">
@@ -1642,6 +1642,25 @@
       if (ev.data && ev.data.type === 'meshmaps-radio-switched') {
         _checkAndSyncRadioSwitch(true);
         setTimeout(() => _checkAndSyncRadioSwitch(true), 1500);
+      } else if (ev.data && ev.data.type === 'meshmaps-open-config-lora') {
+        if (typeof window.openMeshMapsView === 'function') window.openMeshMapsView('chat');
+        const forwardLoraCfg = () => {
+          const fChat = document.getElementById('mmFrameChat');
+          if (fChat && fChat.contentWindow) {
+            try {
+              const src = String(fChat.getAttribute('src') || '');
+              if (src) {
+                const targetOrigin = new URL(src, window.location.href).origin;
+                if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(targetOrigin) || targetOrigin === window.location.origin) {
+                  fChat.contentWindow.postMessage({ type: 'meshmaps-open-config-lora' }, targetOrigin);
+                }
+              }
+            } catch (_) {}
+          }
+        };
+        forwardLoraCfg();
+        setTimeout(forwardLoraCfg, 450);
+        setTimeout(forwardLoraCfg, 1100);
       } else if (ev.data && ev.data.type === 'meshmaps-chats-updated') {
         const fChat = document.getElementById('mmFrameChat');
         if (fChat && fChat.contentWindow) {
@@ -7282,9 +7301,9 @@
               <button type="button" id="mmUpCloseX" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;padding:0 4px" title="Not Now">&times;</button>
             </div>
             <div class="mm-up-vers">
-              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.9.4</b></span>
+              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.9.5</b></span>
               <span style="color:#475569">&rarr;</span>
-              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.9.4</b></span>
+              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.9.5</b></span>
               <span id="mmUpDate" style="margin-left:auto;font-size:11px;color:#64748b"></span>
             </div>
             <div id="mmUpSecMeta" style="display:none;font-size:11px;color:#34d399;background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.28);border-radius:6px;padding:5px 8px;margin-bottom:8px;word-break:break-all"></div>
@@ -7330,7 +7349,7 @@
         document.getElementById('mmHamburgerBtn')?.classList.remove('open');
         const bd = ensureModal();
         document.getElementById('mmUpTitle').textContent = `MeshMaps ${info.latestVersion} Available`;
-        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.9.4';
+        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.9.5';
         document.getElementById('mmUpNewVer').textContent = info.latestVersion;
         document.getElementById('mmUpDate').textContent = info.publishedAt || '';
         document.getElementById('mmUpNotes').textContent = info.releaseNotes || `New tagged release ${info.latestVersion} is ready to pull and build.`;

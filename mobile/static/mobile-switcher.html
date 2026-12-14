@@ -52,6 +52,33 @@
       box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
     }
     .sw-sync-card.visible { display: block; }
+    .sw-notice-card {
+      display: none;
+      border-radius: 12px;
+      padding: 11px 13px;
+      background: rgba(127, 29, 29, 0.24);
+      border: 1px solid rgba(248, 113, 113, 0.65);
+      color: #fecaca;
+      gap: 8px;
+      flex-direction: column;
+    }
+    .sw-notice-card.visible { display: flex; }
+    .sw-notice-card.ok {
+      background: rgba(6, 78, 59, 0.28);
+      border-color: rgba(16, 185, 129, 0.65);
+      color: #a7f3d0;
+    }
+    .sw-region-card {
+      display: none;
+      border-radius: 12px;
+      padding: 12px 13px;
+      background: rgba(120, 53, 15, 0.26);
+      border: 1px solid rgba(251, 191, 36, 0.68);
+      color: #fde68a;
+      gap: 8px;
+      flex-direction: column;
+    }
+    .sw-region-card.visible { display: flex; }
     .sw-r-item {
       display: flex;
       flex-direction: column;
@@ -132,6 +159,31 @@
       </div>
       <div id="syncPhase" style="font-size:11.5px;color:#bae6fd;margin-top:4px">Downloading NodeDB protobuf frames...</div>
       <div class="mm-progress-track" style="margin-top:8px"><div id="syncFill" class="mm-progress-fill" style="width:0%"></div></div>
+    </section>
+
+    <!-- LoRa Region UNSET Warning Card -->
+    <section id="swRegionCard" class="sw-region-card" role="alert">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div style="font-weight:800;font-size:13px">⚠️ LoRa Region is UNSET on <span id="swRegionNodeName">this node</span></div>
+      </div>
+      <div style="font-size:11.5px;line-height:1.4;color:#fef3c7">
+        Meshtastic disables RF transmit &amp; receive on new nodes until a region is set (outbound messages fail with Max Retransmit).
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" id="btnSwSetRegionUs" class="mm-btn mm-btn-primary" style="min-height:32px;padding:6px 11px;font-size:12px">Set US (902–928 MHz) &amp; Reboot</button>
+        <button type="button" id="btnSwOpenLoraCfg" class="mm-btn" style="min-height:32px;padding:6px 11px;font-size:12px">Open LoRa Config</button>
+      </div>
+    </section>
+
+    <!-- Inline Dismissible Notice / Pairing Recovery Card -->
+    <section id="swNoticeCard" class="sw-notice-card" role="status">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+        <div id="swNoticeText" style="font-size:12px;line-height:1.45;font-weight:600"></div>
+        <button type="button" id="btnSwDismissNotice" class="mm-btn" style="padding:3px 8px;min-height:26px;font-size:11px;flex-shrink:0">Dismiss</button>
+      </div>
+      <div id="swNoticeActions" style="display:none;gap:8px;flex-wrap:wrap">
+        <button type="button" id="btnSwOpenBtSettings" class="mm-btn" style="min-height:30px;padding:4px 10px;font-size:11.5px">Bluetooth Settings</button>
+      </div>
     </section>
 
     <!-- Bluetooth LE Radios -->
@@ -422,11 +474,82 @@
     let historyBannerText = "";
     let historyBannerUntil = 0;
 
+    function showNotice(msg, opts) {
+      const card = document.getElementById("swNoticeCard");
+      const txtEl = document.getElementById("swNoticeText");
+      const actEl = document.getElementById("swNoticeActions");
+      if (!card || !txtEl) return;
+      const isOk = Boolean(opts && opts.ok);
+      txtEl.textContent = String(msg || "");
+      card.classList.toggle("ok", isOk);
+      card.classList.add("visible");
+      if (actEl) {
+        const showBt = !isOk && /(?:pairing|pin|bond|bluetooth settings)/i.test(String(msg || ""));
+        actEl.style.display = showBt ? "flex" : "none";
+      }
+    }
+
+    function hideNotice() {
+      const card = document.getElementById("swNoticeCard");
+      if (card) card.classList.remove("visible", "ok");
+    }
+
+    const btnDismissNoticeEl = document.getElementById("btnSwDismissNotice");
+    if (btnDismissNoticeEl) btnDismissNoticeEl.onclick = hideNotice;
+    const btnOpenBtSettingsEl = document.getElementById("btnSwOpenBtSettings");
+    if (btnOpenBtSettingsEl) {
+      btnOpenBtSettingsEl.onclick = async () => {
+        const nat = api();
+        if (nat && typeof nat.openBluetoothSettings === "function") {
+          try { await nat.openBluetoothSettings(); } catch (_) {}
+        }
+      };
+    }
+    const btnSwSetRegionUsEl = document.getElementById("btnSwSetRegionUs");
+    if (btnSwSetRegionUsEl) {
+      btnSwSetRegionUsEl.onclick = async () => {
+        const nat = api();
+        if (!nat || typeof nat.saveRadioConfigBatch !== "function") return;
+        btnSwSetRegionUsEl.disabled = true;
+        btnSwSetRegionUsEl.textContent = "Saving US Region...";
+        try {
+          const ok = await nat.saveRadioConfigBatch({ lora: { region: 1 }, rebootAfter: true });
+          if (ok) {
+            showNotice("Saved LoRa Region = US (902–928 MHz) and rebooted node.", { ok: true });
+            document.getElementById("stText").textContent = "Saved US (902–928 MHz) — node rebooting...";
+          } else {
+            showNotice("Could not save LoRa Region — ensure node is connected.");
+          }
+        } catch (e) {
+          showNotice("Failed to save LoRa Region: " + (e && e.message ? e.message : e));
+        } finally {
+          btnSwSetRegionUsEl.disabled = false;
+          btnSwSetRegionUsEl.textContent = "Set US (902–928 MHz) & Reboot";
+          refreshUI();
+        }
+      };
+    }
+    const btnSwOpenLoraCfgEl = document.getElementById("btnSwOpenLoraCfg");
+    if (btnSwOpenLoraCfgEl) {
+      btnSwOpenLoraCfgEl.onclick = () => {
+        try {
+          if (window.parent && typeof window.parent.openMeshMapsView === "function") {
+            window.parent.openMeshMapsView("chat");
+          }
+          const fChat = window.parent && window.parent.document && window.parent.document.getElementById("mmFrameChat");
+          if (fChat && fChat.contentWindow) {
+            fChat.contentWindow.postMessage({ type: "meshmaps-open-config-lora" }, window.location.origin);
+          }
+        } catch (_) {}
+      };
+    }
+
     async function refreshUI() {
       const nat = api();
       if (!nat) return;
       const st = nat.getStatus();
       const sync = st.sync || {};
+      const isPairingPhase = Boolean((sync.active || st.connecting) && /^Pairing/i.test(String(sync.phase || "")));
       document.getElementById("stText").textContent =
         (historyBannerText && Date.now() < historyBannerUntil) ? historyBannerText : (st.status || "Ready");
 
@@ -434,17 +557,30 @@
       if (sync.active || st.connecting) {
         const pct = Math.max(8, Math.min(100, Number(sync.percent || 15)));
         syncCard.classList.add("visible");
-        document.getElementById("syncTitle").innerHTML = `${typeof mmIcon === "function" ? mmIcon("bolt", 15) : ""}<span>Syncing ${esc(sync.name || (st.node && st.node.name) || "Radio")}...</span>`;
-        document.getElementById("syncPct").textContent = pct + "%";
-        document.getElementById("syncPhase").textContent = `${sync.phase || st.status || "Downloading NodeDB..."} (${sync.nodesLoaded || 0} nodes · ${sync.packetsRx || 0} pkts)`;
+        document.getElementById("syncTitle").innerHTML = `${typeof mmIcon === "function" ? mmIcon("bolt", 15) : ""}<span>${isPairingPhase ? "Pairing" : "Syncing"} ${esc(sync.name || (st.node && st.node.name) || "Radio")}...</span>`;
+        document.getElementById("syncPct").textContent = isPairingPhase ? "PIN" : (pct + "%");
+        document.getElementById("syncPhase").textContent = isPairingPhase
+          ? (sync.phase || "Enter 6-digit Bluetooth PIN (default 123456)...")
+          : `${sync.phase || st.status || "Downloading NodeDB..."} (${sync.nodesLoaded || 0} nodes · ${sync.packetsRx || 0} pkts)`;
         document.getElementById("syncFill").style.width = pct + "%";
       } else {
         syncCard.classList.remove("visible");
       }
 
+      const regionCard = document.getElementById("swRegionCard");
+      if (regionCard) {
+        if (st.connected && st.lora_region_unset) {
+          const rn = document.getElementById("swRegionNodeName");
+          if (rn) rn.textContent = (st.node && st.node.name) || st.active_name || "this node";
+          regionCard.classList.add("visible");
+        } else {
+          regionCard.classList.remove("visible");
+        }
+      }
+
       const pill = document.getElementById("stPill");
       if (sync.active || st.connecting) {
-        pill.textContent = "Syncing " + (sync.percent || 15) + "%";
+        pill.textContent = isPairingPhase ? "Pairing · Enter PIN" : ("Syncing " + (sync.percent || 15) + "%");
         pill.className = "sw-hdr-pill sync";
         document.getElementById("btnDisc").style.display = "";
       } else if (st.connected && st.node) {
@@ -487,8 +623,10 @@
           list.innerHTML = "";
           radios.forEach((r) => {
             const isSyncingThis = Boolean((sync.active && sync.addr === r.address) || r.state === "syncing");
+            const isPairingThis = Boolean(isSyncingThis && isPairingPhase);
             const isConn = r.state === "connected";
             const isOffline = !isSyncingThis && !isConn && (r.state === "offline" || r.state === "disconnected" || r.live_now === false);
+            const isUnbondedLive = !isOffline && !isConn && !isSyncingThis && String(r.type || "ble").toLowerCase() === "ble" && !r.bonded && !r.cached && !r.os_connected;
             const pct = Math.max(10, Math.min(100, Number(sync.percent || 20)));
             const div = document.createElement("div");
             div.className = "sw-r-item" + (isSyncingThis ? " syncing" : isConn ? " connected" : isOffline ? " offline" : "");
@@ -498,16 +636,16 @@
               ? ` · ${r.cachedNodes || 0} cached nodes${r.cachedMessages ? `, ${r.cachedMessages} chats` : ""}`
               : "";
             const badgeHtml = isSyncingThis
-              ? `<span class="sw-badge syn">SYNCING ${pct}%</span>`
+              ? `<span class="sw-badge syn">${isPairingThis ? "PAIRING · PIN" : `SYNCING ${pct}%`}</span>`
               : isConn ? `<span class="sw-badge act">ACTIVE</span>`
               : isOffline
                 ? `<span class="sw-badge off">OFFLINE</span>${r.cached ? '<span class="sw-badge cac">CACHED</span>' : ""}`
-                : `${r.os_connected ? '<span class="sw-badge stb">OS LINK</span>' : '<span class="sw-badge stb">NEARBY</span>'}${r.cached ? '<span class="sw-badge cac">CACHED</span>' : ""}`;
+                : `${r.os_connected ? '<span class="sw-badge stb">OS LINK</span>' : '<span class="sw-badge stb">NEARBY</span>'}${isUnbondedLive ? '<span class="sw-badge mtu">NEW · PIN</span>' : ""}${r.cached ? '<span class="sw-badge cac">CACHED</span>' : ""}`;
             const inlineBar = isSyncingThis
               ? `<div style="padding-top:6px;border-top:1px solid rgba(56,189,248,0.22)">
                    <div style="display:flex;justify-content:space-between;font-size:11px;color:#7dd3fc;font-weight:700">
                      <span>${esc(sync.phase || "Syncing NodeDB...")}</span>
-                     <span class="mm-mono">${sync.nodesLoaded || 0} nodes · ${pct}%</span>
+                     <span class="mm-mono">${isPairingThis ? "65s PIN window" : `${sync.nodesLoaded || 0} nodes · ${pct}%`}</span>
                    </div>
                    <div class="mm-progress-track" style="margin-top:5px"><div class="mm-progress-fill" style="width:${pct}%"></div></div>
                  </div>`
@@ -523,7 +661,7 @@
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
                   ${isConn || isSyncingThis
                     ? '<button type="button" class="mm-btn mm-btn-danger" data-disc="1">Disconnect</button>'
-                    : `<button type="button" class="mm-btn mm-btn-primary" data-conn="${esc(r.address)}" data-type="${esc(r.type)}" data-name="${esc(r.name)}">Connect</button>`}
+                    : `<button type="button" class="mm-btn mm-btn-primary" data-conn="${esc(r.address)}" data-type="${esc(r.type)}" data-name="${esc(r.name)}" data-pairing-btn="${isUnbondedLive ? "1" : "0"}">${isUnbondedLive ? "Pair & Connect" : "Connect"}</button>`}
                   <button type="button" class="mm-btn" data-sync-hist="${esc(r.address)}">Sync History</button>
                   ${r.cachedNodes || r.cachedMessages ? `<button type="button" class="mm-btn" data-clear="${esc(r.address)}">Clear Cache</button>` : ""}
                 </div>
@@ -540,13 +678,14 @@
     document.getElementById("btnScan").onclick = async () => {
       const nat = api();
       if (!nat) return;
+      hideNotice();
       const b = document.getElementById("btnScan");
       b.disabled = true;
       b.textContent = "Scanning...";
       try {
         await nat.scanBle();
       } catch (e) {
-        alert("BLE Scan error: " + (e.message || e));
+        showNotice("BLE Scan error: " + (e.message || e));
       } finally {
         b.disabled = false;
         b.innerHTML = `${typeof mmIcon === "function" ? mmIcon("bluetooth_searching", 14) : ""}<span>Scan BLE</span>`;
@@ -560,7 +699,7 @@
       try {
         await nat.disconnect();
       } catch (e) {
-        alert("Disconnect failed: " + (e && e.message ? e.message : e));
+        showNotice("Disconnect failed: " + (e && e.message ? e.message : e));
       } finally {
         refreshUI();
       }
@@ -574,17 +713,18 @@
         try {
           await nat.disconnect();
         } catch (e) {
-          alert("Disconnect failed: " + (e && e.message ? e.message : e));
+          showNotice("Disconnect failed: " + (e && e.message ? e.message : e));
         }
       } else if (btn.dataset.conn) {
+        hideNotice();
         btn.disabled = true;
-        btn.textContent = "Syncing...";
+        btn.textContent = btn.dataset.pairingBtn === "1" ? "Pairing..." : "Syncing...";
         const timer = setInterval(refreshUI, 350);
         try {
           if (btn.dataset.type === "tcp") await nat.connectTcp(btn.dataset.conn, btn.dataset.name);
           else await nat.connectBle(btn.dataset.conn, btn.dataset.name);
         } catch (e) {
-          alert("Connect failed: " + (e && e.message ? e.message : e));
+          showNotice("Connect failed: " + (e && e.message ? e.message : e));
         } finally {
           clearInterval(timer);
         }
@@ -606,7 +746,7 @@
           historyBannerUntil = Date.now() + 8000;
           document.getElementById("stText").textContent = msg;
         } catch (e) {
-          alert("History sync failed: " + (e && e.message ? e.message : e));
+          showNotice("History sync failed: " + (e && e.message ? e.message : e));
         } finally {
           btn.disabled = false;
           btn.textContent = "Sync History";
@@ -615,7 +755,7 @@
         try {
           await nat.clearRadioCache(btn.dataset.clear);
         } catch (e) {
-          alert("Clear cache failed: " + (e && e.message ? e.message : e));
+          showNotice("Clear cache failed: " + (e && e.message ? e.message : e));
         }
       }
       lastRadioListSig = "";
@@ -626,12 +766,13 @@
       const val = document.getElementById("tcpInput").value.trim();
       const nat = api();
       if (!val || !nat) return;
+      hideNotice();
       const timer = setInterval(refreshUI, 350);
       try {
         await nat.connectTcp(val);
         refreshUI();
       } catch (e) {
-        alert("TCP failed: " + (e.message || e));
+        showNotice("TCP failed: " + (e.message || e));
       } finally {
         clearInterval(timer);
       }

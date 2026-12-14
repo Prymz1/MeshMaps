@@ -453,7 +453,7 @@ async def _run_bluez_pair_ceremony_locked(sess: dict, re_pair: bool):
     open_win_fn = getattr(main_mod, "_open_ble_window", None) if main_mod else None
     if callable(open_win_fn):
         try:
-            open_win_fn(50.0)
+            open_win_fn(65.0)
         except Exception:
             pass
 
@@ -666,7 +666,7 @@ async def _run_bluez_pair_ceremony_locked(sess: dict, re_pair: bool):
 
         print(f"[PAIR-V12] Starting BlueZ Device1.Pair() ceremony on {mac} ({dev_path})...", flush=True)
         try:
-            await asyncio.wait_for(dev_iface.call_pair(), timeout=35.0)
+            await asyncio.wait_for(dev_iface.call_pair(), timeout=50.0)
         except DBusError as de:
             if "AlreadyExists" not in str(getattr(de, "type", "")) and "AlreadyExists" not in str(de):
                 raise
@@ -1273,7 +1273,8 @@ PIN_UI_JS = r"""(function () {
   function notifyParentRadioSwitched(addr) {
     try {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ type: "meshmaps-radio-switched", address: addr || "", ts: Date.now() }, "*");
+        var tgt = (window.location && window.location.origin && window.location.origin !== "null") ? window.location.origin : "*";
+        window.parent.postMessage({ type: "meshmaps-radio-switched", address: addr || "", ts: Date.now() }, tgt);
       }
     } catch (e) {}
   }

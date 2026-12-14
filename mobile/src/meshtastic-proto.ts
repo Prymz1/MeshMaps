@@ -2244,6 +2244,16 @@ export function decodeRadioConfigSnapshot(opts: {
   });
 
   // 6: LoRa
+  const loraCfgOuter = opts.loraBytes ? (extractFieldBytes(opts.loraBytes, 5) || opts.loraBytes) : undefined;
+  const hasLoraSub = Boolean(loraCfgOuter && extractFieldBytes(loraCfgOuter, 6));
+  if (hasLoraSub) {
+    // Preserve proto3 zero-defaults omitted on the wire when a real LoRa config submessage was received
+    // (otherwise region=UNSET (0) would be undefined and UI would fall back to another region).
+    snap.lora.region = 0;
+    snap.lora.modemPreset = 0;
+    snap.lora.channelNum = 0;
+    snap.lora.txEnabled = false;
+  }
   const ignoreIncoming: number[] = [];
   readConfigSub(opts.loraBytes, 6, (r, fn, wt) => {
     if (fn === 1 && wt === 0) snap.lora.usePreset = r.readVarint32() !== 0;

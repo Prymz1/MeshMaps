@@ -81,6 +81,10 @@ export const IGNORE_BLE_NAME_RE =
   /(?:bulb|govee|ihoment|led|lamp|strip|light|hue|wiz|lifx|nanoleaf|kasa|tapo|meross|shelly|tuya|switchbot|qingping|thermopro|inkbird|goveelife|oral-?b|fitbit|garmin|whoop|oura|buds|airpods|galaxy|z\s*fold|iphone|ipad|watch|\[tv\]|samsung|roku|lg\s*webos|vizio|bravia|bluetti|^el\d+v|ecoflow|jackery|anker|mouse|keyboard|xbox|playstation|controller|headphone|speaker|jbl|bose|sonos|soundcore|tile|airtag|printer|epson|canon|brother)/i;
 
 const BLE_CONNECT_TIMEOUT_MS = 15000;
+const BLE_PAIRING_TIMEOUT_MS = 65000;
+const BLE_NOTIFY_TIMEOUT_MS = 15000;
+const BLE_WRITE_TIMEOUT_MS = 15000;
+const BLE_READ_TIMEOUT_MS = 8000;
 const BLE_RETRY_SCAN_WARMUP_MS = 2500;
 const BLE_DISCOVERED_LIVE_TTL_SEC = 120;
 const BLE_DISCOVERED_EVICT_TTL_SEC = 600;
@@ -437,6 +441,7 @@ export class StandaloneRadioManager {
   private cannedMessagesText = "";
   private deviceMetadata: DeviceMetadataRecord | null = null;
   public retryScanWarmupMs = BLE_RETRY_SCAN_WARMUP_MS;
+  public postBondSettleMs = 400;
   private activeScanPromise: Promise<RadioEntry[]> | null = null;
   private cancelScanWait: (() => void) | null = null;
   private bleScanRunning = false;
@@ -946,6 +951,13 @@ export class StandaloneRadioManager {
     this.bleInitialized = true;
   }
 
+  public async openBluetoothSettings(): Promise<void> {
+    await this.ensureBleInit();
+    if (typeof BleClient.openBluetoothSettings === "function") {
+      await BleClient.openBluetoothSettings();
+    }
+  }
+
   private getLowLatencyScanMode(): ScanMode {
     const sm = ScanMode as unknown as { SCAN_MODE_LOW_LATENCY?: ScanMode } | undefined;
     return sm?.SCAN_MODE_LOW_LATENCY ?? (2 as ScanMode);
@@ -1097,7 +1109,7 @@ export class StandaloneRadioManager {
               seen_ts: nowSec,
               live_now: true,
               os_connected: Boolean(prev?.os_connected),
-              bonded: Boolean(prev?.bonded),
+              bonded: Boolean(prev?.bonded || saved?.bonded),
             };
             this.discoveredRadios.set(addr, entry);
             if (isFirstSight) {
@@ -1954,6 +1966,7 @@ export class StandaloneRadioManager {
       /* ignore */
     }
     try {
+      const existingSaved = this.savedRadios.get(this.activeAddr);
       const entry: RadioEntry = {
         address: this.activeAddr,
         name: this.activeName || this.activeAddr,
@@ -1964,6 +1977,7 @@ export class StandaloneRadioManager {
         cachedNodes: nodeArr.length,
         cachedMessages: chatSlice.length,
         seen_ts: Math.floor(Date.now() / 1000),
+        ...((this.activeType || "ble") === "ble" && (this.connected || existingSaved?.bonded) ? { bonded: true } : {}),
       };
       this.savedRadios.set(this.activeAddr, entry);
       await this.setPrefIfChanged("mm_saved_radios_v1", JSON.stringify(Array.from(this.savedRadios.values())));
@@ -2098,6 +2112,22 @@ export class StandaloneRadioManager {
     }, delayMs);
   }
 
+  private formatBleConnectError(rawMsg: string, wasBondedBefore: boolean): string {
+    const raw = String(rawMsg || "").trim();
+    if (/pairing request was cancelled|creating bond failed/i.test(raw)) {
+      return !wasBondedBefore
+        ? "Bluetooth pairing cancelled or PIN rejected — wake radio, tap Pair & Connect, and enter the 6-digit PIN (default 123456)."
+        : "Bluetooth bond key mismatch — forget this radio in Android Bluetooth Settings, then tap Pair & Connect to re-pair.";
+    }
+    if (!wasBondedBefore && /setting notification timeout|bonding timeout/i.test(raw)) {
+      return "Bluetooth PIN entry timed out (65s) — keep the radio awake, tap Pair & Connect, and enter the 6-digit PIN.";
+    }
+    if (wasBondedBefore && /writing descriptor failed|setting notification timeout|insufficient|encryption|auth/i.test(raw)) {
+      return "Bluetooth bond key mismatch — if this node was reflashed or reset, forget it in Android Bluetooth Settings and reconnect.";
+    }
+    return raw;
+  }
+
   public async connectBle(
     address: string,
     nameHint?: string,
@@ -2138,9 +2168,14 @@ export class StandaloneRadioManager {
 
     let gattConnected = false;
     let connectAttempted = false;
+    let notificationsStarted = false;
+    let wasBondedBefore = true;
+    let healingPostBond = false;
     try {
       const onBleDisconnect = () => {
+        if (healingPostBond) return;
         if (this.connGen === myGen && this.activeAddr === norm) {
+          if (!this.connected) return;
           this.handleDisconnect(`Connection lost to ${this.activeName}`);
         }
       };
@@ -2183,40 +2218,115 @@ export class StandaloneRadioManager {
         return;
       }
 
-      await this.withGattLock(async () => {
-        await BleClient.requestConnectionPriority(norm, ConnectionPriority.CONNECTION_PRIORITY_HIGH).catch(() => {});
-      });
+      const knownBonded = Boolean(this.discoveredRadios.get(norm)?.bonded || this.savedRadios.get(norm)?.bonded);
+      wasBondedBefore =
+        typeof BleClient.isBonded === "function"
+          ? await BleClient.isBonded(norm).catch(() => knownBonded)
+          : true;
 
-      await this.withGattLock(async () => {
-        await BleClient.startNotifications(norm, MESH_SERVICE_UUID, FROMNUM_UUID, () => {
-          if (this.connGen === myGen) {
-            void this.drainFromRadio();
-          }
-        });
-      });
+      if (!wasBondedBefore) {
+        this.beginSyncTracker(norm, this.activeName, "Pairing Bluetooth — Enter 6-digit PIN from radio (default 123456)...", 60);
+        this.statusText = `Pairing with ${this.activeName} — enter 6-digit Bluetooth PIN...`;
+        this.appendLog("BLE", `New unbonded radio ${this.activeName} (${norm}) — waiting up to 65s for Android PIN pairing...`);
+        this.emitChange();
+      }
 
       const needFullCfg = warmCount < 2 || this.rawCfg.configs.size < 4;
       const wantId = needFullCfg ? FULL_CONFIG_ID : NODELESS_CONFIG_ID;
       const expectedPkts = needFullCfg ? Math.max(60, warmCount + 34) : 32;
-      this.beginSyncTracker(
-        norm,
-        this.activeName,
-        needFullCfg ? "Downloading Radio Config & NodeDB..." : `Fast Delta Sync (${warmCount} cached nodes)...`,
-        expectedPkts
-      );
-      this.appendLog(
-        "BLE",
-        `${isSameRadioHeal ? "Reclaimed" : "Connected"} GATT link to ${this.activeName} (${norm}) · requesting ${needFullCfg ? "full NodeDB" : "fast delta"}`
-      );
-      this.statusText = !needFullCfg
-        ? `Fast delta sync (${warmCount} cached nodes) on ${this.activeName}...`
-        : `Syncing Radio Config & NodeDB from ${this.activeName}...`;
-      this.emitChange();
-      await this.sendRawToRadio(encodeToRadioWantConfig(wantId));
+
+      const startBleHandshake = async (notifyTimeoutMs: number) => {
+        await this.withGattLock(async () => {
+          await BleClient.requestConnectionPriority(norm, ConnectionPriority.CONNECTION_PRIORITY_HIGH).catch(() => {});
+        });
+
+        await this.withGattLock(async () => {
+          await BleClient.startNotifications(
+            norm,
+            MESH_SERVICE_UUID,
+            FROMNUM_UUID,
+            () => {
+              if (this.connGen === myGen) {
+                void this.drainFromRadio();
+              }
+            },
+            { timeout: notifyTimeoutMs }
+          );
+        });
+        notificationsStarted = true;
+
+        this.beginSyncTracker(
+          norm,
+          this.activeName,
+          needFullCfg ? "Downloading Radio Config & NodeDB..." : `Fast Delta Sync (${warmCount} cached nodes)...`,
+          expectedPkts
+        );
+        this.appendLog(
+          "BLE",
+          `${isSameRadioHeal ? "Reclaimed" : "Connected"} GATT link to ${this.activeName} (${norm}) · requesting ${needFullCfg ? "full NodeDB" : "fast delta"}`
+        );
+        this.statusText = !needFullCfg
+          ? `Fast delta sync (${warmCount} cached nodes) on ${this.activeName}...`
+          : `Syncing Radio Config & NodeDB from ${this.activeName}...`;
+        this.emitChange();
+        await this.sendRawToRadio(encodeToRadioWantConfig(wantId));
+      };
+
+      try {
+        await startBleHandshake(wasBondedBefore ? BLE_NOTIFY_TIMEOUT_MS : BLE_PAIRING_TIMEOUT_MS);
+      } catch (handshakeErr) {
+        if (!wasBondedBefore && this.connGen === myGen && typeof BleClient.isBonded === "function") {
+          const bondedNow = await BleClient.isBonded(norm).catch(() => false);
+          if (bondedNow) {
+            this.appendLog("BLE", `Bluetooth bond established for ${this.activeName} (${norm}); completing GATT handshake...`);
+            this.statusText = `Paired with ${this.activeName} — syncing NodeDB...`;
+            this.beginSyncTracker(
+              norm,
+              this.activeName,
+              "Paired! Downloading Radio Config & NodeDB...",
+              Math.max(60, warmCount + 34)
+            );
+            this.emitChange();
+            healingPostBond = true;
+            try {
+              notificationsStarted = false;
+              gattConnected = false;
+              await this.withGattLock(() => BleClient.disconnect(norm).catch(() => {}));
+              if (this.postBondSettleMs > 0) {
+                await new Promise<void>((r) => setTimeout(r, this.postBondSettleMs));
+              }
+              if (this.connGen !== myGen) return;
+              await doGattConnect();
+              gattConnected = true;
+              if (this.connGen !== myGen) {
+                await this.withGattLock(() => BleClient.disconnect(norm).catch(() => {}));
+                return;
+              }
+              await startBleHandshake(BLE_NOTIFY_TIMEOUT_MS);
+            } finally {
+              healingPostBond = false;
+            }
+          } else {
+            throw handshakeErr;
+          }
+        } else {
+          throw handshakeErr;
+        }
+      }
+
       await this.drainFromRadio();
       if (this.connGen !== myGen) {
         await this.withGattLock(() => BleClient.disconnect(norm).catch(() => {}));
         return;
+      }
+
+      const discEntry = this.discoveredRadios.get(norm);
+      if (discEntry) {
+        discEntry.bonded = true;
+      }
+      const savedEntry = this.savedRadios.get(norm);
+      if (savedEntry) {
+        savedEntry.bonded = true;
       }
 
       this.connected = true;
@@ -2272,7 +2382,7 @@ export class StandaloneRadioManager {
     } catch (err) {
       if (gattConnected || connectAttempted) {
         await this.withGattLock(async () => {
-          if (gattConnected) {
+          if (gattConnected && notificationsStarted) {
             await BleClient.stopNotifications(norm, MESH_SERVICE_UUID, FROMNUM_UUID).catch(() => {});
           }
           await BleClient.disconnect(norm).catch(() => {});
@@ -2281,15 +2391,16 @@ export class StandaloneRadioManager {
       if (this.connGen !== myGen) return;
       this.connecting = false;
       this.connected = false;
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = this.formatBleConnectError(rawMsg, wasBondedBefore);
       this.finishSyncTracker(false, `Sync failed: ${msg}`);
-      this.appendLog("ERR", `BLE connection failed (${norm}): ${msg}`);
+      this.appendLog("ERR", `BLE connection failed (${norm}): ${rawMsg}${msg !== rawMsg ? ` — ${msg}` : ""}`);
       this.statusText = `BLE connection failed: ${msg}`;
       this.emitChange();
       if (isSameRadioHeal && !this.userDisconnected) {
         this.scheduleAutoReconnect();
       }
-      throw err;
+      throw msg !== rawMsg ? new Error(msg) : err;
     }
   }
 
@@ -2566,7 +2677,13 @@ export class StandaloneRadioManager {
     if (this.activeType === "ble") {
       const addr = this.activeAddr;
       await this.withGattLock(async () => {
-        await BleClient.write(addr, MESH_SERVICE_UUID, TORADIO_UUID, numbersToDataView(Array.from(protoBytes)));
+        await BleClient.write(
+          addr,
+          MESH_SERVICE_UUID,
+          TORADIO_UUID,
+          numbersToDataView(Array.from(protoBytes)),
+          { timeout: BLE_WRITE_TIMEOUT_MS }
+        );
       });
     } else if (this.activeType === "tcp") {
       const framed = frameStreamPacket(protoBytes);
@@ -2591,7 +2708,9 @@ export class StandaloneRadioManager {
               await new Promise((r) => setTimeout(r, 0));
             }
             const addr = this.activeAddr;
-            const dv = await this.withGattLock(() => BleClient.read(addr, MESH_SERVICE_UUID, FROMRADIO_UUID));
+            const dv = await this.withGattLock(() =>
+              BleClient.read(addr, MESH_SERVICE_UUID, FROMRADIO_UUID, { timeout: BLE_READ_TIMEOUT_MS })
+            );
             if (!dv || dv.byteLength === 0) break;
             const bytes = new Uint8Array(dataViewToNumbers(dv));
             this.handleFromRadioBytes(bytes);
@@ -2777,6 +2896,15 @@ export class StandaloneRadioManager {
         this.connecting = false;
         this.finishSyncTracker(true, `Sync Complete · ${this.nodes.size} nodes ready`);
         this.appendLog("CACHE", `Config handshake #${fr.configCompleteId} complete · ${this.nodes.size} nodes cached`);
+        if (this.rawCfg.configs.has(6)) {
+          const loraRegion = decodeRadioConfigSnapshot({ loraBytes: this.rawCfg.configs.get(6) }).lora.region ?? 0;
+          if (loraRegion === 0) {
+            this.appendLog(
+              "WARN",
+              `LoRa Region is UNSET on ${this.activeName} — RF TX/RX is disabled until a region (e.g. US 902-928 MHz) is saved!`
+            );
+          }
+        }
         this.statusText = `Connected to ${this.activeName} (${this.nodes.size} nodes)`;
         this.recomputeKings();
         this.schedulePersist();
@@ -5946,6 +6074,7 @@ export class StandaloneRadioManager {
         ...v,
         live_now: isConn,
         os_connected: false,
+        bonded: Boolean(v.bonded),
         state: isConn ? "connected" : isSync ? "syncing" : "offline",
       });
     }
@@ -5973,7 +6102,7 @@ export class StandaloneRadioManager {
         cachedMessages: prev?.cachedMessages || v.cachedMessages || 0,
         live_now: isLive,
         os_connected: osConn,
-        bonded: Boolean(v.bonded),
+        bonded: Boolean(v.bonded || prev?.bonded),
         state: isConn
           ? "connected"
           : isSync
@@ -6030,6 +6159,10 @@ export class StandaloneRadioManager {
         }
       : null;
 
+    const hasLoraCfg = this.rawCfg.configs.has(6);
+    const loraCfg = hasLoraCfg ? decodeRadioConfigSnapshot({ loraBytes: this.rawCfg.configs.get(6) }).lora : null;
+    const loraRegion = hasLoraCfg ? (loraCfg?.region ?? 0) : null;
+
     return {
       ok: true,
       mode: "standalone-mobile",
@@ -6042,6 +6175,9 @@ export class StandaloneRadioManager {
       active_addr: this.activeAddr || "",
       active_name: this.activeName || "",
       switch_epoch: this.switchEpoch,
+      lora_region: loraRegion,
+      lora_tx_enabled: hasLoraCfg ? (loraCfg?.txEnabled ?? true) : null,
+      lora_region_unset: Boolean(this.connected && hasLoraCfg && loraRegion === 0),
       sync: { ...this.syncState },
       node: this.connected ? activeEntry : null,
       cached_node: !this.connected && activeEntry ? activeEntry : null,

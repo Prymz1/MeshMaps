@@ -1,4 +1,4 @@
-# 📡 MeshMaps Wiki (`v3.9.4`)
+# 📡 MeshMaps Wiki (`v3.9.5`)
 
 Welcome to the official **MeshMaps** documentation! MeshMaps is an offline-capable Meshtastic LoRa topology mapper, live traceroute & spiderweb analyzer, **906.875 MHz 3D Terrain RF engine**, **Optimal KING Relay Site Planner**, and native **Tactical Client & Chat** available across **Android (Standalone `.apk`)**, **Raspberry Pi (`arm64`)**, and **Windows / Linux / macOS Desktop**.
 
@@ -34,9 +34,13 @@ Welcome to the official **MeshMaps** documentation! MeshMaps is an offline-capab
 ---
 
 <!-- AUTO-RELEASE-HIGHLIGHTS:START -->
-## ✨ Release Highlights (`v3.9.4` & Recent)
+## ✨ Release Highlights (`v3.9.5` & Recent)
 
-### Highlights (`v3.9.4`)
+### Highlights (`v3.9.5`)
+* **Cross-Platform `LoRa Region = UNSET` Detection, 1-Tap Recovery & Clear NAK Reasons:** Preserves proto3 zero defaults in `/api/status` (`lora_region`, `lora_tx_enabled`, `lora_region_unset`), `/api/radio-config`, and Android protobuf decoding, surfaces 1-tap **`Set US (902–928 MHz)`** recovery banners across Desktop, Raspberry Pi, and Android Mobile Radio Switchers + Tactical Client & Chat, and replaces generic failure labels with explicit NAK reasons (`LoRa Region UNSET (RF off)`, `No mesh ACK`, `PKI failed`, etc.).
+* **Smooth Cross-Platform BLE PIN Pairing UX:** Extends the Android BLE bonding/notification timeout to `65s` during interactive PIN entry with automatic post-bond GATT recovery, inline notice banners & Bluetooth Settings shortcut, and extends Linux BlueZ `Device1.Pair()` outer timeout to `50s` so PIN prompts never expire prematurely during discovery.
+
+### Previous Highlights (`v3.9.4`)
 * **Security-Hardened In-App GitHub Releases Self-Updater (Android `.apk`):** Enables 1-tap phone updates directly from GitHub Releases (startup check + **`☰` → Check Update**, silent when off-grid) with strict HTTPS host/redirect allowlisting, dual-source SHA-256 verification (`update-manifest.json` / `SHA256SUMS.txt` + GitHub asset digest), private-cache `FileProvider` staging, `PackageManager` anti-downgrade & X.509 signing-certificate pinning, and TOCTOU-safe re-hashing on Android 8+ install-permission resume.
 * **Dual-Channel Signed Android Release CI (`v*` Stable & `rolling-main` Preview):** Upgrades `.github/workflows/android-release.yml` to publish production-signed APKs, `update-manifest.json`, and `SHA256SUMS.txt` on both tagged stable releases and `main` branch app/UI updates (`rolling-main` pre-release).
 

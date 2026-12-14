@@ -11,7 +11,7 @@ Need help setting up **MeshMaps** on Android, Raspberry Pi, or Desktop, troubles
 | **Setup Help, Ideas & Show & Tell** | [MeshMaps Discussions](https://github.com/Prymz1/MeshMaps/discussions) | Platform (Android `.apk`, Raspberry Pi `ghcr.io`, Windows/Linux), connection type (BLE / USB / TCP), radio hardware, or screenshots |
 | **Documentation & Guides** | [MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki) | Step-by-step setup, Android off-grid prep, Tactical Client & Chat, `.pmtiles` maps, Auto-Trace, and RF solver docs |
 | **Downloads & Checksums** | [GitHub Releases](https://github.com/Prymz1/MeshMaps/releases) | Latest signed `MeshMaps-Android.apk` and `SHA256SUMS.txt` |
-| **Reproducible Bugs** | [GitHub Issues](https://github.com/Prymz1/MeshMaps/issues) | Installed version (`v3.9.4`), platform, steps to reproduce, and relevant log output |
+| **Reproducible Bugs** | [GitHub Issues](https://github.com/Prymz1/MeshMaps/issues) | Installed version (`v3.9.5`), platform, steps to reproduce, and relevant log output |
 
 ---
 

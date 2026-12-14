@@ -522,7 +522,7 @@ function loadMobileChatVm(opts = {}) {
     console,
     setTimeout: (cb, ms, ...args) => {
       const t = setTimeout(cb, ms, ...args);
-      t.unref?.();
+      if ((Number(ms) || 0) >= 250) t.unref?.();
       trackedTimeouts.push(t);
       return t;
     },
@@ -720,7 +720,7 @@ test("R9b: StandaloneRadioManager node enrichment, rxRssi/publicKey preservation
   };
   globalThis.setTimeout = (fn, ms, ...args) => {
     const t = origSetTimeout(fn, ms, ...args);
-    t.unref?.();
+    if ((Number(ms) || 0) >= 250) t.unref?.();
     trackedTimeouts.push(t);
     return t;
   };
@@ -883,7 +883,7 @@ test("R9b: StandaloneRadioManager node enrichment, rxRssi/publicKey preservation
   const nIntervals = [];
   const nTimeouts = [];
   globalThis.setInterval = (fn, ms, ...args) => { const t = origSI(fn, ms, ...args); t.unref?.(); nIntervals.push(t); return t; };
-  globalThis.setTimeout = (fn, ms, ...args) => { const t = origST(fn, ms, ...args); t.unref?.(); nTimeouts.push(t); return t; };
+  globalThis.setTimeout = (fn, ms, ...args) => { const t = origST(fn, ms, ...args); if ((Number(ms) || 0) >= 250) t.unref?.(); nTimeouts.push(t); return t; };
 
   const makeCls = (initial = []) => {
     const s = new Set(initial);

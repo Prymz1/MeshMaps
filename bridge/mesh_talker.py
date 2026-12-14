@@ -2085,6 +2085,58 @@ def _radio_summary(addr, sess):
         "fastCached": cs["cached"],
     }
 
+def _proto_msg_has_submessage(container, pattr):
+    if container is None or not hasattr(container, pattr):
+        return False
+    if hasattr(container, "HasField"):
+        try:
+            return bool(container.HasField(pattr))
+        except ValueError:
+            return True
+    return True
+
+
+def _get_active_lora_status_locked(ad, sess):
+    has_lora = False
+    lora_region = None
+    lora_tx_enabled = None
+    iface = (sess or {}).get("iface") if isinstance(sess, dict) else None
+    if iface is not None:
+        ln = getattr(iface, "localNode", None)
+        lc = getattr(ln, "localConfig", None) if ln is not None else None
+        if _proto_msg_has_submessage(lc, "lora"):
+            lr = getattr(lc, "lora", None)
+            if lr is not None:
+                has_lora = True
+                lora_region = int(getattr(lr, "region", 0) or 0)
+                lora_tx_enabled = bool(getattr(lr, "tx_enabled", True))
+    if not has_lora and ad:
+        with CACHE._lock:
+            ce = CACHE.data.get(norm_addr(ad)) or {}
+            lora_b64 = (ce.get("configs") or {}).get("lora")
+        if lora_b64:
+            try:
+                fr = mesh_pb2.FromRadio()
+                fr.ParseFromString(base64.b64decode(lora_b64))
+                if fr.HasField("config") and fr.config.HasField("lora"):
+                    lr = fr.config.lora
+                    has_lora = True
+                    lora_region = int(getattr(lr, "region", 0) or 0)
+                    lora_tx_enabled = bool(getattr(lr, "tx_enabled", True))
+            except Exception:
+                pass
+    return has_lora, lora_region, lora_tx_enabled
+
+
+def _warn_if_lora_region_unset(ad, name, sess):
+    has_lora, lora_region, _tx_en = _get_active_lora_status_locked(ad, sess)
+    if has_lora and lora_region == 0:
+        print(
+            f"[{ts()}] [WARN] LoRa Region is UNSET on {name or ad} ({ad}) — RF TX/RX is disabled until a region (e.g. US 902-928 MHz) is saved!",
+            flush=True,
+        )
+
+
 def _refresh_status_locked():
     global active_addr
     if active_addr and active_addr not in sessions:
@@ -2209,6 +2261,12 @@ def build_ui_payload():
         st["ble_reason"] = _BLE_REASON
         st["last_scan_error"] = _LAST_SCAN_ERROR
         st["last_connect_error"] = _last_connect_error
+        st["last_connect_error_addr"] = _last_connect_error_addr or ""
+        active_sess = sessions.get(active_addr) if active_addr else None
+        has_lora, lora_region, lora_tx_enabled = _get_active_lora_status_locked(active_addr, active_sess)
+        st["lora_region"] = lora_region if has_lora else None
+        st["lora_tx_enabled"] = lora_tx_enabled if has_lora else None
+        st["lora_region_unset"] = bool(st.get("connected") and has_lora and lora_region == 0)
         active_sum = next((c for c in connected_list if c.get("role") == "active"), None)
         stats_snap = st.get("stats") or {}
         local_gps_snap = _LATEST_MAP_STATE.get("localGps") or {}
@@ -4570,13 +4628,9 @@ def _backfill_cache_from_iface(addr, iface):
                     pass
             lc = getattr(ln, "localConfig", None)
             if lc is not None:
-                lc_desc = getattr(lc, "DESCRIPTOR", None)
-                lc_oneof = bool(lc_desc and "payload_variant" in getattr(lc_desc, "oneofs_by_name", {}))
                 for _jsec, (pattr, _spec) in _RADIO_CONFIG_SCHEMAS.items():
-                    if pattr not in (e.get("configs") or {}) and hasattr(lc, pattr):
+                    if pattr not in (e.get("configs") or {}) and _proto_msg_has_submessage(lc, pattr):
                         try:
-                            if lc_oneof and not lc.HasField(pattr):
-                                continue
                             fr_cf = mesh_pb2.FromRadio()
                             getattr(fr_cf.config, pattr).CopyFrom(getattr(lc, pattr))
                             e.setdefault("configs", {})[pattr] = base64.b64encode(fr_cf.SerializeToString()).decode("ascii")
@@ -4585,13 +4639,9 @@ def _backfill_cache_from_iface(addr, iface):
                             pass
             mc = getattr(ln, "moduleConfig", None)
             if mc is not None:
-                mc_desc = getattr(mc, "DESCRIPTOR", None)
-                mc_oneof = bool(mc_desc and "payload_variant" in getattr(mc_desc, "oneofs_by_name", {}))
                 for _jsec, (pattr, _spec) in _MODULE_CONFIG_SCHEMAS.items():
-                    if pattr not in (e.get("modules") or {}) and hasattr(mc, pattr):
+                    if pattr not in (e.get("modules") or {}) and _proto_msg_has_submessage(mc, pattr):
                         try:
-                            if mc_oneof and not mc.HasField(pattr):
-                                continue
                             fr_mc = mesh_pb2.FromRadio()
                             getattr(getattr(fr_mc, mod_attr), pattr).CopyFrom(getattr(mc, pattr))
                             e.setdefault("modules", {})[pattr] = base64.b64encode(fr_mc.SerializeToString()).decode("ascii")
@@ -4835,6 +4885,7 @@ def manager_loop():
                         safe_close_iface(iface)
                         raise InterruptedError("Switched")
                     print(f"[{ts()}] [{info['type'].upper()}] Connected & ACTIVE: {info['name']} ({info['address']})", flush=True)
+                    _warn_if_lora_region_unset(info["address"], info.get("name"), {"iface": iface, "info": info})
                     last_dump = 0.0
                 except InterruptedError:
                     with lock:
@@ -4957,6 +5008,7 @@ def manager_loop():
                         safe_close_iface(iface)
                         break
                     print(f"[{ts()}] [{info['type'].upper()}] Connected & ACTIVE: {info['name']} ({info['address']})", flush=True)
+                    _warn_if_lora_region_unset(info["address"], info.get("name"), {"iface": iface, "info": info})
                     connected_one = True
                     last_dump = 0.0
                     last_bg_check = time.time() - 52.0
@@ -5138,6 +5190,20 @@ body.is-embed .sw-main{margin:10px auto;padding:0 12px 18px}
   display:flex;align-items:flex-start;gap:8px;background:rgba(16,185,129,.09);border:1px solid rgba(16,185,129,.4);
   color:#d1fae5;padding:8px 11px;border-radius:8px;font-size:11.5px;line-height:1.38;margin-bottom:10px
 }
+.sw-region-card{
+  display:none;flex-direction:column;gap:8px;background:rgba(245,158,11,.12);
+  border:1px solid rgba(251,191,36,.58);border-radius:12px;padding:12px 14px;color:#fef3c7
+}
+.sw-region-title{font-size:13px;font-weight:800;color:#fde68a}
+.sw-region-desc{font-size:11.5px;color:#fcd34d;line-height:1.4}
+.sw-err-card{
+  display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.5);border-radius:10px;
+  padding:10px 12px;color:#fecaca;font-size:12px;line-height:1.4
+}
+.sw-err-card.info{
+  background:rgba(16,185,129,.12);border-color:rgba(16,185,129,.5);color:#d1fae5
+}
 .act-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:6px}
 @media(max-width:540px){.act-grid{grid-template-columns:1fr}}
 
@@ -5240,6 +5306,25 @@ input:focus,select:focus{border-color:var(--sky)}
           <div id="stat" class="m mono"></div>
         </div>
       </article>
+
+      <article id="swRegionCard" class="sw-region-card" role="alert">
+        <div>
+          <div class="sw-region-title">&#9888;&#65039; LoRa Region is UNSET &mdash; RF Disabled</div>
+          <div class="sw-region-desc">Meshtastic disables all LoRa transmit &amp; receive until a region is set, so messages will fail with No ACK.</div>
+        </div>
+        <div class="btns">
+          <button id="btnSwSetRegionUs" type="button" class="w" onclick="setRegionUs(this)">Set US (902&ndash;928 MHz) &amp; Reboot</button>
+          <button id="btnSwOpenLoraCfg" type="button" class="s" onclick="openLoraCfg()">Open LoRa Config</button>
+        </div>
+      </article>
+
+      <div id="swNoticeCard" class="sw-err-card" role="status" aria-live="polite">
+        <div id="swNoticeMsg" style="flex:1 1 200px"></div>
+        <div class="btns">
+          <button id="btnSwNoticePair" type="button" style="display:none">Pair PIN</button>
+          <button id="btnSwNoticeDismiss" type="button" class="s" onclick="dismissSwNotice()">Dismiss</button>
+        </div>
+      </div>
 
       <section class="c">
         <div class="sw-ch">
@@ -5396,6 +5481,70 @@ input:focus,select:focus{border-color:var(--sky)}
 const $=id=>document.getElementById(id);
 window._av=[];window._cn=[];window._sv=[];
 let logSeq=0,logCat='all',allLines=[];
+let dismissedSwErr='',lastShownSwErr='',manualSwNotice='',manualSwNoticeTimer=null;
+
+function showSwNotice(msg,isInfo,pairAddr){
+  const card=$('swNoticeCard'),txt=$('swNoticeMsg'),pairBtn=$('btnSwNoticePair');
+  if(!card||!txt)return;
+  lastShownSwErr=isInfo?'':String(msg||'');
+  card.className='sw-err-card'+(isInfo?' info':'');
+  txt.textContent=String(msg||'');
+  if(pairBtn){
+    const mac=String(pairAddr||'').trim().toUpperCase();
+    if(!isInfo&&/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)&&typeof window.openMeshMapsPinModal==='function'){
+      pairBtn.style.display='inline-flex';
+      pairBtn.onclick=()=>window.openMeshMapsPinModal(mac,mac,true,null);
+    }else{
+      pairBtn.style.display='none';
+      pairBtn.onclick=null;
+    }
+  }
+  card.style.display='flex';
+}
+function dismissSwNotice(){
+  if(lastShownSwErr)dismissedSwErr=lastShownSwErr;
+  manualSwNotice='';
+  if(manualSwNoticeTimer){clearTimeout(manualSwNoticeTimer);manualSwNoticeTimer=null;}
+  const card=$('swNoticeCard');
+  if(card)card.style.display='none';
+}
+async function setRegionUs(btn){
+  const b=btn||$('btnSwSetRegionUs');
+  const prevTxt=b?b.textContent:'';
+  if(b){b.disabled=true;b.textContent='Saving...';}
+  try{
+    const r=await fetch('api/radio-config',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({lora:{region:1},rebootAfter:true})
+    });
+    let d=null;try{d=await r.json();}catch(_){}
+    if(!r.ok||(d&&d.ok===false)){
+      throw new Error((d&&d.error)||('HTTP '+r.status));
+    }
+    manualSwNotice='Saved LoRa Region = US (902–928 MHz) — node rebooting...';
+    if(manualSwNoticeTimer)clearTimeout(manualSwNoticeTimer);
+    manualSwNoticeTimer=setTimeout(()=>{manualSwNotice='';const c=$('swNoticeCard');if(c&&c.classList.contains('info'))c.style.display='none';},10000);
+    showSwNotice(manualSwNotice,true,'');
+    setTimeout(poll,1200);
+    setTimeout(poll,3500);
+  }catch(e){
+    manualSwNotice='Failed to save LoRa region: '+(e&&e.message?e.message:e);
+    showSwNotice(manualSwNotice,false,'');
+  }finally{
+    if(b){b.disabled=false;b.textContent=prevTxt||'Set US (902–928 MHz) & Reboot';}
+  }
+}
+function openLoraCfg(){
+  try{
+    if(window.parent&&window.parent!==window){
+      const tgt=(window.location&&window.location.origin&&window.location.origin!=='null')?window.location.origin:'*';
+      window.parent.postMessage({type:'meshmaps-open-config-lora'},tgt);
+      return;
+    }
+  }catch(_){}
+  window.location.href='/mobile-chat.html';
+}
 
 (function initEmbed(){
   const isFrame=window.parent&&window.parent!==window;
@@ -5564,6 +5713,18 @@ function drawHeaderAndSync(r){
   $('st').innerHTML=`<b>${esc(r.status||'Ready')}</b> <span class="mono" style="margin-left:6px">[${esc(r.mode||'auto')}]</span>`;
   const s=r.stats||{};
   $('stat').textContent=s.mapTotal!==undefined?`Merged NOMAD Map Total: ${s.mapTotal} nodes`:'';
+
+  const regCard=$('swRegionCard');
+  if(regCard)regCard.style.display=(isConn&&r.lora_region_unset)?'flex':'none';
+  const curErr=String(r.last_connect_error||'').trim();
+  if(curErr){
+    if(curErr!==dismissedSwErr&&!manualSwNotice){
+      showSwNotice(curErr,false,r.last_connect_error_addr||'');
+    }
+  }else{
+    dismissedSwErr='';
+    if(!manualSwNotice&&$('swNoticeCard'))$('swNoticeCard').style.display='none';
+  }
 }
 
 function drawConn(cs){
@@ -6567,7 +6728,7 @@ class Handler(BaseHTTPRequestHandler):
         snap = {
             "lora": {
                 "usePreset": True, "modemPreset": 0, "bandwidth": 0, "spreadFactor": 0, "codingRate": 0,
-                "frequencyOffset": 0.0, "region": 1, "hopLimit": 3, "txPower": 30, "txEnabled": True,
+                "frequencyOffset": 0.0, "region": 0, "hopLimit": 3, "txPower": 30, "txEnabled": True,
                 "channelNum": 0, "overrideDutyCycle": False, "sx126xRxBoostedGain": False,
                 "overrideFrequency": 0.0, "paFanDisabled": False, "ignoreIncoming": [],
                 "ignoreMqtt": False, "configOkToMqtt": False, "femLnaMode": 0, "serialHalOnly": False,
@@ -6700,24 +6861,16 @@ class Handler(BaseHTTPRequestHandler):
             ln = getattr(iface, "localNode", None)
             lc = getattr(ln, "localConfig", None) if ln else None
             if lc is not None:
-                lc_desc = getattr(lc, "DESCRIPTOR", None)
-                lc_is_oneof = bool(lc_desc and "payload_variant" in getattr(lc_desc, "oneofs_by_name", {}))
                 for jsec, (pattr, spec) in _RADIO_CONFIG_SCHEMAS.items():
-                    if hasattr(lc, pattr):
-                        if lc_is_oneof and not lc.HasField(pattr):
-                            continue
+                    if _proto_msg_has_submessage(lc, pattr):
                         sub_msg = getattr(lc, pattr)
                         snap[jsec].update(_read_proto_section(sub_msg, spec))
                         if jsec == "security":
                             snap["security"].update(_extract_security_keys(sub_msg))
             mc = getattr(ln, "moduleConfig", None) if ln else None
             if mc is not None:
-                mc_desc = getattr(mc, "DESCRIPTOR", None)
-                mc_is_oneof = bool(mc_desc and "payload_variant" in getattr(mc_desc, "oneofs_by_name", {}))
                 for jsec, (pattr, spec) in _MODULE_CONFIG_SCHEMAS.items():
-                    if hasattr(mc, pattr):
-                        if mc_is_oneof and not mc.HasField(pattr):
-                            continue
+                    if _proto_msg_has_submessage(mc, pattr):
                         snap[jsec].update(_read_proto_section(getattr(mc, pattr), spec))
             if ln is not None:
                 cm_txt = getattr(ln, "cannedPluginMessage", None)
@@ -7946,6 +8099,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_state("manual", addr)
                     _refresh_status_locked()
                     print(f"[{ts()}] [SWITCH] Instant active switch to {sessions[addr]['info']['name']} ({addr})", flush=True)
+                    _warn_if_lora_region_unset(addr, sessions[addr]["info"].get("name"), sessions[addr])
                     return self._send(b'{"ok":true,"switched":true}')
                 else:
                     mode = "manual"

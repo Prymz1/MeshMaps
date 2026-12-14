@@ -19,10 +19,10 @@ You are taking over as the primary autonomous engineering agent for **MeshMaps**
 
 ---
 
-## 2. Current Repository State (As of v3.9.4)
+## 2. Current Repository State (As of v3.9.5)
 
-* **Latest Release Tag:** `v3.9.4` on `origin/main` (Security-hardened GitHub Releases in-app Android OTA self-updater, dual-channel `v*` + `rolling-main` signed release CI with `update-manifest.json`, building on `v3.9.3` DM `mesh_ack` vs recipient `ack` distinction, unicast-only S&F hardening, and Linux BlueZ BLE support).
-* **Verification Suite:** `tests/` holds the automated Python `unittest` suite (`R1–R16`), Node.js `--test` suite (`R2–R17`), and Android JUnit tests (`MeshMapsAppUpdaterTest`).
+* **Latest Release Tag:** `v3.9.5` on `origin/main` (Cross-platform `LoRa Region = UNSET` detection, 1-tap `Set US (902–928 MHz)` recovery banners, explicit NAK failure reasons, `65s` Android BLE PIN bonding with post-bond GATT recovery & `50s` Linux BlueZ pairing timeout, building on `v3.9.4` GitHub Releases Android OTA self-updater & `rolling-main` signed release CI).
+* **Verification Suite:** `tests/` holds the automated Python `unittest` suite (`R1–R18`), Node.js `--test` suite (`R2–R18`), and Android JUnit tests (`MeshMapsAppUpdaterTest`).
 * **Community & Docs:** GitHub Discussions, `.github/SUPPORT.md`, and the GitHub Wiki (`wiki/` synced automatically to `MeshMaps.wiki.git` via `scripts/sync_wiki.py`, `scripts/git-hooks/pre-commit`, `scripts/tag_release.ps1`, and `.github/workflows/wiki-sync.yml`) are maintained alongside commits and releases.
 
 ---
