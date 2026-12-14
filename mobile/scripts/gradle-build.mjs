@@ -238,6 +238,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mobileRoot = path.resolve(__dirname, "..");
 const androidDir = path.join(mobileRoot, "android");
 const task = process.argv[2] || "assembleDebug";
+const extraArgs = process.argv.slice(3);
 const isWin = process.platform === "win32";
 
 const defaultSdk = isWin
@@ -278,15 +279,19 @@ const env = {
   PATH: pathParts.join(path.delimiter),
 };
 
-console.log(`[gradle-build] Running ${task} (ANDROID_HOME=${sdkRoot}) ...`);
+console.log(`[gradle-build] Running ${task}${extraArgs.length ? " " + extraArgs.join(" ") : ""} (ANDROID_HOME=${sdkRoot}) ...`);
+const extraWinStr = extraArgs.map((a) => `"${String(a).replace(/"/g, '\\"')}"`).join(" ");
+const winCmd = extraWinStr
+  ? `"${gradlew}" ${task} --no-daemon ${extraWinStr}`
+  : `"${gradlew}" ${task} --no-daemon`;
 const res = isWin
-  ? spawnSync("cmd.exe", ["/d", "/s", "/c", `"${gradlew}" ${task} --no-daemon`], {
+  ? spawnSync("cmd.exe", ["/d", "/s", "/c", winCmd], {
       cwd: androidDir,
       env,
       stdio: "inherit",
       windowsVerbatimArguments: true,
     })
-  : spawnSync(gradlew, [task, "--no-daemon"], {
+  : spawnSync(gradlew, [task, "--no-daemon", ...extraArgs], {
       cwd: androidDir,
       env,
       stdio: "inherit",

@@ -1,4 +1,4 @@
-# 📱 Android Standalone App (`v3.9.3`)
+# 📱 Android Standalone App (`v3.9.4`)
 
 The **MeshMaps Standalone Android App** (`com.prymz.meshmaps`) packages the entire MeshMaps ecosystem into a single **offline-capable `.apk`**—requiring zero external servers, Docker containers, or internet connectivity in the field.
 
@@ -55,3 +55,16 @@ npm run apk:debug     # Debug APK -> mobile/android/app/build/outputs/apk/debug/
 npm run apk:release   # R8-minified Release APK
 npm run aab:release   # Play Store Android App Bundle (.aab)
 ```
+
+---
+
+## 🔒 Security-Hardened In-App Self-Updater (GitHub Releases)
+
+The standalone Android app can download and install updates straight from **GitHub Releases** on any phone with zero Tailscale or home-server dependency:
+
+1. **Direct First-Time Download:** Grab **[`MeshMaps-Android.apk`](https://github.com/Prymz1/MeshMaps/releases/latest/download/MeshMaps-Android.apk)** from GitHub Releases on any Android phone (`minSdk 24`+).
+2. **Automatic Startup & Manual Checks:** Open **`☰` → Check Update** (or tap an available release banner) to query official GitHub Releases via `https://api.github.com/repos/Prymz1/MeshMaps/releases/latest`. When off-grid with no internet, the check stays silent and never disrupts field operations.
+3. **Defence-in-Depth Verification:**
+   * **HTTPS & Pinned Origins:** Enforces `cleartextTrafficPermitted="false"` and restricts initial/redirect connections strictly to pinned GitHub HTTPS hosts (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`).
+   * **Dual SHA-256 Digest Verification:** Cross-checks GitHub's asset digest against `update-manifest.json` / `SHA256SUMS.txt` and verifies the streamed APK bytes incrementally inside app-private cache (`cacheDir/apk_updates/`).
+   * **Signing-Certificate Pinning & Anti-Downgrade:** Inspects `PackageManager.getPackageArchiveInfo` prior to launching Android's package installer—rejecting mismatched package names, lower `versionCode` downgrades, or any APK not signed with the installed release signing key, and re-hashing on resume if Android requests *Install unknown apps* permission.

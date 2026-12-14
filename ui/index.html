@@ -771,7 +771,7 @@
     </button>
     <div id="mmNavDropdown">
       <div class="mm-dd-hdr">
-        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.9.3</span></span>
+        <span class="mm-dd-title">MeshMaps <span id="mmVersionBadge" style="font-size:10.5px;font-weight:600;color:#38bdf8;margin-left:3px;">v3.9.4</span></span>
         <span id="mmMenuRadioLbl" class="mm-dd-sub">Standby</span>
       </div>
       <button type="button" class="mm-nav-item active" data-mm-view="map">
@@ -790,8 +790,9 @@
         <span class="mm-nav-ico" data-mm-ico="forum" data-mm-size="16"></span>
         <div>Tactical Client &amp; Chat<small>Messages, Nodes, Channels &amp; Quick Config</small></div>
       </button>
-      <div class="mm-dd-foot">
+      <div class="mm-dd-foot" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
         <span id="mmRuntimeBadge">Bridge Ready</span>
+        <button type="button" id="mmCheckUpdateBtn" style="background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.32);color:#7dd3fc;border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap" title="Check GitHub Releases for updates">Check Update</button>
       </div>
     </div>
   </div>
@@ -7281,11 +7282,12 @@
               <button type="button" id="mmUpCloseX" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;padding:0 4px" title="Not Now">&times;</button>
             </div>
             <div class="mm-up-vers">
-              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.9.3</b></span>
+              <span>Installed: <b id="mmUpCurVer" style="color:#cbd5e1">v3.9.4</b></span>
               <span style="color:#475569">&rarr;</span>
-              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.9.3</b></span>
+              <span>Available: <b id="mmUpNewVer" style="color:#38bdf8">v3.9.4</b></span>
               <span id="mmUpDate" style="margin-left:auto;font-size:11px;color:#64748b"></span>
             </div>
+            <div id="mmUpSecMeta" style="display:none;font-size:11px;color:#34d399;background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.28);border-radius:6px;padding:5px 8px;margin-bottom:8px;word-break:break-all"></div>
             <div id="mmUpNotes" class="mm-up-notes"></div>
             <div id="mmUpManualBox" style="display:none;background:#0b101b;border:1px solid #283548;border-radius:7px;padding:8px 10px;font-size:11px;color:#94a3b8">
               <div style="margin-bottom:4px;color:#cbd5e1;font-weight:600">Docker-only host detected &mdash; run in repo folder:</div>
@@ -7311,13 +7313,38 @@
         return bd;
       }
 
+      function applyVersionBadge(info) {
+        const vBadge = document.getElementById('mmVersionBadge');
+        if (!vBadge || !info || !info.currentVersion) return;
+        if (info.updateAvailable && info.latestVersion) {
+          vBadge.innerHTML = `${escHtml(info.currentVersion)} <span id="mmMenuUpLink" style="color:#fbbf24;cursor:pointer;text-decoration:underline" title="Click to review &amp; install ${escHtml(info.latestVersion)}">(${escHtml(info.latestVersion)} &uarr;)</span>`;
+          const upLnk = document.getElementById('mmMenuUpLink');
+          if (upLnk) upLnk.onclick = (e) => { e.stopPropagation(); showUpdateModal(info); };
+        } else {
+          vBadge.textContent = info.currentVersion;
+        }
+      }
+
       function showUpdateModal(info) {
+        document.getElementById('mmNavDropdown')?.classList.remove('open');
+        document.getElementById('mmHamburgerBtn')?.classList.remove('open');
         const bd = ensureModal();
         document.getElementById('mmUpTitle').textContent = `MeshMaps ${info.latestVersion} Available`;
-        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.9.3';
+        document.getElementById('mmUpCurVer').textContent = info.currentVersion || 'v3.9.4';
         document.getElementById('mmUpNewVer').textContent = info.latestVersion;
         document.getElementById('mmUpDate').textContent = info.publishedAt || '';
         document.getElementById('mmUpNotes').textContent = info.releaseNotes || `New tagged release ${info.latestVersion} is ready to pull and build.`;
+
+        const secMeta = document.getElementById('mmUpSecMeta');
+        if (secMeta) {
+          if (info.apkSha256) {
+            secMeta.style.display = 'block';
+            secMeta.textContent = `HTTPS GitHub + Signing-Key Pinned \u2022 SHA-256: ${String(info.apkSha256).slice(0, 16)}\u2026`;
+          } else {
+            secMeta.style.display = 'none';
+            secMeta.textContent = '';
+          }
+        }
 
         const pBox = document.getElementById('mmUpProgBox');
         const pMsg = document.getElementById('mmUpProgMsg');
@@ -7327,6 +7354,7 @@
         document.getElementById('mmUpCloseX').style.display = '';
 
         const applyBtn = document.getElementById('mmUpApplyBtn');
+        applyBtn.textContent = info.isMobileApk ? 'Download & Install APK' : 'Update & Restart';
         const manualBox = document.getElementById('mmUpManualBox');
         if (info.canAutoUpdate === false) {
           applyBtn.style.display = 'none';
@@ -7355,16 +7383,21 @@
           const pBar = document.getElementById('mmUpProgBar');
           pBox.classList.add('active');
           pMsg.style.color = '#e2e8f0';
-          pMsg.textContent = `Pulling ${info.latestVersion} from GitHub...`;
+          pMsg.textContent = info.isMobileApk
+            ? `Downloading & verifying ${info.latestVersion} APK...`
+            : `Pulling ${info.latestVersion} from GitHub...`;
           pStep.textContent = 'Step 1/3';
-          pBar.style.width = '22%';
+          pBar.style.width = '18%';
 
           const startedEpoch = Math.floor(Date.now() / 1000) - 2;
           try {
             const r = await fetch('./api/apply-update', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ targetTag: info.latestVersion })
+              body: JSON.stringify({
+                targetTag: info.releaseTag || info.latestVersion,
+                includePrerelease: info.channel === 'preview'
+              })
             });
             const d = await r.json();
             if (!r.ok || !d.ok) throw new Error(d.error || 'Updater failed to start');
@@ -7388,11 +7421,24 @@
                 if (isCurrentRun && pd && pd.message) pMsg.textContent = pd.message;
                 if (isCurrentRun && pd && pd.step) {
                   pStep.textContent = `Step ${pd.step}/${pd.totalSteps || 3}`;
-                  pBar.style.width = pd.state === 'complete' ? '100%' : (Math.min(92, pd.step * 30) + '%');
+                  const pct = typeof pd.percent === 'number'
+                    ? Math.max(8, Math.min(100, pd.percent))
+                    : (pd.state === 'complete' ? 100 : Math.min(92, pd.step * 30));
+                  pBar.style.width = pct + '%';
                 }
                 if (isCurrentRun && pd && pd.state === 'error') {
                   clearInterval(poll);
                   pMsg.style.color = '#fca5a5';
+                  document.getElementById('mmUpActions').style.display = 'flex';
+                  document.getElementById('mmUpCloseX').style.display = '';
+                  return;
+                }
+                if (isCurrentRun && pd && (pd.state === 'awaiting_permission' || pd.state === 'installer_launched')) {
+                  clearInterval(poll);
+                  pStep.textContent = pd.state === 'awaiting_permission' ? 'Permission Needed' : 'Ready to Install';
+                  pBar.style.width = '100%';
+                  pMsg.style.color = '#34d399';
+                  applyBtn.textContent = 'Install Again';
                   document.getElementById('mmUpActions').style.display = 'flex';
                   document.getElementById('mmUpCloseX').style.display = '';
                   return;
@@ -7421,6 +7467,41 @@
 
       window.openMeshMapsUpdateModal = showUpdateModal;
 
+      const checkBtn = document.getElementById('mmCheckUpdateBtn');
+      if (checkBtn) {
+        checkBtn.onclick = async (e) => {
+          e.stopPropagation();
+          if (checkBtn.dataset.busy === '1') return;
+          checkBtn.dataset.busy = '1';
+          const prevLabel = 'Check Update';
+          checkBtn.textContent = 'Checking...';
+          try {
+            const r = await fetch('./api/update-status?force=1&_=' + Date.now(), { cache: 'no-store' });
+            const info = r.ok ? await r.json() : null;
+            if (info && info.ok) {
+              applyVersionBadge(info);
+              if (info.updateAvailable && info.latestVersion) {
+                checkBtn.textContent = 'Update Ready \u2191';
+                showUpdateModal(info);
+                return;
+              }
+              checkBtn.textContent = info.offline ? 'Offline' : 'Up to date \u2713';
+            } else {
+              checkBtn.textContent = 'Check Failed';
+            }
+          } catch (_) {
+            checkBtn.textContent = 'Offline';
+          } finally {
+            delete checkBtn.dataset.busy;
+            setTimeout(() => {
+              if (!checkBtn.dataset.busy && checkBtn.textContent !== 'Update Ready \u2191') {
+                checkBtn.textContent = prevLabel;
+              }
+            }, 2800);
+          }
+        };
+      }
+
       // Single startup check (runs once on page load; never polls during session)
       setTimeout(async () => {
         try {
@@ -7429,16 +7510,7 @@
           const info = await r.json();
           if (!info || !info.ok) return;
 
-          const vBadge = document.getElementById('mmVersionBadge');
-          if (vBadge && info.currentVersion) {
-            if (info.updateAvailable && info.latestVersion) {
-              vBadge.innerHTML = `${escHtml(info.currentVersion)} <span id="mmMenuUpLink" style="color:#fbbf24;cursor:pointer;text-decoration:underline" title="Click to review &amp; install ${escHtml(info.latestVersion)}">(${escHtml(info.latestVersion)} &uarr;)</span>`;
-              const upLnk = document.getElementById('mmMenuUpLink');
-              if (upLnk) upLnk.onclick = (e) => { e.stopPropagation(); showUpdateModal(info); };
-            } else {
-              vBadge.textContent = info.currentVersion;
-            }
-          }
+          applyVersionBadge(info);
 
           if (!info.updateAvailable || !info.latestVersion) return;
           if (localStorage.getItem(SKIP_KEY) === info.latestVersion) return;

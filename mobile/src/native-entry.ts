@@ -82,6 +82,8 @@ export interface NativePublicAPI {
   requestSolve: () => Promise<void>;
   getBridgeInfo: () => Promise<{ tcpRelayEnabled: boolean }>;
   setTcpRelay: (enabled: boolean) => Promise<{ tcpRelayEnabled: boolean }>;
+  checkAppUpdate: (opts?: { force?: boolean; includePrerelease?: boolean }) => Promise<import("./sweep-plugin").AppUpdateStatus>;
+  startAppUpdate: (opts?: { targetTag?: string; includePrerelease?: boolean }) => Promise<{ ok: boolean; status?: string; error?: string }>;
 }
 
 declare global {
@@ -97,7 +99,28 @@ declare global {
 
 declare const __MESHMAPS_APP_VERSION__: string | undefined;
 
-const APP_VERSION = typeof __MESHMAPS_APP_VERSION__ !== "undefined" ? __MESHMAPS_APP_VERSION__ : "v3.9.3";
+const APP_VERSION = typeof __MESHMAPS_APP_VERSION__ !== "undefined" ? __MESHMAPS_APP_VERSION__ : "v3.9.4";
+
+function hasNativeAppUpdater(): boolean {
+  const sw = MeshMapsSweep as unknown as {
+    checkAppUpdate?: unknown;
+    startAppUpdate?: unknown;
+    getAppUpdateProgress?: unknown;
+  };
+  return typeof sw.checkAppUpdate === "function" && typeof sw.startAppUpdate === "function";
+}
+
+function buildFallbackUpdateStatus(offline = false) {
+  return {
+    ok: true,
+    isMobileApk: true,
+    offline,
+    currentVersion: APP_VERSION,
+    latestVersion: APP_VERSION,
+    updateAvailable: false,
+    canAutoUpdate: false,
+  };
+}
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -538,6 +561,17 @@ function installNativeStandaloneTransport(): void {
     setTcpRelay: async (enabled: boolean) => {
       const res = await MeshMapsSweep.setTcpRelay({ enabled }).catch(() => ({ ok: false, tcpRelayEnabled: false }));
       return { tcpRelayEnabled: Boolean(res.tcpRelayEnabled) };
+    },
+    checkAppUpdate: async (opts) => {
+      if (!hasNativeAppUpdater()) return buildFallbackUpdateStatus(false);
+      return await MeshMapsSweep.checkAppUpdate(opts).catch(() => buildFallbackUpdateStatus(true));
+    },
+    startAppUpdate: async (opts) => {
+      if (!hasNativeAppUpdater()) return { ok: false, error: "Native APK updater unavailable" };
+      return await MeshMapsSweep.startAppUpdate(opts).catch((err: unknown) => ({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
     },
   };
 
@@ -1315,17 +1349,45 @@ function installNativeStandaloneTransport(): void {
     }
 
     if (p === "/api/update-status") {
-      return jsonResponse({
-        ok: true,
-        currentVersion: APP_VERSION,
-        latestVersion: APP_VERSION,
-        updateAvailable: false,
-        canAutoUpdate: false,
-      });
+      if (!hasNativeAppUpdater()) {
+        return jsonResponse(buildFallbackUpdateStatus(false));
+      }
+      const force = qs.get("force") === "1" || qs.get("force") === "true";
+      const includePrerelease = qs.get("channel") === "preview" || qs.get("prerelease") === "1";
+      try {
+        const res = await MeshMapsSweep.checkAppUpdate({ force, includePrerelease });
+        return jsonResponse(res);
+      } catch {
+        return jsonResponse(buildFallbackUpdateStatus(true));
+      }
     }
 
-    if (p === "/update-progress.json") {
-      return jsonResponse({});
+    if (p === "/api/apply-update" && method === "POST") {
+      if (!hasNativeAppUpdater()) {
+        return jsonResponse({ ok: false, error: "Native APK updater unavailable" }, 400);
+      }
+      const b = await readJsonBody(input, init);
+      const targetTag = typeof b.targetTag === "string" ? b.targetTag.trim() : "";
+      const includePrerelease = Boolean(b.includePrerelease);
+      try {
+        const res = await MeshMapsSweep.startAppUpdate({ targetTag, includePrerelease });
+        return jsonResponse(res, res.ok ? 200 : 409);
+      } catch (err: unknown) {
+        return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (p === "/api/update-progress" || p === "/update-progress.json") {
+      const sw = MeshMapsSweep as unknown as { getAppUpdateProgress?: () => Promise<unknown> };
+      if (typeof sw.getAppUpdateProgress !== "function") {
+        return jsonResponse({});
+      }
+      try {
+        const prog = await sw.getAppUpdateProgress();
+        return jsonResponse(prog);
+      } catch {
+        return jsonResponse({});
+      }
     }
 
     return origFetch(input, init);

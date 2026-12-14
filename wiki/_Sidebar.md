@@ -1,4 +1,4 @@
-### 📡 MeshMaps `v3.9.3`
+### 📡 MeshMaps `v3.9.4`
 * [[Home]]
 * [[Installation & Quick Start]]
 * [[Android Standalone App]]
@@ -12,6 +12,6 @@
 
 ---
 ### 📦 Quick Downloads
-* [📱 Android `.apk` (`v3.9.3`)](https://github.com/Prymz1/MeshMaps/releases/latest/download/MeshMaps-Android.apk)
+* [📱 Android `.apk` (`v3.9.4`)](https://github.com/Prymz1/MeshMaps/releases/latest/download/MeshMaps-Android.apk)
 * [🍓 Raspberry Pi Compose (`ghcr.io`)](https://raw.githubusercontent.com/Prymz1/MeshMaps/main/docker-compose.ghcr.yml)
 * [📦 All GitHub Releases](https://github.com/Prymz1/MeshMaps/releases)

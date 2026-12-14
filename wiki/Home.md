@@ -1,4 +1,4 @@
-# 📡 MeshMaps Wiki (`v3.9.3`)
+# 📡 MeshMaps Wiki (`v3.9.4`)
 
 Welcome to the official **MeshMaps** documentation! MeshMaps is an offline-capable Meshtastic LoRa topology mapper, live traceroute & spiderweb analyzer, **906.875 MHz 3D Terrain RF engine**, **Optimal KING Relay Site Planner**, and native **Tactical Client & Chat** available across **Android (Standalone `.apk`)**, **Raspberry Pi (`arm64`)**, and **Windows / Linux / macOS Desktop**.
 
@@ -34,9 +34,13 @@ Welcome to the official **MeshMaps** documentation! MeshMaps is an offline-capab
 ---
 
 <!-- AUTO-RELEASE-HIGHLIGHTS:START -->
-## ✨ Release Highlights (`v3.9.3` & Recent)
+## ✨ Release Highlights (`v3.9.4` & Recent)
 
-### Highlights (`v3.9.3`)
+### Highlights (`v3.9.4`)
+* **Security-Hardened In-App GitHub Releases Self-Updater (Android `.apk`):** Enables 1-tap phone updates directly from GitHub Releases (startup check + **`☰` → Check Update**, silent when off-grid) with strict HTTPS host/redirect allowlisting, dual-source SHA-256 verification (`update-manifest.json` / `SHA256SUMS.txt` + GitHub asset digest), private-cache `FileProvider` staging, `PackageManager` anti-downgrade & X.509 signing-certificate pinning, and TOCTOU-safe re-hashing on Android 8+ install-permission resume.
+* **Dual-Channel Signed Android Release CI (`v*` Stable & `rolling-main` Preview):** Upgrades `.github/workflows/android-release.yml` to publish production-signed APKs, `update-manifest.json`, and `SHA256SUMS.txt` on both tagged stable releases and `main` branch app/UI updates (`rolling-main` pre-release).
+
+### Previous Highlights (`v3.9.3`)
 * **Broadcast vs. Direct Message ACK States & Failed Message Retry:** Distinguishes channel broadcast `✓ Acknowledged` from Direct Message `✓ Acked by mesh · not recipient` (`mesh_ack` relay acknowledgment) vs. `✓✓ Acked` (direct recipient acknowledgment) and `✕ Failed` (`nak`), with inline `↻ Retry` replacing failed outgoing bubbles in-place across Web/Bridge and Standalone Android.
 * **Unicast-Only Store & Forward (`CLIENT_HISTORY`) Hardening:** Disables unsolicited post-connect `STORE_FORWARD_APP` RF transmissions and restricts `Sync History` RF requests strictly to discovered unicast S&F router nodes—eliminating public Channel `0` (`^all`) history-request broadcasts while still merging local multi-radio chat caches offline.
 * **Out-of-the-Box Raspberry Pi & Linux BlueZ BLE:** Enables `/var/run/dbus` and `NET_ADMIN`/`NET_RAW` by default in `docker-compose.ghcr.yml`, surfaces explicit missing-D-Bus diagnostics, extends Linux BlueZ GATT connect timeout to `18s`, and falls back to paired/bonded `org.bluez.Device1` entries when an advertisement window is missed.

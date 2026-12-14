@@ -19,10 +19,10 @@ You are taking over as the primary autonomous engineering agent for **MeshMaps**
 
 ---
 
-## 2. Current Repository State (As of v3.9.3)
+## 2. Current Repository State (As of v3.9.4)
 
-* **Latest Release Tag:** `v3.9.3` on `origin/main` (DM `mesh_ack` vs recipient `ack` distinction & in-place `↻ Retry`, unicast-only S&F history hardening, out-of-the-box Linux/Pi BlueZ D-Bus BLE support, building on `v3.9.0`–`v3.9.2` multi-host BLE discovery, native Tactical Client & Chat, and timeframe-invariant `mAh` scaling).
-* **Verification Suite:** `tests/` holds the automated Python `unittest` suite (`R1–R16`) and Node.js `--test` suite.
+* **Latest Release Tag:** `v3.9.4` on `origin/main` (Security-hardened GitHub Releases in-app Android OTA self-updater, dual-channel `v*` + `rolling-main` signed release CI with `update-manifest.json`, building on `v3.9.3` DM `mesh_ack` vs recipient `ack` distinction, unicast-only S&F hardening, and Linux BlueZ BLE support).
+* **Verification Suite:** `tests/` holds the automated Python `unittest` suite (`R1–R16`), Node.js `--test` suite (`R2–R17`), and Android JUnit tests (`MeshMapsAppUpdaterTest`).
 * **Community & Docs:** GitHub Discussions, `.github/SUPPORT.md`, and the GitHub Wiki (`wiki/` synced automatically to `MeshMaps.wiki.git` via `scripts/sync_wiki.py`, `scripts/git-hooks/pre-commit`, `scripts/tag_release.ps1`, and `.github/workflows/wiki-sync.yml`) are maintained alongside commits and releases.
 
 ---

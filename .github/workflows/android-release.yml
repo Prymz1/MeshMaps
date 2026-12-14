@@ -2,9 +2,30 @@ name: Build & Attach Standalone Android APK to GitHub Release
 
 on:
   push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "LICENSE.pdf"
+      - ".gitattributes"
+      - "docs/**"
+      - "wiki/**"
+      - "bridge/**"
+      - "rf-engine/**"
+      - "nginx/**"
+      - "tests/**"
+      - "scripts/sync_wiki.py"
+      - "scripts/git-hooks/**"
+      - ".github/workflows/docker-publish.yml"
+      - ".github/workflows/wiki-sync.yml"
     tags:
       - "v*"
   workflow_dispatch:
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -24,11 +45,43 @@ jobs:
         shell: bash
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF#refs/tags/}"
+            RAW_VER="${GITHUB_REF#refs/tags/}"
+            CHANNEL="stable"
+            IS_PRERELEASE="false"
           else
-            VER="v$(tr -d '[:space:]v' < VERSION)"
+            RAW_VER="v$(tr -d '[:space:]v' < VERSION)"
+            CHANNEL="preview"
+            IS_PRERELEASE="true"
           fi
-          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          CLEAN_BASE="${RAW_VER#v}"
+          CLEAN_BASE="${CLEAN_BASE%%[-+]*}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${CLEAN_BASE}"
+          MAJOR="${MAJOR:-3}"
+          MINOR="${MINOR:-9}"
+          PATCH="${PATCH:-0}"
+          VERSION_CODE=$(( 10#${MAJOR} * 10000 + 10#${MINOR} * 100 + 10#${PATCH} ))
+          if [[ "${CHANNEL}" == "stable" ]]; then
+            VER="v${MAJOR}.${MINOR}.${PATCH}"
+            VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}"
+            RELEASE_TAG="${VER}"
+          else
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            VER="v${MAJOR}.${MINOR}.${PATCH}-main.${SHORT_SHA}"
+            VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}-main.${SHORT_SHA}"
+            RELEASE_TAG="rolling-main"
+          fi
+          {
+            echo "version=${VER}"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "channel=${CHANNEL}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "MESHMAPS_VERSION_CODE=${VERSION_CODE}"
+            echo "MESHMAPS_VERSION_NAME=${VERSION_NAME}"
+          } >> "${GITHUB_ENV}"
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -102,10 +155,15 @@ jobs:
           npm ci
           npm run apk:release
 
-      - name: Stage Release APK & SHA-256 Checksums
+      - name: Stage Release APK, OTA Manifest & SHA-256 Checksums
         shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          CHANNEL: ${{ steps.ver.outputs.channel }}
+          RELEASE_TAG: ${{ steps.ver.outputs.release_tag }}
         run: |
-          VER="${{ steps.ver.outputs.version }}"
           mkdir -p dist-apk
           SRC_APK=$(find mobile/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           if [[ -z "${SRC_APK}" ]]; then
@@ -114,13 +172,45 @@ jobs:
           fi
           cp "${SRC_APK}" "dist-apk/MeshMaps-Android.apk"
           cp "${SRC_APK}" "dist-apk/MeshMaps-Android-${VER}.apk"
-          (cd dist-apk && sha256sum MeshMaps-Android.apk "MeshMaps-Android-${VER}.apk" > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          apk_name = f"MeshMaps-Android-{os.environ['VER']}.apk"
+          apk_path = Path("dist-apk") / apk_name
+          raw = apk_path.read_bytes()
+          digest = hashlib.sha256(raw).hexdigest()
+          manifest = {
+              "schema": 1,
+              "appId": "com.prymz.meshmaps",
+              "channel": os.environ["CHANNEL"],
+              "releaseTag": os.environ["RELEASE_TAG"],
+              "version": os.environ["VER"],
+              "versionName": os.environ["VERSION_NAME"],
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "apkAsset": apk_name,
+              "fallbackAsset": "MeshMaps-Android.apk",
+              "sha256": digest,
+              "sizeBytes": len(raw),
+              "minSdk": 24,
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          Path("dist-apk/update-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n"
+          )
+          PY
+          (cd dist-apk && sha256sum MeshMaps-Android.apk "MeshMaps-Android-${VER}.apk" update-manifest.json > SHA256SUMS.txt)
 
       - name: Generate Release Title & Notes
         id: notes
         shell: bash
         env:
           VER: ${{ steps.ver.outputs.version }}
+          CHANNEL: ${{ steps.ver.outputs.channel }}
+          RELEASE_TAG: ${{ steps.ver.outputs.release_tag }}
           REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
@@ -130,13 +220,15 @@ jobs:
           from pathlib import Path
 
           ver = os.environ["VER"].strip()
+          channel = os.environ.get("CHANNEL", "stable").strip()
+          release_tag = os.environ.get("RELEASE_TAG", ver).strip()
           repo = os.environ.get("REPO", "Prymz1/MeshMaps").strip()
 
           def git(*args: str) -> str:
               return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
 
           tags = [t.strip() for t in git("tag", "--sort=-version:refname").splitlines() if t.strip() and t.strip() != ver]
-          prev_tag = next((t for t in tags if t.startswith("v")), "")
+          prev_tag = next((t for t in tags if t.startswith("v") and t != "rolling-main"), "")
           rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD~10..HEAD"
 
           try:
@@ -161,7 +253,7 @@ jobs:
                   subtitle = m.group(1).strip()
                   break
 
-          if not subtitle:
+          if not subtitle and channel == "stable":
               try:
                   tag_subj = git("tag", "-l", "--format=%(contents:subject)", ver)
               except subprocess.CalledProcessError:
@@ -174,7 +266,10 @@ jobs:
                               subtitle = cand
                               break
 
-          title = f"MeshMaps {ver} — {subtitle}" if subtitle else f"MeshMaps {ver}"
+          if channel == "preview":
+              title = f"MeshMaps Rolling Preview ({ver})"
+          else:
+              title = f"MeshMaps {ver} — {subtitle}" if subtitle else f"MeshMaps {ver}"
           if len(title) > 200:
               title = title[:199].rstrip() + "…"
 
@@ -185,7 +280,7 @@ jobs:
 
           highlights_block = ""
           readme_path = Path("README.md")
-          if readme_path.is_file():
+          if channel == "stable" and readme_path.is_file():
               lines = readme_path.read_text(encoding="utf-8").splitlines()
               heading_pat = re.compile(rf"^##\s+Highlights\s*\(`?v?{ver_num}`?\)\s*$", re.IGNORECASE)
               start_idx = None
@@ -202,7 +297,7 @@ jobs:
                       collected.append(ln)
                   highlights_block = "\n".join(collected).strip()
 
-          if not highlights_block:
+          if not highlights_block and channel == "stable":
               try:
                   tag_body = git("tag", "-l", "--format=%(contents)", ver)
               except subprocess.CalledProcessError:
@@ -216,10 +311,11 @@ jobs:
           if highlights_block:
               sections.append(highlights_block)
 
+          ghcr_tag = ver if channel == "stable" else "latest"
           downloads = "\n".join([
               "### 📦 Downloads & Quick Install",
-              f"- **📱 Android Standalone APK:** [`MeshMaps-Android-{ver}.apk`](https://github.com/{repo}/releases/download/{ver}/MeshMaps-Android-{ver}.apk) ([`SHA256SUMS.txt`](https://github.com/{repo}/releases/download/{ver}/SHA256SUMS.txt))",
-              f"- **🍓 Raspberry Pi / Docker (`linux/arm64` & `linux/amd64`):** `ghcr.io/prymz1/meshmaps-ui:{ver}`, `ghcr.io/prymz1/meshmaps-bridge:{ver}`, `ghcr.io/prymz1/meshmaps-rf:{ver}` (`docker compose pull && docker compose up -d`)",
+              f"- **📱 Android Standalone APK:** [`MeshMaps-Android-{ver}.apk`](https://github.com/{repo}/releases/download/{release_tag}/MeshMaps-Android-{ver}.apk) ([`SHA256SUMS.txt`](https://github.com/{repo}/releases/download/{release_tag}/SHA256SUMS.txt), [`update-manifest.json`](https://github.com/{repo}/releases/download/{release_tag}/update-manifest.json))",
+              f"- **🍓 Raspberry Pi / Docker (`linux/arm64` & `linux/amd64`):** `ghcr.io/prymz1/meshmaps-ui:{ghcr_tag}`, `ghcr.io/prymz1/meshmaps-bridge:{ghcr_tag}`, `ghcr.io/prymz1/meshmaps-rf:{ghcr_tag}` (`docker compose pull && docker compose up -d`)",
               "- **🖥️ Desktop (Windows / Linux / macOS):** `git pull` and run `Start-MeshMaps.bat` / `./start-meshmaps.sh`",
           ])
           sections.append(downloads)
@@ -231,10 +327,10 @@ jobs:
               sections.append("\n".join(commit_lines))
 
           if prev_tag:
-              sections.append(f"**Full Changelog:** https://github.com/{repo}/compare/{prev_tag}...{ver}")
+              sections.append(f"**Full Changelog:** https://github.com/{repo}/compare/{prev_tag}...{ver if channel == 'stable' else 'main'}")
 
           Path("dist-apk").mkdir(parents=True, exist_ok=True)
-          Path("dist-apk/RELEASE_NOTES.md").write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+          Path("dist-apk/RELEASE_NOTES.md").write_text("\n\n".join(sections) + "\n", encoding="utf-8", newline="\n")
           PY
 
       - name: Upload Build Artifact
@@ -243,14 +339,48 @@ jobs:
           name: MeshMaps-Android-${{ steps.ver.outputs.version }}
           path: dist-apk/*
 
-      - name: Publish Standalone APK to GitHub Releases
+      - name: Publish Stable APK to GitHub Releases
         if: startsWith(github.ref, 'refs/tags/v') && env.HAS_PROD_KEYSTORE == 'true'
         uses: softprops/action-gh-release@v3
         with:
           name: ${{ steps.notes.outputs.title }}
           body_path: dist-apk/RELEASE_NOTES.md
           generate_release_notes: false
+          prerelease: false
+          make_latest: true
           files: |
             dist-apk/MeshMaps-Android.apk
             dist-apk/MeshMaps-Android-${{ steps.ver.outputs.version }}.apk
+            dist-apk/update-manifest.json
+            dist-apk/SHA256SUMS.txt
+
+      - name: Prune Stale Rolling Main APK Assets
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && env.HAS_PROD_KEYSTORE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if gh release view rolling-main --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            for asset in $(gh release view rolling-main --repo "${{ github.repository }}" --json assets --jq '.assets[].name'); do
+              if [[ "${asset}" == MeshMaps-Android-v*-main.*.apk ]]; then
+                gh release delete-asset rolling-main "${asset}" --repo "${{ github.repository }}" --yes || true
+              fi
+            done
+          fi
+
+      - name: Publish Rolling Main Preview APK to GitHub Releases
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && env.HAS_PROD_KEYSTORE == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: rolling-main
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.notes.outputs.title }}
+          body_path: dist-apk/RELEASE_NOTES.md
+          generate_release_notes: false
+          prerelease: true
+          make_latest: false
+          files: |
+            dist-apk/MeshMaps-Android.apk
+            dist-apk/MeshMaps-Android-${{ steps.ver.outputs.version }}.apk
+            dist-apk/update-manifest.json
             dist-apk/SHA256SUMS.txt

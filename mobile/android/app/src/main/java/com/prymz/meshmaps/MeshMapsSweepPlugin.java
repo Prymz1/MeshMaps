@@ -85,6 +85,44 @@ public class MeshMapsSweepPlugin extends Plugin {
             notifyListeners("tcpToRadio", ev);
         };
         tcpRelayServer = MeshMapsTcpRelayServer.getOrCreate(getContext(), toRadioCallback);
+        final Context ctx = getContext();
+        if (ctx != null) {
+            ioPool.execute(() -> MeshMapsAppUpdater.cleanupStaleApks(ctx));
+        }
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        final Context ctx = getContext();
+        if (ctx != null && !destroyed) {
+            ioPool.execute(() -> MeshMapsAppUpdater.resumePendingInstallIfPermitted(ctx));
+        }
+    }
+
+    @PluginMethod
+    public void checkAppUpdate(PluginCall call) {
+        final Context ctx = getContext();
+        final boolean force = Boolean.TRUE.equals(call.getBoolean("force", false));
+        final boolean includePrerelease = Boolean.TRUE.equals(call.getBoolean("includePrerelease", false));
+        ioPool.execute(() -> {
+            JSObject res = MeshMapsAppUpdater.checkUpdate(ctx, force, includePrerelease);
+            call.resolve(res);
+        });
+    }
+
+    @PluginMethod
+    public void startAppUpdate(PluginCall call) {
+        final Context ctx = getContext();
+        final String targetTag = call.getString("targetTag", "");
+        final boolean includePrerelease = Boolean.TRUE.equals(call.getBoolean("includePrerelease", false));
+        JSObject res = MeshMapsAppUpdater.startUpdateAsync(ctx, ioPool, targetTag, includePrerelease);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getAppUpdateProgress(PluginCall call) {
+        call.resolve(MeshMapsAppUpdater.getProgressJs());
     }
 
     @Override

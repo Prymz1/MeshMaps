@@ -2,7 +2,7 @@
 
 MeshMaps is an offline-capable all-in-one topology mapper, **906.875 MHz 3D Terrain RF & Fresnel coverage engine**, **multi-radio switcher** (Bluetooth LE, USB Serial, and Wi-Fi/TCP), **Optimal KING Relay Site Planner**, and native **Tactical Client & Chat** for **Meshtastic** networks.
 
-📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.3`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
+📖 **Full Documentation:** **[MeshMaps Wiki](https://github.com/Prymz1/MeshMaps/wiki)** · 📦 **Latest Downloads:** **[GitHub Releases (`v3.9.4`)](https://github.com/Prymz1/MeshMaps/releases/latest)**
 
 [![License: UFL-3.8 Noncommercial](https://img.shields.io/badge/license-UFL--3.8%20Noncommercial-blue)](LICENSE) [![Scope: UFL-N-1a](https://img.shields.io/badge/scope-UFL--N--1a-informational)](LICENSE) [![SPDX: LicenseRef-UFL-3.8-N](https://img.shields.io/badge/SPDX-LicenseRef--UFL--3.8--N-lightgrey)](LICENSE)
 
@@ -20,7 +20,12 @@ Each platform is packaged independently so you never have to download binaries o
 
 ---
 
-## Highlights (`v3.9.3`)
+## Highlights (`v3.9.4`)
+
+* **Security-Hardened In-App GitHub Releases Self-Updater (Android `.apk`):** Enables 1-tap phone updates directly from GitHub Releases (startup check + **`☰` → Check Update**, silent when off-grid) with strict HTTPS host/redirect allowlisting, dual-source SHA-256 verification (`update-manifest.json` / `SHA256SUMS.txt` + GitHub asset digest), private-cache `FileProvider` staging, `PackageManager` anti-downgrade & X.509 signing-certificate pinning, and TOCTOU-safe re-hashing on Android 8+ install-permission resume.
+* **Dual-Channel Signed Android Release CI (`v*` Stable & `rolling-main` Preview):** Upgrades `.github/workflows/android-release.yml` to publish production-signed APKs, `update-manifest.json`, and `SHA256SUMS.txt` on both tagged stable releases and `main` branch app/UI updates (`rolling-main` pre-release).
+
+## Previous Highlights (`v3.9.3`)
 
 * **Broadcast vs. Direct Message ACK States & Failed Message Retry:** Distinguishes channel broadcast `✓ Acknowledged` from Direct Message `✓ Acked by mesh · not recipient` (`mesh_ack` relay acknowledgment) vs. `✓✓ Acked` (direct recipient acknowledgment) and `✕ Failed` (`nak`), with inline `↻ Retry` replacing failed outgoing bubbles in-place across Web/Bridge and Standalone Android.
 * **Unicast-Only Store & Forward (`CLIENT_HISTORY`) Hardening:** Disables unsolicited post-connect `STORE_FORWARD_APP` RF transmissions and restricts `Sync History` RF requests strictly to discovered unicast S&F router nodes—eliminating public Channel `0` (`^all`) history-request broadcasts while still merging local multi-radio chat caches offline.
